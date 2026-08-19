@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Секреты: ключи живут в vault operations, сюда копируются значениями
+.env
+.claude/.env
+.claude/settings.local.json
+
+# Данные приложения — база на локальном диске, файлы на storage-host
+data/
