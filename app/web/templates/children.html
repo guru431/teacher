@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Кто занимается?</h1>
+<ul class="children">
+  {% for child in children %}
+  <li><a class="child-card" href="{{ base }}/child/{{ child['id'] }}">
+      {{ child['name'] }} <span>{{ child['grade'] }} класс</span>
+  </a></li>
+  {% endfor %}
+</ul>
+{% endblock %}

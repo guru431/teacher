@@ -1,0 +1,40 @@
+/* Крупные цели нажатия: приложением пользуется семилетка с планшета. */
+:root { --gap: 16px; --radius: 12px; }
+
+body {
+  font: 18px/1.5 system-ui, sans-serif;
+  margin: 0;
+  padding: var(--gap);
+  background: #f6f7f9;
+  color: #1c1c1e;
+}
+
+h1 { font-size: 26px; }
+
+.children { list-style: none; padding: 0; display: grid; gap: var(--gap); }
+
+.child-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 64px;
+  padding: 0 20px;
+  background: #fff;
+  border-radius: var(--radius);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 12%);
+  text-decoration: none;
+  color: inherit;
+  font-size: 22px;
+}
+
+.child-card span { color: #6b7280; font-size: 16px; }
+
+.subjects { width: 100%; border-collapse: collapse; background: #fff; }
+.subjects th, .subjects td { padding: 12px; text-align: left; border-bottom: 1px solid #e5e7eb; }
+
+@media (max-width: 480px) {
+  .subjects, .subjects tr, .subjects td, .subjects th { display: block; }
+  .subjects th { display: none; }
+  .subjects td { border: none; padding: 6px 12px; }
+  .subjects tr { border-bottom: 1px solid #e5e7eb; padding: 8px 0; }
+}
