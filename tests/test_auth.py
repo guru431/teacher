@@ -157,8 +157,12 @@ def test_session_cookie_flags_in_production_mode(tmp_path, monkeypatch):
     with connect(get_settings().db_path) as setup:
         create_account(setup, "mama", "секрет-родителя", role="parent", child_id=None, now=NOW)
 
+    # follow_redirects=False: после входа отдаётся 303, и по редиректу клиент
+    # уехал бы на страницу, в заголовках которой set-cookie уже нет.
     cookie = TestClient(app, base_url="https://example.com").post(
-        "/teacher/login", data={"login": "mama", "password": "секрет-родителя"}
+        "/teacher/login",
+        data={"login": "mama", "password": "секрет-родителя"},
+        follow_redirects=False,
     ).headers["set-cookie"]
 
     assert "Path=/teacher/" in cookie

@@ -2,7 +2,8 @@ import hashlib
 import time
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, Form, HTTPException, Request
+from fastapi.responses import RedirectResponse
 from fastapi.templating import Jinja2Templates
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 
@@ -83,11 +84,17 @@ def login_page(request: Request):
 
 @router.post("/login")
 def login(
-    response: Response,
     login: str = Form(...),
     password: str = Form(...),
     conn=Depends(get_conn),
-) -> dict[str, str]:
+) -> RedirectResponse:
+    """Вход из браузера, поэтому ответ — переход на экран, а не JSON.
+
+    Форму отправляет обычный браузер: тело ответа он покажет как есть, и
+    пользователь после верного пароля видел «{"role": "parent"}» вместо
+    приложения. Код 303 переводит переход в GET — повторное обновление
+    страницы не отправляет пароль заново.
+    """
     key = login.strip().lower()
     if time.monotonic() < _BLOCKED_UNTIL.get(key, 0):
         raise HTTPException(status_code=429, detail="слишком много попыток")
@@ -102,6 +109,8 @@ def login(
 
     _FAILS.pop(key, None)
     settings = get_settings()
+    # Ребёнка на его карточку уводит уже корневой экран — здесь развилки нет.
+    response = RedirectResponse(settings.base_path + "/", status_code=303)
     response.set_cookie(
         COOKIE_NAME,
         _serializer().dumps(
@@ -117,10 +126,11 @@ def login(
         secure=settings.secure_cookies,
         samesite="lax",
     )
-    return {"role": account["role"]}
+    return response
 
 
 @router.post("/logout")
-def logout(response: Response) -> dict[str, str]:
+def logout() -> RedirectResponse:
+    response = RedirectResponse(get_settings().base_path + "/login", status_code=303)
     response.delete_cookie(COOKIE_NAME, path=_cookie_path())
-    return {"status": "ok"}
+    return response

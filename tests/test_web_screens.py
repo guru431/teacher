@@ -43,17 +43,24 @@ def test_anonymous_sees_no_screens(client):
     assert client.get("/parent/children").status_code == 403
 
 
-def test_current_chapter_is_set_through_web(client, parent_login):
+def test_current_chapter_is_set_through_web(client, parent_login, conn_factory):
     """Без роута создания главы отмечать текущую главу нечего — а это пункт приёмки."""
     parent_login()
     client.post("/parent/subjects", data={"child_id": "1", "name": "Математика", "year": "2026"})
     client.post("/parent/textbooks", data={"subject_id": "1", "title": "Математика 5 класс"})
     client.post("/parent/chapters", data={"textbook_id": "1", "title": "Натуральные числа"})
-    second = client.post("/parent/chapters", data={"textbook_id": "1", "title": "Дроби"})
+    client.post("/parent/chapters", data={"textbook_id": "1", "title": "Дроби"})
+
+    # Формы отвечают переходом на страницу, а не идентификатором: номер главы
+    # родитель берёт из списка глаз, тест — из базы.
+    with conn_factory() as conn:
+        second = conn.execute(
+            "SELECT id FROM chapter WHERE title = 'Дроби'"
+        ).fetchone()["id"]
 
     marked = client.post(
         "/parent/chapters/current",
-        data={"textbook_id": "1", "chapter_id": str(second.json()["id"])},
+        data={"textbook_id": "1", "chapter_id": str(second)},
     )
 
     assert marked.status_code == 200

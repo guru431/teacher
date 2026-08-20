@@ -14,6 +14,12 @@
       {% else %}—{% endfor %}
     </td>
   </tr>
+  {% else %}
+  <tr><td colspan="3">Предметов пока нет.</td></tr>
   {% endfor %}
 </table>
+<p class="links">
+  <a href="{{ base }}/">К списку</a>
+</p>
+<form method="post" action="{{ base }}/logout"><button>Выйти</button></form>
 {% endblock %}

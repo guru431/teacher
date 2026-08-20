@@ -6,6 +6,12 @@
   <li><a class="child-card" href="{{ base }}/child/{{ child['id'] }}">
       {{ child['name'] }} <span>{{ child['grade'] }} класс</span>
   </a></li>
+  {% else %}
+  <li>Пока никого нет — заведите ребёнка в родительском разделе.</li>
   {% endfor %}
 </ul>
+<p class="links">
+  <a href="{{ base }}/parent/children">Родительский раздел</a>
+</p>
+<form method="post" action="{{ base }}/logout"><button>Выйти</button></form>
 {% endblock %}
