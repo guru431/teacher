@@ -1,0 +1,167 @@
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from app.accounts import authenticate, create_account, hash_password, verify_password
+from app.db import connect, migrate
+from app.profile.store import add_child
+
+MIGRATIONS = Path(__file__).resolve().parent.parent / "migrations"
+NOW = datetime(2026, 8, 19, 12, 0, tzinfo=UTC)
+
+
+@pytest.fixture
+def conn(tmp_path):
+    connection = connect(tmp_path / "t.db")
+    migrate(connection, MIGRATIONS)
+    return connection
+
+
+def test_password_hash_is_salted_and_verifiable():
+    first = hash_password("одинаковый")
+    second = hash_password("одинаковый")
+
+    assert first != second, "соль не применяется — одинаковые пароли дают одинаковый хэш"
+    assert verify_password("одинаковый", first)
+    assert not verify_password("другой", first)
+
+
+def test_password_is_not_stored_in_plaintext(conn):
+    create_account(conn, "mama", "секрет-родителя", role="parent", child_id=None, now=NOW)
+
+    stored = conn.execute("SELECT password_hash FROM account").fetchone()["password_hash"]
+
+    assert "секрет-родителя" not in stored
+
+
+def test_authenticate_accepts_right_password_and_rejects_wrong(conn):
+    create_account(conn, "mama", "секрет-родителя", role="parent", child_id=None, now=NOW)
+
+    assert authenticate(conn, "mama", "секрет-родителя")["role"] == "parent"
+    assert authenticate(conn, "mama", "не тот") is None
+    assert authenticate(conn, "нет-такого", "секрет-родителя") is None
+
+
+def test_login_is_case_insensitive_and_unique(conn):
+    import sqlite3
+
+    create_account(conn, "mama", "секрет-родителя", role="parent", child_id=None, now=NOW)
+
+    assert authenticate(conn, "MAMA", "секрет-родителя") is not None
+    with pytest.raises(sqlite3.IntegrityError):
+        create_account(conn, "Mama", "другой", role="parent", child_id=None, now=NOW)
+
+
+def test_child_account_requires_child_id(conn):
+    import sqlite3
+
+    with pytest.raises(sqlite3.IntegrityError):
+        create_account(conn, "syn", "пароль-сына", role="child", child_id=None, now=NOW)
+
+
+def test_child_account_links_to_child(conn):
+    child_id = add_child(conn, "Старший", grade=5)
+
+    create_account(conn, "syn", "пароль-сына", role="child", child_id=child_id, now=NOW)
+
+    assert authenticate(conn, "syn", "пароль-сына")["child_id"] == child_id
+
+
+def test_all_routes_require_login(client):
+    """Ни одного анонимного экрана: сервис доступен из интернета."""
+    from app.main import create_app
+    from app.web.auth import current_account, require_parent
+
+    public = {"/login", "/logout", "/health"}
+    routes = [
+        route
+        for route in create_app().routes
+        if getattr(route, "path", "").startswith("/")
+        and route.path not in public
+        and not route.path.startswith("/static")
+    ]
+    assert routes, "роуты не найдены — тест бессмысленен"
+
+    for route in routes:
+        guards = {dependency.call for dependency in route.dependant.dependencies}
+        assert guards & {current_account, require_parent}, f"{route.path} открыт анонимно"
+
+
+def test_parent_routes_require_parent_role(client, parent_login, child_login):
+    child_login()
+    assert client.get("/parent/").status_code == 403
+
+    parent_login()
+    assert client.get("/parent/").status_code == 200
+
+
+def test_child_cannot_open_another_childs_card(client, child_login):
+    """Ребёнок видит свой контур и только его."""
+    child_login()
+
+    assert client.get("/child/1").status_code == 200
+    assert client.get("/child/2").status_code == 404
+
+
+def test_login_page_is_anonymous_and_has_form(client):
+    page = client.get("/login")
+
+    assert page.status_code == 200
+    assert 'name="login"' in page.text
+    assert 'name="password"' in page.text
+
+
+def test_login_locks_after_five_failures(client):
+    for _ in range(5):
+        client.post("/login", data={"login": "mama", "password": "не тот"})
+
+    blocked = client.post("/login", data={"login": "mama", "password": "секрет-родителя"})
+
+    assert blocked.status_code == 429, "перебор пароля ничем не ограничен"
+
+
+def test_password_change_invalidates_old_session(client, parent_login, conn_factory):
+    from app.accounts import set_password
+
+    parent_login()
+    assert client.get("/parent/").status_code == 200
+
+    with conn_factory() as conn:
+        set_password(conn, 1, "новый пароль")
+
+    assert client.get("/parent/").status_code == 403
+
+
+def test_session_cookie_flags_in_production_mode(tmp_path, monkeypatch):
+    """Secure и Path=/teacher/ проверяются при продовых настройках.
+
+    Дальнейшие запросы этим клиентом делать нельзя: cookie с Path=/teacher/
+    не отправляется на /login — это и есть проверяемое здесь свойство.
+    """
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("TEACHER_DB_PATH", str(tmp_path / "teacher.db"))
+    monkeypatch.setenv("TEACHER_FILES_ROOT", str(tmp_path / "files"))
+    monkeypatch.setenv("TEACHER_SESSION_SECRET", "test-secret")
+    monkeypatch.setenv("TEACHER_BASE_PATH", "/teacher")
+    monkeypatch.setenv("TEACHER_SECURE_COOKIES", "1")
+
+    from app.accounts import create_account
+    from app.config import get_settings
+    from app.db import connect
+    from app.main import create_app
+
+    get_settings.cache_clear()
+    app = create_app()
+    with connect(get_settings().db_path) as setup:
+        create_account(setup, "mama", "секрет-родителя", role="parent", child_id=None, now=NOW)
+
+    cookie = TestClient(app, base_url="https://example.com").post(
+        "/teacher/login", data={"login": "mama", "password": "секрет-родителя"}
+    ).headers["set-cookie"]
+
+    assert "Path=/teacher/" in cookie
+    assert "HttpOnly" in cookie
+    assert "Secure" in cookie
+    get_settings.cache_clear()

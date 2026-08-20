@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Родительский раздел</h1>
+
+<h2>Ребёнок</h2>
+<form method="post" action="{{ base }}/parent/children">
+  <input name="name" placeholder="Имя" required>
+  <input name="grade" type="number" placeholder="Класс" required>
+  <button>Добавить</button>
+</form>
+
+<h2>Учитель</h2>
+<form method="post" action="{{ base }}/parent/teachers">
+  <input name="full_name" placeholder="ФИО" required>
+  <button>Добавить</button>
+</form>
+
+<h2>Предмет</h2>
+<form method="post" action="{{ base }}/parent/subjects">
+  <input name="child_id" type="number" placeholder="id ребёнка" required>
+  <input name="name" placeholder="Предмет" required>
+  <input name="year" type="number" value="2026" required>
+  <input name="teacher_id" type="number" placeholder="id учителя">
+  <button>Добавить</button>
+</form>
+
+<h2>Учебник</h2>
+<form method="post" action="{{ base }}/parent/textbooks">
+  <input name="subject_id" type="number" placeholder="id предмета" required>
+  <input name="title" placeholder="Название" required>
+  <input name="authors" placeholder="Авторы">
+  <button>Добавить</button>
+</form>
+
+<h2>Глава</h2>
+<form method="post" action="{{ base }}/parent/chapters">
+  <input name="textbook_id" type="number" placeholder="id учебника" required>
+  <input name="title" placeholder="Название главы" required>
+  <input name="number" placeholder="Номер">
+  <button>Добавить</button>
+</form>
+
+<h2>Текущая глава</h2>
+<form method="post" action="{{ base }}/parent/chapters/current">
+  <input name="textbook_id" type="number" placeholder="id учебника" required>
+  <input name="chapter_id" type="number" placeholder="id главы" required>
+  <button>Отметить</button>
+</form>
+
+<h2>Учётная запись ребёнка</h2>
+<form method="post" action="{{ base }}/parent/accounts">
+  <input name="login" placeholder="Логин" required>
+  <input name="password" type="password" placeholder="Пароль" required>
+  <input name="child_id" type="number" placeholder="id ребёнка" required>
+  <button>Завести</button>
+</form>
+
+<h2>Сменить пароль</h2>
+<form method="post" action="{{ base }}/parent/accounts/password">
+  <input name="account_id" type="number" placeholder="id учётной записи" required>
+  <input name="password" type="password" placeholder="Новый пароль" required>
+  <button>Сменить</button>
+</form>
+
+<h2>Список</h2>
+<ul>
+  {% for child in children %}<li>ребёнок #{{ child['id'] }} — {{ child['name'] }}, {{ child['grade'] }} класс</li>{% endfor %}
+  {% for account in accounts %}<li>вход #{{ account['id'] }} — {{ account['login'] }} ({{ account['role'] }}{% if account['child_id'] %}, ребёнок #{{ account['child_id'] }}{% endif %})</li>{% endfor %}
+</ul>
+<form method="post" action="{{ base }}/logout"><button>Выйти</button></form>
+{% endblock %}
