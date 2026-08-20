@@ -102,6 +102,33 @@ def test_backup_keeps_only_recent_copies(tmp_path):
     ]
 
 
+def test_backup_never_opens_sqlite_in_the_destination(tmp_path, monkeypatch):
+    """На шаре блокировки SQLite не работают: прямая запись туда повисает.
+
+    Копия собирается и проверяется рядом с базой, на локальном диске, а на
+    место уходит готовым файлом. Проверяется именно это: ни одно соединение
+    SQLite не открывается по пути внутри каталога назначения.
+    """
+    import sqlite3 as sqlite_module
+
+    source = tmp_path / "teacher.db"
+    conn = connect(source)
+    migrate(conn, MIGRATIONS)
+    conn.close()
+    dest = tmp_path / "share"
+    opened: list[str] = []
+    real_connect = sqlite_module.connect
+
+    def spy(target, *args, **kwargs):
+        opened.append(str(target))
+        return real_connect(target, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite_module, "connect", spy)
+    backup_database(source, dest, STAMP)
+
+    assert not [path for path in opened if str(dest) in path], f"SQLite открыт на «шаре»: {opened}"
+
+
 def test_unreadable_copy_is_rejected(tmp_path):
     """«Копия», которую никто ни разу не открывал, — это не копия."""
     fake = tmp_path / "teacher-20260820-030000.db"

@@ -5,12 +5,22 @@
 `sqlite3.Connection.backup()` — штатный online-backup: он согласован даже под
 нагрузкой и не останавливает сервис.
 
-Копия сначала пишется как `.part`, потом проверяется и только затем получает
-итоговое имя: недописанный файл никогда не выглядит как готовая копия.
+**SQLite ничего не пишет на шару.** Копия собирается и проверяется на локальном
+диске, рядом с исходной базой, и только готовый файл переносится на CIFS
+обычным копированием — одним последовательным потоком, который шара как раз
+любит. Прямая запись backup API на `/mnt/storage` повисла намертво: файл
+`.part` остался нулевым, процесс не завершился, выкладка встала (2026-08-20).
+Причина та же, по которой сама база лежит на локальном диске: блокировки
+SQLite на CIFS не работают.
+
+Готовый файл сначала кладётся как `.part` и лишь потом переименовывается:
+недописанный файл никогда не выглядит как готовая копия.
 """
 
+import shutil
 import sqlite3
 import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
@@ -70,17 +80,24 @@ def backup_database(
     partial = target.with_name(target.name + ".part")
     partial.unlink(missing_ok=True)
 
-    source = connect(db_path)
-    try:
-        copy = sqlite3.connect(partial)
+    # Рабочий каталог — рядом с базой, то есть заведомо на локальном диске:
+    # ни backup API, ни проверка не должны трогать шару.
+    with tempfile.TemporaryDirectory(dir=db_path.parent, prefix=".backup-") as workdir:
+        staged = Path(workdir) / target.name
+        source = connect(db_path)
         try:
-            source.backup(copy)
+            copy = sqlite3.connect(staged)
+            try:
+                source.backup(copy)
+            finally:
+                copy.close()
         finally:
-            copy.close()
-    finally:
-        source.close()
+            source.close()
 
-    verify_backup(partial)
+        verify_backup(staged)
+        # Готовый файл уходит на место одним последовательным копированием.
+        shutil.copyfile(staged, partial)
+
     partial.replace(target)
     if name is None:
         _prune(dest_dir, keep)
