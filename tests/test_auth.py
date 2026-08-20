@@ -18,6 +18,22 @@ def conn(tmp_path):
     return connection
 
 
+def test_production_scrypt_parameters_are_strong():
+    """Тесты считают дешёвый хэш; боевое значение сторожит этот тест.
+
+    Читается из файла, а не из модуля: в прогоне константа подменена фикстурой,
+    и проверка по модулю была бы проверкой самой себя.
+    """
+    import re
+
+    source = (Path(__file__).resolve().parent.parent / "app" / "accounts.py").read_text(
+        encoding="utf-8"
+    )
+    n = int(re.search(r"^SCRYPT_N = 2\*\*(\d+)", source, re.M).group(1))
+
+    assert n >= 14, "ослаблен боевой scrypt — проверка пароля стала дешёвой для перебора"
+
+
 def test_password_hash_is_salted_and_verifiable():
     first = hash_password("одинаковый")
     second = hash_password("одинаковый")
@@ -50,7 +66,7 @@ def test_login_is_case_insensitive_and_unique(conn):
 
     assert authenticate(conn, "MAMA", "секрет-родителя") is not None
     with pytest.raises(sqlite3.IntegrityError):
-        create_account(conn, "Mama", "другой", role="parent", child_id=None, now=NOW)
+        create_account(conn, "Mama", "другой пароль", role="parent", child_id=None, now=NOW)
 
 
 def test_child_account_requires_child_id(conn):
@@ -73,7 +89,9 @@ def test_all_routes_require_login(client):
     from app.main import create_app
     from app.web.auth import current_account, require_parent
 
-    public = {"/login", "/logout", "/health"}
+    # /ready анонимен намеренно: его опрашивает монитор, а отдаёт он только
+    # названия неисправных контуров («database», «files») — ни путей, ни данных.
+    public = {"/login", "/logout", "/health", "/ready"}
     routes = [
         route
         for route in create_app().routes

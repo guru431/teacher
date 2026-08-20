@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}Нужна небольшая пауза{% endblock %}
+{% block body_class %}page-error{% endblock %}
+{% block main_class %}error-layout{% endblock %}
+{% block content %}
+<section class="error-card">
+  <div class="error-picture" aria-hidden="true">
+    <span class="error-code">{{ status_code }}</span>
+    <span class="error-spark error-spark-one">✦</span>
+    <span class="error-spark error-spark-two">✦</span>
+  </div>
+  <p class="section-kicker">Небольшая пауза</p>
+  <h1>{% if status_code == 404 %}Такой страницы нет{% elif status_code == 429 %}Нужно немного подождать{% elif status_code == 403 %}Сюда нужен вход{% else %}Не получилось продолжить{% endif %}</h1>
+  <p class="error-detail">{{ detail }}</p>
+  <a class="button button-primary" href="{{ back_href }}">{{ back_label }} <span aria-hidden="true">→</span></a>
+</section>
+{% endblock %}

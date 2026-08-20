@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% block title %}Система{% endblock %}
+{% block content %}
+<section class="parent-hero">
+  <div>
+    <div class="eyebrow"><span aria-hidden="true">◆</span> Родительский раздел</div>
+    <h1>Как себя чувствует учебная</h1>
+    <p>Здесь видно, работает ли всё нужное и когда в последний раз сохранялась копия данных.</p>
+  </div>
+</section>
+
+<section class="section-block" aria-labelledby="system-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Проверки</p>
+      <h2 id="system-title">Что сейчас работает</h2>
+    </div>
+    <span class="count-badge">{{ problems|length }}</span>
+  </div>
+
+  <ul class="status-list">
+    <li class="status-{{ 'bad' if 'database' in problems else 'good' }}">
+      <span class="status-dot" aria-hidden="true"></span>
+      <span>
+        <strong>Учебные данные</strong>
+        <small>{% if 'database' in problems %}База не открывается — вход и карточки работать не будут.{% else %}База отвечает, схема на месте.{% endif %}</small>
+      </span>
+    </li>
+    <li class="status-{{ 'bad' if 'migrations' in problems else 'good' }}">
+      <span class="status-dot" aria-hidden="true"></span>
+      <span>
+        <strong>Версия схемы</strong>
+        <small>{% if 'migrations' in problems %}Схема старее кода — часть страниц может не открыться.{% else %}Применено обновлений: {{ migrations|length }}.{% endif %}</small>
+      </span>
+    </li>
+    <li class="status-{{ 'bad' if 'files' in problems else 'good' }}">
+      <span class="status-dot" aria-hidden="true"></span>
+      <span>
+        <strong>Хранилище файлов</strong>
+        <small>{% if 'files' in problems %}Каталог для учебников и фотографий недоступен для записи.{% else %}Каталог доступен для записи.{% endif %}</small>
+      </span>
+    </li>
+    <li class="status-{{ 'good' if backup_age_hours is not none and backup_age_hours < 48 else 'warn' }}">
+      <span class="status-dot" aria-hidden="true"></span>
+      <span>
+        <strong>Резервные копии</strong>
+        <small>
+          {%- if backup_age_hours is none %}Ни одной копии ещё нет — данные существуют в единственном экземпляре.
+          {%- elif backup_age_hours < 48 %}Последняя копия сделана {{ backup_age_hours }} ч назад, всего копий: {{ backup_count }}.
+          {%- else %}Последней копии уже {{ backup_age_hours }} ч — похоже, ночная задача не отрабатывает.{% endif -%}
+        </small>
+      </span>
+    </li>
+    <li class="status-warn">
+      <span class="status-dot" aria-hidden="true"></span>
+      <span>
+        <strong>Помощник по задачам</strong>
+        <small>Ещё не подключён: сейчас сервис хранит карточки, предметы и учебники.</small>
+      </span>
+    </li>
+  </ul>
+</section>
+
+<a class="back-link" href="{{ base }}/parent/children"><span aria-hidden="true">←</span> К настройкам</a>
+{% endblock %}

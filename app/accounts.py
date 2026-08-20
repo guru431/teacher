@@ -12,6 +12,14 @@ import sqlite3
 import sys
 from datetime import datetime
 
+from app.errors import NotFound
+from app.validation import (
+    CHILD_PASSWORD_MIN,
+    PARENT_PASSWORD_MIN,
+    clean_login,
+    clean_password,
+)
+
 SCRYPT_N = 2**14
 SCRYPT_R = 8
 SCRYPT_P = 1
@@ -49,6 +57,11 @@ def verify_password(password: str, stored: str) -> bool:
     return secrets.compare_digest(digest, base64.b64decode(digest_b64))
 
 
+def _password_min(role: str) -> int:
+    """Родительский пароль длиннее детского: под ним виден весь семейный контур."""
+    return PARENT_PASSWORD_MIN if role == "parent" else CHILD_PASSWORD_MIN
+
+
 def create_account(
     conn: sqlite3.Connection,
     login: str,
@@ -62,7 +75,13 @@ def create_account(
     cursor = conn.execute(
         "INSERT INTO account (login, password_hash, role, child_id, created_at)"
         " VALUES (?, ?, ?, ?, ?)",
-        (login.strip(), hash_password(password), role, child_id, now.isoformat()),
+        (
+            clean_login(login),
+            hash_password(clean_password(password, min_length=_password_min(role))),
+            role,
+            child_id,
+            now.isoformat(),
+        ),
     )
     conn.commit()
     return int(cursor.lastrowid)
@@ -87,9 +106,12 @@ def list_accounts(conn: sqlite3.Connection) -> list[sqlite3.Row]:
 
 
 def set_password(conn: sqlite3.Connection, account_id: int, password: str) -> None:
+    row = conn.execute("SELECT role FROM account WHERE id = ?", (account_id,)).fetchone()
+    if row is None:
+        raise NotFound("Такой учётной записи нет.")
     conn.execute(
         "UPDATE account SET password_hash = ? WHERE id = ?",
-        (hash_password(password), account_id),
+        (hash_password(clean_password(password, min_length=_password_min(row["role"]))), account_id),
     )
     conn.commit()
 

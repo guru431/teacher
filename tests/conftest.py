@@ -2,6 +2,19 @@ import pytest
 from fastapi.testclient import TestClient
 
 
+@pytest.fixture(autouse=True)
+def cheap_password_hashing(monkeypatch):
+    """Ослабленный scrypt на время тестов — иначе быстрый набор упирается в CPU.
+
+    Боевые параметры подобраны так, чтобы одна проверка стоила около 100 мс;
+    в наборе проверок под сотню, и они одни съедали почти весь бюджет в 60
+    секунд. Ослабляется ТОЛЬКО стоимость: и формат хэша, и путь проверки
+    остаются теми же, а `test_production_scrypt_parameters_are_strong`
+    сторожит боевое значение.
+    """
+    monkeypatch.setattr("app.accounts.SCRYPT_N", 2**8)
+
+
 @pytest.fixture
 def settings_env(tmp_path, monkeypatch):
     monkeypatch.setenv("TEACHER_DB_PATH", str(tmp_path / "teacher.db"))
@@ -38,8 +51,8 @@ def reset_login_throttle():
         from app.web import auth
     except ImportError:
         return
-    auth._FAILS.clear()
-    auth._BLOCKED_UNTIL.clear()
+    auth._LOGIN_THROTTLE.clear()
+    auth._GLOBAL_THROTTLE.clear()
 
 
 @pytest.fixture

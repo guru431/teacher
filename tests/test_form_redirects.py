@@ -37,6 +37,16 @@ def test_logout_leads_to_login_page(client, parent_login):
     assert response.headers["location"] == "/login"
 
 
+def test_parent_root_leads_to_settings_page(client, parent_login):
+    """Старый технический URL не должен показывать человеку JSON."""
+    parent_login()
+
+    response = client.get("/parent/", follow_redirects=False)
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/parent/children"
+
+
 def test_parent_forms_return_to_parent_page(client, parent_login):
     parent_login()
 

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192" role="img" aria-label="Умники">
+  <defs>
+    <linearGradient id="mark" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#7964e4"/>
+      <stop offset="1" stop-color="#4e3cac"/>
+    </linearGradient>
+  </defs>
+  <rect width="192" height="192" rx="42" fill="#fff8ef"/>
+  <rect x="26" y="26" width="140" height="140" rx="46" ry="46" fill="url(#mark)"/>
+  <circle cx="150" cy="42" r="14" fill="#fff3c8" stroke="#c98014" stroke-width="6"/>
+  <text x="96" y="128" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif"
+        font-size="86" font-weight="800" fill="#ffffff">У</text>
+</svg>

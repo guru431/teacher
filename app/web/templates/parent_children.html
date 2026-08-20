@@ -1,71 +1,318 @@
 {% extends "base.html" %}
+{% block title %}Настройки семьи{% endblock %}
 {% block content %}
-<h1>Родительский раздел</h1>
+<section class="parent-hero">
+  <div>
+    <div class="eyebrow"><span aria-hidden="true">✦</span> Родительский раздел</div>
+    <h1>Соберите учебную под свою семью</h1>
+    <p>Добавляйте данные по порядку: ученик → учитель → предмет → учебник → глава.</p>
+  </div>
+  <div class="parent-stats" aria-label="Сводка">
+    <div><strong>{{ children|length }}</strong><span>ученика</span></div>
+    <div><strong>{{ subjects|length }}</strong><span>предметов</span></div>
+    <div><strong>{{ textbooks|length }}</strong><span>учебников</span></div>
+  </div>
+</section>
 
-<h2>Ребёнок</h2>
-<form method="post" action="{{ base }}/parent/children">
-  <input name="name" placeholder="Имя" required>
-  <input name="grade" type="number" placeholder="Класс" required>
-  <button>Добавить</button>
-</form>
+<section class="setup-section" aria-labelledby="setup-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Пошаговая настройка</p>
+      <h2 id="setup-title">Добавить учебные данные</h2>
+    </div>
+    <span class="step-hint">Откройте нужную карточку</span>
+  </div>
 
-<h2>Учитель</h2>
-<form method="post" action="{{ base }}/parent/teachers">
-  <input name="full_name" placeholder="ФИО" required>
-  <button>Добавить</button>
-</form>
+  <div class="setup-grid">
+    <details class="setup-card" open>
+      <summary>
+        <span class="setup-number">1</span>
+        <span><strong>Ученик</strong><small>Имя и класс</small></span>
+        <span class="summary-arrow" aria-hidden="true">⌄</span>
+      </summary>
+      <form class="compact-form" method="post" action="{{ base }}/parent/children">
+        <label class="field">
+          <span class="field-label">Имя</span>
+          <input name="name" maxlength="80" placeholder="Например, Миша" required>
+        </label>
+        <label class="field field-small">
+          <span class="field-label">Класс</span>
+          <input name="grade" type="number" min="1" max="11" placeholder="5" required>
+        </label>
+        <button class="button button-primary" type="submit">Добавить ученика</button>
+      </form>
+    </details>
 
-<h2>Предмет</h2>
-<form method="post" action="{{ base }}/parent/subjects">
-  <input name="child_id" type="number" placeholder="id ребёнка" required>
-  <input name="name" placeholder="Предмет" required>
-  <input name="year" type="number" value="2026" required>
-  <input name="teacher_id" type="number" placeholder="id учителя">
-  <button>Добавить</button>
-</form>
+    <details class="setup-card">
+      <summary>
+        <span class="setup-number setup-mint">2</span>
+        <span><strong>Учитель</strong><small>Кто ведёт предмет</small></span>
+        <span class="summary-arrow" aria-hidden="true">⌄</span>
+      </summary>
+      <form class="compact-form" method="post" action="{{ base }}/parent/teachers">
+        <label class="field">
+          <span class="field-label">Полное имя</span>
+          <input name="full_name" maxlength="160" placeholder="Иванова Мария Петровна" required>
+        </label>
+        <label class="field">
+          <span class="field-label">Короткая подпись <small>необязательно</small></span>
+          <input name="short_name" maxlength="80" placeholder="Мария Петровна">
+        </label>
+        <button class="button button-primary" type="submit">Добавить учителя</button>
+      </form>
+    </details>
 
-<h2>Учебник</h2>
-<form method="post" action="{{ base }}/parent/textbooks">
-  <input name="subject_id" type="number" placeholder="id предмета" required>
-  <input name="title" placeholder="Название" required>
-  <input name="authors" placeholder="Авторы">
-  <button>Добавить</button>
-</form>
+    <details class="setup-card">
+      <summary>
+        <span class="setup-number setup-coral">3</span>
+        <span><strong>Предмет</strong><small>Для конкретного ученика</small></span>
+        <span class="summary-arrow" aria-hidden="true">⌄</span>
+      </summary>
+      {% if children %}
+      <form class="compact-form" method="post" action="{{ base }}/parent/subjects">
+        <label class="field">
+          <span class="field-label">Ученик</span>
+          <select name="child_id" required>
+            <option value="" selected disabled>Выберите ученика</option>
+            {% for child in children %}<option value="{{ child['id'] }}">{{ child['name'] }}, {{ child['grade'] }} класс</option>{% endfor %}
+          </select>
+        </label>
+        <label class="field">
+          <span class="field-label">Название предмета</span>
+          <input name="name" maxlength="100" placeholder="Математика" required>
+        </label>
+        <label class="field field-small">
+          <span class="field-label">Учебный год</span>
+          <input name="year" type="number" min="2020" max="2100" value="2026" required>
+        </label>
+        <label class="field">
+          <span class="field-label">Учитель <small>необязательно</small></span>
+          <select name="teacher_id">
+            <option value="">Пока не выбран</option>
+            {% for teacher in teachers %}<option value="{{ teacher['id'] }}">{{ teacher['full_name'] }}</option>{% endfor %}
+          </select>
+        </label>
+        <button class="button button-primary" type="submit">Добавить предмет</button>
+      </form>
+      {% else %}
+      <p class="prerequisite-note">Сначала добавьте хотя бы одного ученика в карточке № 1.</p>
+      {% endif %}
+    </details>
 
-<h2>Глава</h2>
-<form method="post" action="{{ base }}/parent/chapters">
-  <input name="textbook_id" type="number" placeholder="id учебника" required>
-  <input name="title" placeholder="Название главы" required>
-  <input name="number" placeholder="Номер">
-  <button>Добавить</button>
-</form>
+    <details class="setup-card">
+      <summary>
+        <span class="setup-number setup-blue">4</span>
+        <span><strong>Учебник</strong><small>Название и редакция</small></span>
+        <span class="summary-arrow" aria-hidden="true">⌄</span>
+      </summary>
+      {% if subjects %}
+      <form class="compact-form" method="post" action="{{ base }}/parent/textbooks">
+        <label class="field">
+          <span class="field-label">Предмет</span>
+          <select name="subject_id" required>
+            <option value="" selected disabled>Выберите предмет</option>
+            {% for subject in subjects %}<option value="{{ subject['id'] }}">{{ subject['child_name'] }} · {{ subject['name'] }}</option>{% endfor %}
+          </select>
+        </label>
+        <label class="field">
+          <span class="field-label">Название</span>
+          <input name="title" maxlength="200" placeholder="Математика, 5 класс" required>
+        </label>
+        <label class="field">
+          <span class="field-label">Авторы <small>необязательно</small></span>
+          <input name="authors" maxlength="200" placeholder="Виленкин, Жохов">
+        </label>
+        <div class="field-row">
+          <label class="field">
+            <span class="field-label">Редакция</span>
+            <input name="edition" maxlength="100" placeholder="2-е издание">
+          </label>
+          <label class="field field-small">
+            <span class="field-label">Год</span>
+            <input name="year" type="number" min="1900" max="2100" placeholder="2025">
+          </label>
+        </div>
+        <button class="button button-primary" type="submit">Добавить учебник</button>
+      </form>
+      {% else %}
+      <p class="prerequisite-note">Учебник привязывается к предмету. Сначала заполните карточку № 3.</p>
+      {% endif %}
+    </details>
 
-<h2>Текущая глава</h2>
-<form method="post" action="{{ base }}/parent/chapters/current">
-  <input name="textbook_id" type="number" placeholder="id учебника" required>
-  <input name="chapter_id" type="number" placeholder="id главы" required>
-  <button>Отметить</button>
-</form>
+    <details class="setup-card">
+      <summary>
+        <span class="setup-number setup-yellow">5</span>
+        <span><strong>Глава</strong><small>Что проходят сейчас</small></span>
+        <span class="summary-arrow" aria-hidden="true">⌄</span>
+      </summary>
+      {% if textbooks %}
+      <form class="compact-form" method="post" action="{{ base }}/parent/chapters">
+        <label class="field">
+          <span class="field-label">Учебник</span>
+          <select name="textbook_id" required>
+            <option value="" selected disabled>Выберите учебник</option>
+            {% for book in textbooks %}<option value="{{ book['id'] }}">{{ book['child_name'] }} · {{ book['subject_name'] }} · {{ book['title'] }}</option>{% endfor %}
+          </select>
+        </label>
+        <div class="field-row">
+          <label class="field field-small">
+            <span class="field-label">Номер</span>
+            <input name="number" maxlength="30" placeholder="§ 4">
+          </label>
+          <label class="field">
+            <span class="field-label">Название главы</span>
+            <input name="title" maxlength="200" placeholder="Обыкновенные дроби" required>
+          </label>
+        </div>
+        <button class="button button-primary" type="submit">Добавить главу</button>
+      </form>
+      {% else %}
+      <p class="prerequisite-note">Сначала добавьте учебник в карточке № 4.</p>
+      {% endif %}
 
-<h2>Учётная запись ребёнка</h2>
-<form method="post" action="{{ base }}/parent/accounts">
-  <input name="login" placeholder="Логин" required>
-  <input name="password" type="password" placeholder="Пароль" required>
-  <input name="child_id" type="number" placeholder="id ребёнка" required>
-  <button>Завести</button>
-</form>
+      {% if chapters %}
+      <div class="form-divider"></div>
+      <form class="compact-form" method="post" action="{{ base }}/parent/chapters/current">
+        <label class="field">
+          <span class="field-label">Текущая глава</span>
+          <select name="chapter_id" required>
+            <option value="" selected disabled>Выберите главу</option>
+            {% for chapter in chapters %}<option value="{{ chapter['id'] }}">{{ chapter['textbook_title'] }} · {% if chapter['number'] %}{{ chapter['number'] }} · {% endif %}{{ chapter['title'] }}{% if chapter['is_current'] %} — сейчас{% endif %}</option>{% endfor %}
+          </select>
+        </label>
+        <button class="button button-soft" type="submit">Отметить текущей</button>
+      </form>
+      {% endif %}
+    </details>
 
-<h2>Сменить пароль</h2>
-<form method="post" action="{{ base }}/parent/accounts/password">
-  <input name="account_id" type="number" placeholder="id учётной записи" required>
-  <input name="password" type="password" placeholder="Новый пароль" required>
-  <button>Сменить</button>
-</form>
+    <details class="setup-card">
+      <summary>
+        <span class="setup-number setup-pink">6</span>
+        <span><strong>Вход ребёнка</strong><small>Личный логин и пароль</small></span>
+        <span class="summary-arrow" aria-hidden="true">⌄</span>
+      </summary>
+      {% if children %}
+      <form class="compact-form" method="post" action="{{ base }}/parent/accounts">
+        <label class="field">
+          <span class="field-label">Ученик</span>
+          <select name="child_id" required>
+            <option value="" selected disabled>Выберите ученика</option>
+            {% for child in children %}<option value="{{ child['id'] }}">{{ child['name'] }}</option>{% endfor %}
+          </select>
+        </label>
+        <label class="field">
+          <span class="field-label">Логин</span>
+          <input name="login" autocomplete="off" maxlength="64" placeholder="Короткий и понятный" required>
+        </label>
+        <label class="field">
+          <span class="field-label">Пароль</span>
+          <input name="password" type="password" autocomplete="new-password" maxlength="256" placeholder="Не короче 4 знаков" required>
+        </label>
+        <button class="button button-primary" type="submit">Создать вход</button>
+      </form>
+      {% else %}
+      <p class="prerequisite-note">Вход можно создать после карточки ученика.</p>
+      {% endif %}
 
-<h2>Список</h2>
-<ul>
-  {% for child in children %}<li>ребёнок #{{ child['id'] }} — {{ child['name'] }}, {{ child['grade'] }} класс</li>{% endfor %}
-  {% for account in accounts %}<li>вход #{{ account['id'] }} — {{ account['login'] }} ({{ account['role'] }}{% if account['child_id'] %}, ребёнок #{{ account['child_id'] }}{% endif %})</li>{% endfor %}
-</ul>
-<form method="post" action="{{ base }}/logout"><button>Выйти</button></form>
+      {% if accounts %}
+      <div class="form-divider"></div>
+      <form class="compact-form" method="post" action="{{ base }}/parent/accounts/password">
+        <label class="field">
+          <span class="field-label">Чей пароль сменить</span>
+          <select name="account_id" required>
+            <option value="" selected disabled>Выберите учётную запись</option>
+            {% for account in accounts %}<option value="{{ account['id'] }}">{{ account['child_name'] or 'Родитель' }} · {{ account['login'] }}</option>{% endfor %}
+          </select>
+        </label>
+        <label class="field">
+          <span class="field-label">Новый пароль</span>
+          <input name="password" type="password" autocomplete="new-password" maxlength="256" required>
+        </label>
+        <button class="button button-soft" type="submit">Сменить пароль</button>
+      </form>
+      {% endif %}
+    </details>
+
+    <details class="setup-card">
+      <summary>
+        <span class="setup-number setup-blue">7</span>
+        <span><strong>Вид экрана</strong><small>Возраст и удобство чтения</small></span>
+        <span class="summary-arrow" aria-hidden="true">⌄</span>
+      </summary>
+      {% if children %}
+      <form class="compact-form" method="post" action="{{ base }}/parent/children/view">
+        <label class="field">
+          <span class="field-label">Ученик</span>
+          <select name="child_id" required>
+            <option value="" selected disabled>Выберите ученика</option>
+            {% for child in children %}<option value="{{ child['id'] }}">{{ child['name'] }}, {{ child['grade'] }} класс</option>{% endfor %}
+          </select>
+        </label>
+        <label class="field">
+          <span class="field-label">Вид</span>
+          <select name="ui_profile">
+            <option value="auto">По классу</option>
+            <option value="junior">Как в начальной школе</option>
+            <option value="senior">Как у старших</option>
+          </select>
+        </label>
+        <label class="field field-small">
+          <span class="field-label">Текст</span>
+          <select name="text_scale">
+            <option value="normal">Обычный</option>
+            <option value="large">Крупный</option>
+          </select>
+        </label>
+        <div class="switch-row">
+          <label class="switch"><input type="checkbox" name="high_contrast" value="true"> Больше контраста</label>
+          <label class="switch"><input type="checkbox" name="reduce_motion" value="true"> Без движения</label>
+        </div>
+        <button class="button button-primary" type="submit">Сохранить вид</button>
+      </form>
+      <p class="prerequisite-note">
+        Сейчас настроено:
+        {% for child in children %}{{ child['name'] }} — {{ {'auto': 'по классу', 'junior': 'начальная школа', 'senior': 'старшие'}[child['ui_profile']] }}{% if child['text_scale'] == 'large' %}, крупный текст{% endif %}{% if child['high_contrast'] %}, больше контраста{% endif %}{% if child['reduce_motion'] %}, без движения{% endif %}{% if not loop.last %}; {% endif %}{% endfor %}.
+      </p>
+      {% else %}
+      <p class="prerequisite-note">Вид экрана настраивается после карточки ученика.</p>
+      {% endif %}
+    </details>
+  </div>
+</section>
+
+<section class="family-overview" aria-labelledby="overview-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Проверка</p>
+      <h2 id="overview-title">Что уже настроено</h2>
+    </div>
+  </div>
+  <div class="overview-columns">
+    <div class="overview-card">
+      <h3><span aria-hidden="true">☺</span> Ученики</h3>
+      {% if children %}
+      <ul class="overview-list">
+        {% for child in children %}<li><span class="mini-avatar tone-{{ loop.index0 % 4 }}">{{ child['name'][:1] }}</span><span><strong>{{ child['name'] }}</strong><small>{{ child['grade'] }} класс</small></span><a href="{{ base }}/child/{{ child['id'] }}" aria-label="Открыть карточку {{ child['name'] }}">→</a></li>{% endfor %}
+      </ul>
+      {% else %}<p class="muted">Карточек пока нет.</p>{% endif %}
+    </div>
+    <div class="overview-card">
+      <h3><span aria-hidden="true">◆</span> Учётные записи</h3>
+      {% if accounts %}
+      <ul class="account-list">
+        {% for account in accounts %}<li><span><strong>{{ account['login'] }}</strong><small>{{ account['child_name'] or 'Родительский вход' }}</small></span><span class="role-badge">{{ 'родитель' if account['role'] == 'parent' else 'ученик' }}</span></li>{% endfor %}
+      </ul>
+      {% else %}<p class="muted">Учётных записей пока нет.</p>{% endif %}
+    </div>
+  </div>
+</section>
+
+<aside class="parent-shortcut">
+  <span class="shortcut-icon" aria-hidden="true">◆</span>
+  <div>
+    <strong>Как себя чувствует сервис</strong>
+    <span>Резервные копии, база, файлы — понятным языком.</span>
+  </div>
+  <a class="button button-soft" href="{{ base }}/parent/system">Открыть «Систему»</a>
+</aside>
 {% endblock %}

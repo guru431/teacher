@@ -1,17 +1,60 @@
 {% extends "base.html" %}
+{% block title %}Ученики{% endblock %}
 {% block content %}
-<h1>Кто занимается?</h1>
-<ul class="children">
-  {% for child in children %}
-  <li><a class="child-card" href="{{ base }}/child/{{ child['id'] }}">
-      {{ child['name'] }} <span>{{ child['grade'] }} класс</span>
-  </a></li>
+<section class="dashboard-hero">
+  <div class="hero-copy">
+    <div class="eyebrow"><span aria-hidden="true">✦</span> Семейная учебная</div>
+    <h1>Кто сегодня занимается?</h1>
+    <p>Выберите карточку ученика — там собраны предметы, учителя и текущие главы.</p>
+  </div>
+  <div class="hero-doodle" aria-hidden="true">
+    <div class="doodle-sun">✦</div>
+    <div class="doodle-book doodle-book-one"></div>
+    <div class="doodle-book doodle-book-two"></div>
+    <div class="doodle-book doodle-book-three"></div>
+  </div>
+</section>
+
+<section class="section-block" aria-labelledby="students-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Ваши ученики</p>
+      <h2 id="students-title">Выбрать карточку</h2>
+    </div>
+    <span class="count-badge">{{ children|length }}</span>
+  </div>
+
+  {% if children %}
+  <ul class="children-grid">
+    {% for child in children %}
+    <li>
+      <a class="student-card tone-{{ loop.index0 % 4 }}" href="{{ base }}/child/{{ child['id'] }}">
+        <span class="student-avatar" aria-hidden="true">{{ child['name'][:1] }}</span>
+        <span class="student-info">
+          <strong>{{ child['name'] }}</strong>
+          <span>{{ child['grade'] }} класс</span>
+        </span>
+        <span class="student-action" aria-hidden="true">→</span>
+      </a>
+    </li>
+    {% endfor %}
+  </ul>
   {% else %}
-  <li>Пока никого нет — заведите ребёнка в родительском разделе.</li>
-  {% endfor %}
-</ul>
-<p class="links">
-  <a href="{{ base }}/parent/children">Родительский раздел</a>
-</p>
-<form method="post" action="{{ base }}/logout"><button>Выйти</button></form>
+  <div class="empty-state">
+    <span class="empty-icon" aria-hidden="true">＋</span>
+    <h3>Пока нет ни одной карточки</h3>
+    <p>Добавьте ребёнка в родительском разделе — это займёт меньше минуты.</p>
+    <a class="button button-primary" href="{{ base }}/parent/children">Добавить ученика</a>
+  </div>
+  {% endif %}
+</section>
+
+<aside class="parent-shortcut">
+  <span class="shortcut-icon" aria-hidden="true">⚙</span>
+  <div>
+    <strong>Нужно что-то настроить?</strong>
+    <span>Добавить предмет, учебник, главу или новый вход.</span>
+  </div>
+  <a class="button button-soft" href="{{ base }}/parent/children">Открыть настройки</a>
+</aside>
 {% endblock %}

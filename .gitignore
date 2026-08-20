@@ -2,6 +2,8 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+# Артефакт `pip install -e .`
+*.egg-info/
 
 # Секреты: ключи живут в vault operations, сюда копируются значениями
 .env

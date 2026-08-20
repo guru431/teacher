@@ -12,8 +12,11 @@ python -m venv .venv
 .venv/bin/pip install -e ".[dev]"        # Windows: .venv\Scripts\pip
 cp .env.example .env                      # задать TEACHER_SESSION_SECRET,
                                           # TEACHER_BASE_PATH= и TEACHER_SECURE_COOKIES=0
-python -m pytest                          # быстрый набор, бюджет 60 секунд
+.venv/bin/python -m pytest                # быстрый набор, бюджет 60 секунд
 ```
+
+Тесты прогонять из `.venv`, а не из глобального Python: в глобальном лежат чужие
+пакеты, которых на сервере не будет, и проверка перестаёт быть воспроизводимой.
 
 Первая учётная запись заводится командой (окружение подгружается вручную — `.env` читает
 systemd, а не CLI):

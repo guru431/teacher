@@ -76,6 +76,83 @@ def test_parent_page_has_forms(client, parent_login):
     assert "<form" in page.text
 
 
+def test_parent_page_uses_names_instead_of_numeric_ids(client, parent_login):
+    """Связи выбираются по понятным именам, а не по id из отдельного списка."""
+    parent_login()
+    client.post("/parent/teachers", data={"full_name": "Иванова Мария Петровна"})
+    client.post(
+        "/parent/subjects",
+        data={"child_id": "1", "name": "Математика", "year": "2026", "teacher_id": "1"},
+    )
+
+    page = client.get("/parent/children")
+
+    assert '<select name="child_id"' in page.text
+    assert "Старший, 5 класс" in page.text
+    assert "Иванова Мария Петровна" in page.text
+    assert "Старший · Математика" in page.text
+
+
+def test_textbook_edition_and_year_are_saved_through_web(
+    client, parent_login, conn_factory
+):
+    """Редакция учебника — контракт: без неё номера задач могут не совпасть."""
+    parent_login()
+    client.post(
+        "/parent/subjects",
+        data={"child_id": "1", "name": "Математика", "year": "2026"},
+    )
+    client.post(
+        "/parent/textbooks",
+        data={
+            "subject_id": "1",
+            "title": "Математика 5 класс",
+            "authors": "Виленкин",
+            "edition": "2-е издание",
+            "year": "2025",
+        },
+    )
+
+    with conn_factory() as conn:
+        book = conn.execute(
+            "SELECT edition, year FROM textbook WHERE title = 'Математика 5 класс'"
+        ).fetchone()
+
+    assert dict(book) == {"edition": "2-е издание", "year": 2025}
+
+
+def test_current_chapter_rejects_mismatched_textbook(
+    client, parent_login, conn_factory
+):
+    """Ошибочная пара id не должна молча снимать верную текущую главу."""
+    parent_login()
+    client.post(
+        "/parent/subjects",
+        data={"child_id": "1", "name": "Математика", "year": "2026"},
+    )
+    client.post("/parent/textbooks", data={"subject_id": "1", "title": "Книга 1"})
+    client.post("/parent/textbooks", data={"subject_id": "1", "title": "Книга 2"})
+    client.post("/parent/chapters", data={"textbook_id": "1", "title": "Глава 1"})
+    client.post("/parent/chapters", data={"textbook_id": "2", "title": "Глава 2"})
+    client.post(
+        "/parent/chapters/current",
+        data={"textbook_id": "1", "chapter_id": "1"},
+    )
+
+    rejected = client.post(
+        "/parent/chapters/current",
+        data={"textbook_id": "1", "chapter_id": "2"},
+    )
+
+    with conn_factory() as conn:
+        current = conn.execute(
+            "SELECT title FROM chapter WHERE textbook_id = 1 AND is_current = 1"
+        ).fetchone()
+
+    assert rejected.status_code == 400
+    assert current["title"] == "Глава 1"
+
+
 def test_parent_creates_child_account(client, parent_login):
     parent_login()
     client.post("/parent/children", data={"name": "Младший", "grade": "1"})

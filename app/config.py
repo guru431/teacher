@@ -8,6 +8,7 @@ from pathlib import Path
 class Settings:
     db_path: Path
     files_root: Path
+    backup_dir: Path
     session_secret: str
     socket_path: str
     base_path: str
@@ -23,9 +24,15 @@ def get_settings() -> Settings:
     if not secret or secret.startswith("<") or secret == "change-me":
         raise RuntimeError("TEACHER_SESSION_SECRET не задан")
 
+    files_root = Path(os.environ["TEACHER_FILES_ROOT"])
+
     return Settings(
         db_path=Path(os.environ["TEACHER_DB_PATH"]),
-        files_root=Path(os.environ["TEACHER_FILES_ROOT"]),
+        files_root=files_root,
+        # По умолчанию — на шаре рядом с файлами: копия на том же диске, что и
+        # оригинал, не переживает потерю диска ВМ, а это единственная копия
+        # семейных данных.
+        backup_dir=Path(os.environ.get("TEACHER_BACKUP_DIR", str(files_root / "backups"))),
         session_secret=secret,
         socket_path=os.environ.get("TEACHER_SOCKET", "/run/teacher/web.sock"),
         # base_path может быть пустым (локальный запуск и тесты без прокси).

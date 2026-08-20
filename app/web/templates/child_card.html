@@ -1,25 +1,84 @@
 {% extends "base.html" %}
+{% block title %}{{ child['name'] }} · Карточка{% endblock %}
 {% block content %}
-<h1>{{ child['name'] }}, {{ child['grade'] }} класс</h1>
-<table class="subjects">
-  <tr><th>Предмет</th><th>Учитель</th><th>Учебники</th></tr>
+<section class="profile-hero">
+  <div class="profile-avatar tone-{{ child['id'] % 4 }}" aria-hidden="true">{{ child['name'][:1] }}</div>
+  <div class="profile-copy">
+    <p class="section-kicker">Карточка ученика</p>
+    <h1>{{ child['name'] }}</h1>
+    <span class="grade-pill"><span aria-hidden="true">★</span> {{ child['grade'] }} класс</span>
+  </div>
+  <div class="profile-message">
+    <span aria-hidden="true">✦</span>
+    <p><strong>Всё нужное под рукой</strong><br>Предметы, учителя и главы, которые проходят сейчас.</p>
+  </div>
+</section>
+
+<section class="section-block" aria-labelledby="subjects-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Школьная полка</p>
+      <h2 id="subjects-title">Мои предметы</h2>
+    </div>
+    <span class="count-badge">{{ subjects|length }}</span>
+  </div>
+
+  {% if subjects %}
+  <div class="subjects-grid">
   {% for subject in subjects %}
-  <tr>
-    <td>{{ subject['name'] }}</td>
-    <td>{{ subject['teacher_name'] or '—' }}</td>
-    <td>
+    <article class="subject-card subject-tone-{{ loop.index0 % 5 }}">
+      <header class="subject-card-header">
+        <span class="subject-icon" aria-hidden="true">{{ subject['name'][:1] }}</span>
+        <div>
+          <p>Предмет</p>
+          <h3>{{ subject['name'] }}</h3>
+        </div>
+      </header>
+
+      <dl class="subject-details">
+        <div>
+          <dt><span aria-hidden="true">☺</span> Учитель</dt>
+          <dd>{{ subject['teacher_name'] or 'Пока не указан' }}</dd>
+        </div>
+        <div>
+          <dt><span aria-hidden="true">▤</span> Учебники</dt>
+          <dd>
+            {% if textbooks[subject['id']] %}
+            <ul class="books-list">
       {% for book in textbooks[subject['id']] %}
-        {{ book['title'] }}{% if book['authors'] %} ({{ book['authors'] }}){% endif %}
-        {% if current[book['id']] %}<em>— сейчас: {{ current[book['id']]['title'] }}</em>{% endif %}<br>
-      {% else %}—{% endfor %}
-    </td>
-  </tr>
-  {% else %}
-  <tr><td colspan="3">Предметов пока нет.</td></tr>
+              <li>
+                <span class="book-title">{{ book['title'] }}</span>
+                {% if book['authors'] %}<small>{{ book['authors'] }}</small>{% endif %}
+                {% if current[book['id']] %}
+                <span class="current-chapter"><span aria-hidden="true">●</span> Сейчас: {{ current[book['id']]['title'] }}</span>
+                {% endif %}
+              </li>
+      {% endfor %}
+            </ul>
+            {% else %}
+            <span class="muted">Пока не добавлены</span>
+            {% endif %}
+          </dd>
+        </div>
+      </dl>
+    </article>
   {% endfor %}
-</table>
-<p class="links">
-  <a href="{{ base }}/">К списку</a>
-</p>
-<form method="post" action="{{ base }}/logout"><button>Выйти</button></form>
+  </div>
+  {% else %}
+  <div class="empty-state">
+    <span class="empty-icon" aria-hidden="true">▤</span>
+    <h3>Предметы ещё не добавлены</h3>
+    {% if is_parent %}
+    <p>Откройте настройки и соберите первую школьную полку.</p>
+    <a class="button button-primary" href="{{ base }}/parent/children">Добавить предмет</a>
+    {% else %}
+    <p>Попроси родителя добавить предметы и учебники.</p>
+    {% endif %}
+  </div>
+  {% endif %}
+</section>
+
+{% if is_parent %}
+<a class="back-link" href="{{ base }}/"><span aria-hidden="true">←</span> Ко всем ученикам</a>
+{% endif %}
 {% endblock %}
