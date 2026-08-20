@@ -119,7 +119,10 @@ def _main() -> None:
     keep = int(argv[argv.index("--keep") + 1]) if "--keep" in argv else DEFAULT_KEEP
 
     path = backup_database(settings.db_path, dest, now(), keep=keep)
-    print(f"копия готова: {path} ({verify_backup(path)} миграций)")
+    # Копия уже проверена внутри — на локальном диске. Открывать её здесь ещё
+    # раз нельзя: каталог назначения на CIFS, и SQLite оставил бы там пару
+    # `-wal`/`-shm` рядом с копией (замечено на живой шаре 2026-08-20).
+    print(f"копия готова: {path} ({path.stat().st_size // 1024} КБ)")
 
 
 if __name__ == "__main__":
