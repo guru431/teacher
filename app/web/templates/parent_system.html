@@ -40,13 +40,13 @@
         <small>{% if 'files' in problems %}Каталог для учебников и фотографий недоступен для записи.{% else %}Каталог доступен для записи.{% endif %}</small>
       </span>
     </li>
-    <li class="status-{{ 'good' if backup_age_hours is not none and backup_age_hours < 48 else 'warn' }}">
+    <li class="status-{{ 'good' if backup_age_hours is not none and backup_age_hours <= backup_max_age_hours else 'warn' }}">
       <span class="status-dot" aria-hidden="true"></span>
       <span>
         <strong>Резервные копии</strong>
         <small>
           {%- if backup_age_hours is none %}Ни одной копии ещё нет — данные существуют в единственном экземпляре.
-          {%- elif backup_age_hours < 48 %}Последняя копия сделана {{ backup_age_hours }} ч назад, всего копий: {{ backup_count }}.
+          {%- elif backup_age_hours <= backup_max_age_hours %}Последняя копия сделана {{ backup_age_hours }} ч назад, всего копий: {{ backup_count }}.
           {%- else %}Последней копии уже {{ backup_age_hours }} ч — похоже, ночная задача не отрабатывает.{% endif -%}
         </small>
       </span>

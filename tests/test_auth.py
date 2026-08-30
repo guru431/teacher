@@ -43,6 +43,21 @@ def test_password_hash_is_salted_and_verifiable():
     assert not verify_password("другой", first)
 
 
+@pytest.mark.parametrize(
+    "stored",
+    [
+        "",
+        "не-хэш-вовсе",
+        "scrypt$16384$8$1$не-base64$тоже-не-base64",
+        "scrypt$много$8$1$c2FsdA==$ZGlnZXN0",
+        "scrypt$3$8$1$c2FsdA==$ZGlnZXN0",
+    ],
+)
+def test_broken_password_hash_denies_entry_instead_of_crashing(stored):
+    """Испорченная строка в БД — это отказ во входе, а не 500 на каждой попытке."""
+    assert verify_password("любой", stored) is False
+
+
 def test_password_is_not_stored_in_plaintext(conn):
     create_account(conn, "mama", "секрет-родителя", role="parent", child_id=None, now=NOW)
 
@@ -149,6 +164,54 @@ def test_password_change_invalidates_old_session(client, parent_login, conn_fact
         set_password(conn, 1, "новый пароль")
 
     assert client.get("/parent/").status_code == 403
+
+
+def test_parent_session_expires_after_its_ttl(client, parent_login, monkeypatch):
+    """Срок родительской сессии проверяется инъекцией времени, а не ожиданием.
+
+    Ради этого `auth` читает часы через `app.clock.epoch`, а не `time.time()`:
+    иначе двенадцатичасовой срок можно проверить только двенадцатью часами.
+    """
+    from app.clock import epoch
+    from app.web import auth
+
+    parent_login()
+    assert client.get("/parent/").status_code == 200
+
+    later = epoch() + auth.PARENT_TTL + 1
+    monkeypatch.setattr(auth, "epoch", lambda: later)
+
+    assert client.get("/parent/").status_code == 403
+
+
+def test_form_from_a_foreign_page_is_rejected(client, parent_login):
+    """SameSite=Lax — единственный барьер, и он целиком на совести браузера."""
+    parent_login()
+    form = {"name": "Чужой", "grade": "5"}
+
+    from_outside = client.post(
+        "/parent/children", data=form, headers={"origin": "https://evil.example"}
+    )
+    by_fetch_metadata = client.post(
+        "/parent/children", data=form, headers={"sec-fetch-site": "cross-site"}
+    )
+
+    assert from_outside.status_code == 403
+    assert by_fetch_metadata.status_code == 403
+
+
+def test_form_from_our_own_page_still_works(client, parent_login):
+    """Проверка не должна ломать обычную отправку формы из браузера."""
+    parent_login()
+
+    added = client.post(
+        "/parent/children",
+        data={"name": "Свой", "grade": "5"},
+        headers={"origin": "http://testserver", "sec-fetch-site": "same-origin"},
+        follow_redirects=False,
+    )
+
+    assert added.status_code == 303
 
 
 def test_session_cookie_flags_in_production_mode(tmp_path, monkeypatch):

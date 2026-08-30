@@ -55,6 +55,23 @@ def reset_login_throttle():
     auth._GLOBAL_THROTTLE.clear()
 
 
+@pytest.fixture(autouse=True)
+def reset_share_probes():
+    """Пробы шары — состояние модуля, как и счётчики перебора.
+
+    Поток, повисший на «шаре» в одном тесте, не даёт запустить новую пробу с
+    тем же именем — и следующий тест получал бы degraded по причине, к его
+    предмету не относящейся.
+    """
+    yield
+    try:
+        from app import health
+    except ImportError:
+        return
+    with health._probes_lock:
+        health._probes_in_flight.clear()
+
+
 @pytest.fixture
 def conn_factory(settings_env):
     from contextlib import closing

@@ -1,5 +1,4 @@
 import sqlite3
-from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, Form, Request
@@ -7,10 +6,9 @@ from fastapi.responses import RedirectResponse
 from fastapi.templating import Jinja2Templates
 
 from app.accounts import create_account, set_password
-from app.backup import PREFIX, SUFFIX
 from app.clock import now
 from app.config import get_settings
-from app.health import readiness_problems
+from app.health import BACKUP_MAX_AGE_HOURS, backup_state, readiness_problems
 from app.profile.store import (
     add_child,
     add_subject,
@@ -197,16 +195,21 @@ def system_screen(request: Request, conn: sqlite3.Connection = Depends(get_conn)
     протухшую резервную копию раньше, чем она понадобится.
     """
     settings = get_settings()
-    problems = readiness_problems(settings.db_path, settings.files_root, MIGRATIONS)
+    moment = now()
+    problems = readiness_problems(
+        settings.db_path,
+        settings.files_root,
+        MIGRATIONS,
+        backup_dir=settings.backup_dir,
+        moment=moment,
+    )
     applied = list(
         conn.execute("SELECT name, applied_at FROM schema_migrations ORDER BY name")
     )
-    copies = sorted(settings.backup_dir.glob(f"{PREFIX}*{SUFFIX}")) if settings.backup_dir.exists() else []
-    last_backup = copies[-1] if copies else None
-    backup_age = None
-    if last_backup is not None:
-        made = datetime.fromtimestamp(last_backup.stat().st_mtime, tz=UTC)
-        backup_age = int((now() - made).total_seconds() // 3600)
+    # Каталог копий — на CIFS: читается пробой с ограниченным ожиданием, а не
+    # голым glob'ом. Зависшая шара сделала бы неоткрываемым весь экран.
+    state = backup_state(settings.backup_dir, moment)
+    backup_count, backup_age = state if state is not None else (0, None)
 
     return templates.TemplateResponse(
         request,
@@ -214,8 +217,11 @@ def system_screen(request: Request, conn: sqlite3.Connection = Depends(get_conn)
         {
             "problems": problems,
             "migrations": applied,
-            "backup_count": len(copies),
+            "backup_count": backup_count,
             "backup_age_hours": backup_age,
+            # Порог один и тот же для экрана и для /ready: иначе «Система»
+            # показывала бы зелёное там, где монитор уже отдаёт 503.
+            "backup_max_age_hours": BACKUP_MAX_AGE_HOURS,
             "authenticated": True,
             "is_parent": True,
             "active_page": "parent",

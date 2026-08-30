@@ -2,7 +2,10 @@ import re
 from pathlib import Path
 
 APP = Path(__file__).resolve().parent.parent / "app"
-FORBIDDEN = re.compile(r"date\.today\(\)|datetime\.now\(|datetime\.utcnow\(")
+# `time.time()` — тоже чтение календаря: на нём считается срок родительской
+# сессии, и без запрета этот срок невозможно проверить инъекцией времени.
+# `time.monotonic()` под запрет не попадает: это не календарь, а секундомер.
+FORBIDDEN = re.compile(r"date\.today\(\)|datetime\.now\(|datetime\.utcnow\(|time\.time\(")
 
 
 def test_no_direct_clock_reads_outside_clock_module():

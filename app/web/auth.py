@@ -11,6 +11,7 @@ from fastapi.templating import Jinja2Templates
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 
 from app.accounts import authenticate
+from app.clock import epoch
 from app.config import get_settings
 from app.validation import LOGIN_MAX, PASSWORD_MAX
 from app.web.deps import get_conn, template_globals
@@ -147,7 +148,7 @@ def current_account(request: Request, conn=Depends(get_conn)) -> dict:
     # Смена пароля обрывает все прежние сессии этой учётной записи.
     if payload.get("pw") != _password_fingerprint(row["password_hash"]):
         raise HTTPException(status_code=403, detail="Пароль изменился — войдите заново.")
-    if row["role"] == "parent" and time.time() - payload.get("at", 0) > PARENT_TTL:
+    if row["role"] == "parent" and epoch() - payload.get("at", 0) > PARENT_TTL:
         raise HTTPException(status_code=403, detail="Вход больше не действует — войдите заново.")
     return dict(row)
 
@@ -210,7 +211,7 @@ def login(
             {
                 "id": account["id"],
                 "pw": _password_fingerprint(account["password_hash"]),
-                "at": int(time.time()),
+                "at": int(epoch()),
             }
         ),
         path=_cookie_path(),

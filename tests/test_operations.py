@@ -35,23 +35,46 @@ def test_static_is_versioned_and_cacheable(client):
     assert "max-age=31536000" in style.headers["cache-control"]
 
 
-def test_ready_is_green_on_a_healthy_service(client):
+@pytest.fixture
+def fresh_backup(client):
+    """Свежая копия: без неё /ready честно отвечает 503 с контуром «backup»."""
+    from app.backup import backup_database
+    from app.clock import now
+    from app.config import get_settings
+
+    settings = get_settings()
+    backup_database(settings.db_path, settings.backup_dir, now())
+    return settings
+
+
+def _problems(settings_env, db_path, **overrides):
+    """Проверки контуров БД: копия подсовывается свежей, чтобы не мешала."""
+    return readiness_problems(
+        db_path,
+        overrides.get("files_root", settings_env / "files"),
+        MIGRATIONS,
+        backup_dir=overrides.get("backup_dir", settings_env / "backups"),
+        moment=overrides.get("moment", STAMP),
+    )
+
+
+def test_ready_is_green_on_a_healthy_service(client, fresh_backup):
     response = client.get("/ready")
 
     assert response.status_code == 200
     assert response.json() == {"status": "ok", "problems": []}
 
 
-def test_ready_notices_a_broken_database(client, settings_env):
+def test_ready_notices_a_broken_database(client, settings_env, fresh_backup):
     """/health отвечает 200 и с нечитаемой базой — этим он и бесполезен."""
     broken = settings_env / "нет-такого-каталога" / "teacher.db"
 
-    problems = readiness_problems(broken, settings_env / "files", MIGRATIONS)
+    problems = _problems(settings_env, broken, backup_dir=fresh_backup.backup_dir)
 
     assert "database" in problems
 
 
-def test_ready_notices_missing_migrations(client, settings_env, tmp_path):
+def test_ready_notices_missing_migrations(client, settings_env, tmp_path, fresh_backup):
     fresh = tmp_path / "fresh.db"
     conn = connect(fresh)
     migrate(conn, MIGRATIONS)
@@ -59,7 +82,53 @@ def test_ready_notices_missing_migrations(client, settings_env, tmp_path):
     conn.commit()
     conn.close()
 
-    assert "migrations" in readiness_problems(fresh, settings_env / "files", MIGRATIONS)
+    problems = _problems(settings_env, fresh, backup_dir=fresh_backup.backup_dir)
+
+    assert "migrations" in problems
+
+
+def test_ready_notices_a_missing_backup(client):
+    """Копий нет вовсе: единственный экземпляр семейных данных ничем не прикрыт."""
+    response = client.get("/ready")
+
+    assert response.status_code == 503
+    assert response.json()["problems"] == ["backup"]
+
+
+def test_ready_notices_a_stale_backup(client, settings_env, fresh_backup):
+    """Копия старше двух суток — это отсутствующая копия, и монитор её видит."""
+    from datetime import timedelta
+
+    from app.clock import now
+
+    problems = _problems(
+        settings_env,
+        fresh_backup.db_path,
+        backup_dir=fresh_backup.backup_dir,
+        moment=now() + timedelta(hours=49),
+    )
+
+    assert problems == ["backup"]
+
+
+def test_a_hung_share_degrades_instead_of_hanging_the_request(client, settings_env, monkeypatch):
+    """Повисшая CIFS не должна вешать /ready: Apache ждёт до 300 секунд.
+
+    Проба уходит в отдельный поток и не ждёт дольше SHARE_TIMEOUT; ответ —
+    честный degraded, а не растущая очередь запросов на зависшем IO.
+    """
+    import time
+
+    import app.health as health
+
+    monkeypatch.setattr(health, "SHARE_TIMEOUT", 0.05)
+    monkeypatch.setattr(health, "_write_probe", lambda _root: time.sleep(2))
+    started = time.monotonic()
+
+    problems = _problems(settings_env, settings_env / "teacher.db")
+
+    assert "files" in problems
+    assert time.monotonic() - started < 5, "запрос ждал зависшую шару"
 
 
 def test_ready_says_nothing_about_paths(client):
@@ -93,13 +162,36 @@ def test_backup_keeps_only_recent_copies(tmp_path):
     dest = tmp_path / "backups"
 
     for day in range(1, 6):
-        backup_database(source, dest, STAMP.replace(day=day), keep=3)
+        backup_database(source, dest, STAMP.replace(day=day), keep_days=3)
 
     assert sorted(path.name for path in dest.glob("teacher-*.db")) == [
+        "teacher-20260802-030000.db",
         "teacher-20260803-030000.db",
         "teacher-20260804-030000.db",
         "teacher-20260805-030000.db",
     ]
+
+
+def test_a_day_of_deploys_does_not_eat_the_history(tmp_path):
+    """Копия перед выкладкой пишется в тот же каталог с тем же префиксом.
+
+    При счёте по количеству день с пятнадцатью выкладками вытеснял всю
+    прошлую неделю, и «14 копий» означало не две недели, а один день.
+    """
+    source = tmp_path / "teacher.db"
+    conn = connect(source)
+    migrate(conn, MIGRATIONS)
+    conn.close()
+    dest = tmp_path / "backups"
+
+    for day in (3, 4):
+        backup_database(source, dest, STAMP.replace(day=day))
+    for hour in range(15):
+        backup_database(source, dest, STAMP.replace(day=15, hour=hour))
+
+    names = sorted(path.name for path in dest.glob("teacher-*.db"))
+    assert names[0] == "teacher-20260803-030000.db", "день выкладок съел историю"
+    assert len(names) == 17
 
 
 def test_backup_never_opens_sqlite_in_the_destination(tmp_path, monkeypatch):

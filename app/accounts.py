@@ -41,20 +41,29 @@ def hash_password(password: str) -> str:
 
 
 def verify_password(password: str, stored: str) -> bool:
+    """Испорченная запись — это отказ во входе, а не 500 на каждой попытке.
+
+    Разбор целиком в try: не только `split` умеет падать. Нечисловые параметры
+    даёт `int()`, обрезанную соль — `base64.b64decode` (его `binascii.Error`
+    наследует `ValueError`), недопустимое `n` — сам `scrypt`. Любая из этих
+    ошибок на одной битой строке `password_hash` иначе превращала бы вход
+    этого пользователя в вечную пятисотку вместо честного «неверный пароль».
+    """
     try:
         algorithm, n, r, p, salt_b64, digest_b64 = stored.split("$")
+        if algorithm != "scrypt":
+            return False
+        digest = hashlib.scrypt(
+            password.encode("utf-8"),
+            salt=base64.b64decode(salt_b64),
+            n=int(n),
+            r=int(r),
+            p=int(p),
+        )
+        expected = base64.b64decode(digest_b64)
     except ValueError:
         return False
-    if algorithm != "scrypt":
-        return False
-    digest = hashlib.scrypt(
-        password.encode("utf-8"),
-        salt=base64.b64decode(salt_b64),
-        n=int(n),
-        r=int(r),
-        p=int(p),
-    )
-    return secrets.compare_digest(digest, base64.b64decode(digest_b64))
+    return secrets.compare_digest(digest, expected)
 
 
 def _password_min(role: str) -> int:
@@ -133,8 +142,10 @@ def _main() -> None:
         raise SystemExit("использование: python -m app.accounts --add-parent <login>")
 
     password = getpass.getpass("пароль: ")
-    if len(password) < 8:
-        raise SystemExit("пароль короче 8 знаков")
+    # Порог берётся из validation, а не пишется числом: иначе CLI заводил бы
+    # учётные записи, которые не проходят проверку в интерфейсе.
+    if len(password) < PARENT_PASSWORD_MIN:
+        raise SystemExit(f"пароль короче {PARENT_PASSWORD_MIN} знаков")
     if password != getpass.getpass("ещё раз: "):
         raise SystemExit("пароли не совпали")
 

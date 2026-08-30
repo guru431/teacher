@@ -19,16 +19,16 @@ SQLite на CIFS не работают.
 
 import shutil
 import sqlite3
-import sys
 import tempfile
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from app.db import connect
 
 PREFIX = "teacher-"
 SUFFIX = ".db"
-DEFAULT_KEEP = 14
+STAMP_FORMAT = "%Y%m%d-%H%M%S"
+DEFAULT_KEEP_DAYS = 14
 
 
 class BackupBroken(RuntimeError):
@@ -57,10 +57,36 @@ def verify_backup(path: Path) -> int:
     return int(applied)
 
 
-def _prune(dest_dir: Path, keep: int) -> list[Path]:
-    """Удалить старые копии. Имена содержат дату, поэтому сортировка = хронология."""
+def stamp_of(path: Path) -> datetime | None:
+    """Дата из имени копии. None — имя не наше, такой файл трогать нельзя."""
+    try:
+        moment = datetime.strptime(path.name[len(PREFIX) : -len(SUFFIX)], STAMP_FORMAT)
+    except ValueError:
+        return None
+    return moment.replace(tzinfo=UTC)
+
+
+def _prune(dest_dir: Path, keep_days: int, now: datetime) -> list[Path]:
+    """Удалить копии старше keep_days суток.
+
+    Считается возраст, а не число файлов. Копия делается и ежедневно, и перед
+    каждой выкладкой, в один и тот же каталог с одним префиксом: при счёте по
+    количеству день с пятью выкладками вытеснял пять дней истории, и «14 копий»
+    означало не две недели, а пару дней. Ошибка в данных, замеченная через
+    неделю, оставалась без единой копии старше себя.
+
+    Самая свежая копия не удаляется никогда: даже протухшая копия лучше, чем
+    пустой каталог, а её возраст видно и на экране «Система», и в /ready.
+    """
     copies = sorted(dest_dir.glob(f"{PREFIX}*{SUFFIX}"))
-    removed = copies[:-keep] if keep and len(copies) > keep else []
+    if not keep_days or len(copies) < 2:
+        return []
+    edge = now - timedelta(days=keep_days)
+    removed = [
+        path
+        for path in copies[:-1]
+        if (made := stamp_of(path)) is not None and made < edge
+    ]
     for path in removed:
         path.unlink()
     return removed
@@ -71,12 +97,12 @@ def backup_database(
     dest_dir: Path,
     stamp: datetime,
     *,
-    keep: int = DEFAULT_KEEP,
+    keep_days: int = DEFAULT_KEEP_DAYS,
     name: str | None = None,
 ) -> Path:
     """Сделать проверенную копию и вернуть путь к ней."""
     dest_dir.mkdir(parents=True, exist_ok=True)
-    target = dest_dir / (name or f"{PREFIX}{stamp.strftime('%Y%m%d-%H%M%S')}{SUFFIX}")
+    target = dest_dir / (name or f"{PREFIX}{stamp.strftime(STAMP_FORMAT)}{SUFFIX}")
     partial = target.with_name(target.name + ".part")
     partial.unlink(missing_ok=True)
 
@@ -100,25 +126,33 @@ def backup_database(
 
     partial.replace(target)
     if name is None:
-        _prune(dest_dir, keep)
+        _prune(dest_dir, keep_days, stamp)
     return target
 
 
 def _main() -> None:
-    """python -m app.backup [--keep N] [--dest КАТАЛОГ]
+    """python -m app.backup [--keep-days N] [--dest КАТАЛОГ]
 
     Каталог по умолчанию — `TEACHER_BACKUP_DIR` (на шаре), потому что копия
     рядом с оригиналом не переживает потерю диска ВМ.
+
+    Разбор — argparse, а не поиск по argv: `--dest` последним словом давал
+    IndexError вместо внятного сообщения.
     """
+    import argparse
+
     from app.clock import now
     from app.config import get_settings
 
-    argv = sys.argv[1:]
-    settings = get_settings()
-    dest = Path(argv[argv.index("--dest") + 1]) if "--dest" in argv else settings.backup_dir
-    keep = int(argv[argv.index("--keep") + 1]) if "--keep" in argv else DEFAULT_KEEP
+    parser = argparse.ArgumentParser(prog="python -m app.backup", description="копия базы")
+    parser.add_argument("--dest", type=Path, metavar="КАТАЛОГ")
+    parser.add_argument("--keep-days", type=int, default=DEFAULT_KEEP_DAYS, metavar="N")
+    args = parser.parse_args()
 
-    path = backup_database(settings.db_path, dest, now(), keep=keep)
+    # Настройки читаются после разбора: `--help` не должен требовать .env.
+    settings = get_settings()
+    dest = args.dest or settings.backup_dir
+    path = backup_database(settings.db_path, dest, now(), keep_days=args.keep_days)
     # Копия уже проверена внутри — на локальном диске. Открывать её здесь ещё
     # раз нельзя: каталог назначения на CIFS, и SQLite оставил бы там пару
     # `-wal`/`-shm` рядом с копией (замечено на живой шаре 2026-08-20).

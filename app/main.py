@@ -1,5 +1,6 @@
 import sqlite3
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -8,6 +9,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from app.clock import now
 from app.config import get_settings
 from app.db import connect, migrate
 from app.errors import Conflict, Invalid, NotFound
@@ -18,6 +20,27 @@ from app.web.deps import MIGRATIONS, template_globals
 STATIC_DIR = Path(__file__).parent / "web" / "static"
 TEMPLATES_DIR = Path(__file__).parent / "web" / "templates"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+def _comes_from_elsewhere(request: Request) -> bool:
+    """Запрос отправлен страницей чужого сайта?
+
+    Оба заголовка необязательны: `Sec-Fetch-Site` шлют только браузеры,
+    `Origin` — не все и не всегда. Отсутствие обоих не считается уликой,
+    иначе отвалятся curl и монитор, у которых cookie взяться неоткуда.
+    Значение `none` — это набранный руками адрес, а не чужая страница.
+    """
+    site = request.headers.get("sec-fetch-site")
+    if site is not None and site not in ("same-origin", "none"):
+        return True
+
+    origin = request.headers.get("origin")
+    host = request.headers.get("host")
+    if origin is None or host is None:
+        return False
+    return urlsplit(origin).netloc.casefold() != host.casefold()
 
 
 def _error_page(request: Request, status_code: int, detail: str):
@@ -129,6 +152,21 @@ def create_app() -> FastAPI:
                 return _error_page(request, 413, "Слишком большой запрос.")
         return await call_next(request)
 
+    # Изменяющий запрос, пришедший с чужой страницы, отвергается до роутера.
+    # Сегодня cross-site POST не доносит cookie только из-за SameSite=Lax, а
+    # это целиком на совести браузера; Sec-Fetch-Site и Origin шлют те же
+    # браузеры и стоят десяток строк — второй замок на той же двери.
+    #
+    # Соседей по example.com (/other-app/, /other-crm/) это НЕ закрывает и закрыть не
+    # может: у них тот же origin. Их страница и cookie получает, и любую нашу
+    # страницу читает — вместе с любым токеном внутри неё. Граница между
+    # сервисами одного vhost проводится на уровне vhost, а не приложения.
+    @app.middleware("http")
+    async def reject_cross_origin_writes(request: Request, call_next) -> Response:
+        if request.method not in SAFE_METHODS and _comes_from_elsewhere(request):
+            return _error_page(request, 403, "Запрос пришёл с чужой страницы.")
+        return await call_next(request)
+
     # Страницы с именами детей не должны оседать в кэше браузера общего
     # планшета и в промежуточных кэшах: выход из учётной записи удаляет
     # cookie, но не ранее сохранённый HTML. Статика, наоборот, versioned
@@ -153,7 +191,13 @@ def create_app() -> FastAPI:
     @app.get("/ready")
     def ready(response: Response) -> dict[str, object]:
         settings = get_settings()
-        problems = readiness_problems(settings.db_path, settings.files_root, MIGRATIONS)
+        problems = readiness_problems(
+            settings.db_path,
+            settings.files_root,
+            MIGRATIONS,
+            backup_dir=settings.backup_dir,
+            moment=now(),
+        )
         if problems:
             response.status_code = 503
             return {"status": "degraded", "problems": problems}
