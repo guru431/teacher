@@ -33,12 +33,18 @@
   </div>
   <p class="login-hint">Введи свой логин и пароль — для родителя и каждого ученика они разные.</p>
 
+  {% if error %}
+  {# Сообщение над формой, а не отдельная страница ошибки: опечатка при вводе —
+     обычное дело, и возвращать за ней два нажатия и пустое поле логина незачем. #}
+  <p class="login-error" role="alert"><span aria-hidden="true">●</span> {{ error }}</p>
+  {% endif %}
+
   <form class="stack-form" method="post" action="{{ base }}/login">
     <label class="field">
       <span class="field-label">Логин</span>
       <span class="input-wrap">
         <span class="input-icon" aria-hidden="true">☺</span>
-        <input name="login" autocomplete="username" maxlength="64" placeholder="Например, misha" required autofocus>
+        <input name="login" autocomplete="username" maxlength="64" placeholder="Например, misha" value="{{ login_value or '' }}" required autofocus>
       </span>
     </label>
     <label class="field">

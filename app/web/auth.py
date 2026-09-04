@@ -1,19 +1,20 @@
 import hashlib
 import logging
+import sqlite3
 import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, Form, HTTPException, Request
+from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 from fastapi.templating import Jinja2Templates
-from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
+from itsdangerous import BadSignature, URLSafeTimedSerializer
 
 from app.accounts import authenticate
 from app.clock import epoch
 from app.config import get_settings
-from app.validation import LOGIN_MAX, PASSWORD_MAX
+from app.validation import LOGIN_MAX, PASSWORD_MAX, normalise_login
 from app.web.deps import get_conn, template_globals
 
 log = logging.getLogger("teacher.auth")
@@ -30,6 +31,11 @@ MAX_FAILS = 5
 # семье: достаточно пять раз подряд ошибиться под известным логином. Ведро с
 # дозаправкой сохраняет тормоз для перебора, но семья ждёт минуту, а не сеанс.
 LOGIN_REFILL_SECONDS = 60
+# Ведро на адрес. Ёмкость больше, чем на логин: за домашним адресом сидит вся
+# семья, и её попытки складываются. Стоит первым — исчерпав своё ведро, чужой
+# адрес перестаёт тратить жетоны общего, и вход семьи остаётся возможен.
+ADDRESS_CAPACITY = 20
+ADDRESS_REFILL_SECONDS = 30
 # Общий потолок на все логины сразу: счёт по логину не мешал перебирать с
 # новым логином на каждом запросе, а каждый запрос — это scrypt.
 GLOBAL_CAPACITY = 60
@@ -102,9 +108,8 @@ class Throttle:
         }
 
 
-# Тормоз на перебор — по логину, а не по IP: сервис за прокси и слушает
-# unix-сокет, X-Forwarded-For управляется клиентом.
 _LOGIN_THROTTLE = Throttle(MAX_FAILS, LOGIN_REFILL_SECONDS)
+_ADDRESS_THROTTLE = Throttle(ADDRESS_CAPACITY, ADDRESS_REFILL_SECONDS)
 _GLOBAL_THROTTLE = Throttle(GLOBAL_CAPACITY, GLOBAL_REFILL_SECONDS, max_keys=1)
 _CHECK_SLOTS = threading.BoundedSemaphore(CONCURRENT_CHECKS)
 
@@ -112,11 +117,44 @@ templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 router = APIRouter()
 
 
+class SessionInvalid(Exception):
+    """Войти нужно заново: cookie нет, она не действует или запись изменилась.
+
+    Не то же самое, что «этот раздел открыт только родителю»: там сессия
+    исправна и человеку некуда идти по ссылке «войти». Здесь же 403 заводил в
+    тупик — страница ошибки предлагала «Вернуться в учебную», то есть на `/`, а
+    тот отвечал тем же 403. С планшета в режиме приложения (`start_url` —
+    `/teacher/`) это первый экран: ребёнок, которому родитель сменил пароль,
+    видел ошибку и кнопку, ведущую на ту же ошибку.
+    """
+
+
+def client_address(request: Request) -> str | None:
+    """Адрес клиента — ПОСЛЕДНИЙ элемент `X-Forwarded-For`, а не первый.
+
+    До сокета доходит только Apache, а `mod_proxy_http` дописывает реальный
+    адрес соединения в конец заголовка. Первым элементам верить нельзя — их
+    прислал клиент; последнему можно, его поставил наш собственный прокси.
+    `request.client` не годится: uvicorn запущен с `forwarded_allow_ips="*"` и
+    подставляет туда как раз первый, клиентский элемент.
+
+    None — адреса нет вовсе (у клиента unix-сокета его и не бывает, а заголовок
+    прокси может не добавить). Тогда ведро по адресу пропускается: одно общее
+    ведро «неизвестный» на всю семью — это ровно тот тормоз, от которого адресное
+    ведро и должно избавлять.
+    """
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.rsplit(",", 1)[-1].strip() or None
+    client = request.client
+    return client.host if client is not None else None
+
+
 def _serializer() -> URLSafeTimedSerializer:
     return URLSafeTimedSerializer(get_settings().session_secret, salt="session")
 
 
-def _cookie_path() -> str:
+def cookie_path() -> str:
     return get_settings().base_path + "/"
 
 
@@ -131,25 +169,40 @@ def _password_fingerprint(password_hash: str) -> str:
     return hashlib.sha256(password_hash.encode("utf-8")).hexdigest()[:16]
 
 
+def session_ttl(role: str) -> int:
+    return PARENT_TTL if role == "parent" else CHILD_TTL
+
+
 def current_account(request: Request, conn=Depends(get_conn)) -> dict:
     raw = request.cookies.get(COOKIE_NAME)
     if not raw:
-        raise HTTPException(status_code=403, detail="Сюда нужно войти под своим логином.")
+        raise SessionInvalid("Сюда нужно войти под своим логином.")
     try:
-        payload = _serializer().loads(raw, max_age=CHILD_TTL)
-    except (BadSignature, SignatureExpired):
-        raise HTTPException(status_code=403, detail="Вход больше не действует — войдите заново.") from None
+        # Без `max_age`: срок считает `epoch()` ниже — по роли и по одним часам
+        # с остальным сервисом. itsdangerous читает системные часы сам, внутри
+        # библиотеки, и 180-дневный детский срок нельзя было бы проверить ничем,
+        # кроме календаря: правило «часы читает только clock.py» обходилось не
+        # строкой в app/, а зависимостью.
+        payload = _serializer().loads(raw)
+    except BadSignature:
+        raise SessionInvalid("Вход больше не действует — войдите заново.") from None
 
     row = conn.execute(
         "SELECT * FROM account WHERE id = ?", (payload.get("id"),)
     ).fetchone()
     if row is None:
-        raise HTTPException(status_code=403, detail="Этой учётной записи больше нет.")
+        raise SessionInvalid("Этой учётной записи больше нет.")
     # Смена пароля обрывает все прежние сессии этой учётной записи.
     if payload.get("pw") != _password_fingerprint(row["password_hash"]):
-        raise HTTPException(status_code=403, detail="Пароль изменился — войдите заново.")
-    if row["role"] == "parent" and epoch() - payload.get("at", 0) > PARENT_TTL:
-        raise HTTPException(status_code=403, detail="Вход больше не действует — войдите заново.")
+        raise SessionInvalid("Пароль изменился — войдите заново.")
+    # А это — «выйти на всех устройствах»: то же самое, но без нового пароля.
+    # Умолчание 0, а не None: после миграции у всех записей счётчик нулевой, и
+    # без умолчания первая же выкладка выгнала бы всю семью — включая ребёнка,
+    # у которого вход был запомнен на полгода.
+    if payload.get("sv", 0) != row["session_version"]:
+        raise SessionInvalid("Входы завершены на всех устройствах — войдите заново.")
+    if epoch() - payload.get("at", 0) > session_ttl(row["role"]):
+        raise SessionInvalid("Вход больше не действует — войдите заново.")
     return dict(row)
 
 
@@ -159,17 +212,54 @@ def require_parent(account: dict = Depends(current_account)) -> dict:
     return account
 
 
+def issue_session(response: Response, account: dict | sqlite3.Row) -> Response:
+    """Положить в ответ cookie сессии этой учётной записи.
+
+    Одно место на вход и на смену собственного пароля: смена обрывает все
+    сессии записи, включая ту, из которой её и сменили, и без переиздания
+    родитель отправлялся на форму входа сразу после нажатия «сменить пароль».
+    """
+    settings = get_settings()
+    response.set_cookie(
+        COOKIE_NAME,
+        _serializer().dumps(
+            {
+                "id": account["id"],
+                "pw": _password_fingerprint(account["password_hash"]),
+                "sv": account["session_version"],
+                "at": int(epoch()),
+            }
+        ),
+        path=cookie_path(),
+        max_age=session_ttl(account["role"]),
+        httponly=True,
+        secure=settings.secure_cookies,
+        samesite="lax",
+    )
+    return response
+
+
+def _login_screen(request: Request, *, error: str | None = None, login: str = "", status_code: int = 200):
+    return templates.TemplateResponse(
+        request,
+        "login.html",
+        {"error": error, "login_value": login, **template_globals()},
+        status_code=status_code,
+    )
+
+
 @router.get("/login")
 def login_page(request: Request):
-    return templates.TemplateResponse(request, "login.html", template_globals())
+    return _login_screen(request)
 
 
 @router.post("/login")
 def login(
+    request: Request,
     login: str = Form(...),
     password: str = Form(...),
     conn=Depends(get_conn),
-) -> RedirectResponse:
+):
     """Вход из браузера, поэтому ответ — переход на экран, а не JSON.
 
     Форму отправляет обычный браузер: тело ответа он покажет как есть, и
@@ -183,8 +273,19 @@ def login(
     if len(login) > LOGIN_MAX or len(password) > PASSWORD_MAX:
         raise HTTPException(status_code=400, detail="Логин или пароль неправдоподобно длинный.")
 
-    key = login.strip().casefold()
-    if not _LOGIN_THROTTLE.take(key) or not _GLOBAL_THROTTLE.take("all"):
+    # Ключ тот же, каким логин лежит в базе: иначе «Маша» и «маша» — один ключ
+    # для счётчика и две записи для базы, и пять ошибок под одним написанием
+    # выключали вход другому.
+    key = normalise_login(login)
+    address = client_address(request)
+    # Порядок важен. Адресное ведро первым: исчерпав его, бот перестаёт тратить
+    # жетоны общего ведра, и семья по-прежнему входит. Раньше фоновый перебор с
+    # двух запросов в секунду держал общее ведро на нуле, и 429 получали все.
+    if (
+        (address is not None and not _ADDRESS_THROTTLE.take(address))
+        or not _LOGIN_THROTTLE.take(key)
+        or not _GLOBAL_THROTTLE.take("all")
+    ):
         log.warning("login throttled: 429 (ключ длиной %d знаков)", len(key))
         raise HTTPException(status_code=429, detail="Слишком много попыток. Подождите минуту.")
 
@@ -199,32 +300,22 @@ def login(
         _CHECK_SLOTS.release()
 
     if account is None:
-        raise HTTPException(status_code=403, detail="Неверный логин или пароль.")
+        # Та же форма с сообщением, а не отдельная страница 403: иначе
+        # опечатавшийся первоклассник получает экран ошибки, кнопку «назад» и
+        # пустое поле логина вместо одной подсказки над формой.
+        return _login_screen(
+            request, error="Неверный логин или пароль.", login=login, status_code=403
+        )
 
     _LOGIN_THROTTLE.reset(key)
-    settings = get_settings()
     # Ребёнка на его карточку уводит уже корневой экран — здесь развилки нет.
-    response = RedirectResponse(settings.base_path + "/", status_code=303)
-    response.set_cookie(
-        COOKIE_NAME,
-        _serializer().dumps(
-            {
-                "id": account["id"],
-                "pw": _password_fingerprint(account["password_hash"]),
-                "at": int(epoch()),
-            }
-        ),
-        path=_cookie_path(),
-        max_age=PARENT_TTL if account["role"] == "parent" else CHILD_TTL,
-        httponly=True,
-        secure=settings.secure_cookies,
-        samesite="lax",
+    return issue_session(
+        RedirectResponse(get_settings().base_path + "/", status_code=303), account
     )
-    return response
 
 
 @router.post("/logout")
 def logout() -> RedirectResponse:
     response = RedirectResponse(get_settings().base_path + "/login", status_code=303)
-    response.delete_cookie(COOKIE_NAME, path=_cookie_path())
+    response.delete_cookie(COOKIE_NAME, path=cookie_path())
     return response

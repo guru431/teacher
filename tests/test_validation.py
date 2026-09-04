@@ -45,7 +45,7 @@ def test_implausible_year_is_refused(client, conn_factory):
 
 
 def test_password_of_spaces_is_not_a_password(client):
-    from app.web.routes_parent import create_child_account  # noqa: F401 — контракт формы
+    from app.web.routes_parent import create_login  # noqa: F401 — контракт формы
 
     from app.validation import clean_password
 

@@ -6,6 +6,8 @@
 учебник — доходила до пользователя как 500.
 """
 
+import sqlite3
+
 
 class Invalid(ValueError):
     """Ввод не прошёл доменную проверку — 400. Текст показывается человеку."""
@@ -17,3 +19,25 @@ class NotFound(LookupError):
 
 class Conflict(Exception):
     """Нарушен инвариант или уникальность — 409."""
+
+
+def translate_integrity_error(exc: sqlite3.IntegrityError) -> tuple[int, str]:
+    """Ошибка ограничения БД → код и понятная фраза, без единого слова из SQL.
+
+    Ограничения — часть контракта («один вход на ребёнка», «одна текущая
+    глава»), и попасть в них можно обычным вводом, а не только ошибкой в коде.
+
+    Живёт здесь, а не в main.py: в те же ограничения упирается
+    `python -m app.accounts`, и повторный `--add-parent mama` иначе печатал бы
+    traceback с именами таблиц вместо одной понятной строки.
+    """
+    text = str(exc).lower()
+    if "unique" in text and "account.login" in text:
+        return 409, "Такой логин уже занят — придумайте другой."
+    if "unique" in text and "account.child_id" in text:
+        return 409, "У этого ученика уже есть свой вход."
+    if "unique" in text:
+        return 409, "Такая запись уже есть."
+    if "foreign key" in text:
+        return 400, "Выбранной записи больше нет — обновите страницу и попробуйте снова."
+    return 400, "Эти данные не удалось сохранить: проверьте заполненные поля."

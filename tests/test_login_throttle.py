@@ -76,6 +76,60 @@ def test_rotating_logins_hit_the_shared_limit(client, accounts, monkeypatch):
     assert codes[-1] == 429, "перебор с новым логином на каждом запросе ничем не ограничен"
 
 
+def test_client_address_is_the_element_apache_appended():
+    """Начало `X-Forwarded-For` пишет клиент; последний элемент — наш прокси.
+
+    Довод «заголовок управляется клиентом, поэтому считаем только по логину»
+    для этой выкладки неверен: до сокета доходит один Apache, а `mod_proxy_http`
+    дописывает настоящий адрес соединения в конец.
+    """
+    from starlette.requests import Request
+
+    from app.web.auth import client_address
+
+    forged = Request(
+        {
+            "type": "http",
+            "headers": [(b"x-forwarded-for", b"203.0.113.1, 198.51.100.9")],
+            "client": ("127.0.0.1", 1),
+        }
+    )
+    # У клиента unix-сокета адреса нет вовсе: тогда ведро по адресу
+    # пропускается, а не складывает всю семью в одно ведро «неизвестный».
+    nameless = Request({"type": "http", "headers": [], "client": None})
+
+    assert client_address(forged) == "198.51.100.9"
+    assert client_address(nameless) is None
+
+
+def test_a_stranger_at_another_address_does_not_lock_out_the_family(
+    client, accounts, monkeypatch
+):
+    """Общее ведро возвращало приём «чужой выключает вход всей семье».
+
+    Бот с двумя запросами в секунду держал его на нуле, и 429 получали все.
+    Адресное ведро стоит первым: исчерпав своё, чужой адрес перестаёт тратить
+    жетоны общего.
+    """
+    monkeypatch.setattr("app.web.auth._ADDRESS_THROTTLE", Throttle(2, refill_seconds=3600))
+    stranger = {"x-forwarded-for": "203.0.113.7"}
+
+    codes = [
+        client.post(
+            "/login", data={"login": f"перебор-{number}", "password": "x" * 8}, headers=stranger
+        ).status_code
+        for number in range(3)
+    ]
+    ours = client.post(
+        "/login",
+        data={"login": "mama", "password": "секрет-родителя"},
+        headers={"x-forwarded-for": "198.51.100.50"},
+    )
+
+    assert codes[-1] == 429, "перебор с одного адреса ничем не ограничен"
+    assert ours.status_code == 200, "чужой перебор выключил вход семье"
+
+
 def test_overlong_credentials_are_refused_before_hashing(client, accounts):
     """scrypt от длинной строки стоит столько же CPU, сколько от настоящей."""
     huge = client.post("/login", data={"login": "mama", "password": "п" * 300})

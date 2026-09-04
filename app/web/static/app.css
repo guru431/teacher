@@ -51,6 +51,11 @@ h3 { font-size: 1.15rem; line-height: 1.3; }
   border-radius: 10px; transform: translateY(-160%);
 }
 .skip-link:focus { transform: translateY(0); }
+/* Подпись для экранного диктора там, где на экране её роль играет соседний текст */
+.visually-hidden {
+  position: absolute; overflow: hidden; width: 1px; height: 1px;
+  clip-path: inset(50%); white-space: nowrap;
+}
 .page-shell {
   position: relative; z-index: 1; display: flex; flex-direction: column;
   width: min(100%, 1168px); min-height: 100vh; margin: auto; padding: 0 24px;
@@ -123,7 +128,10 @@ h3 { font-size: 1.15rem; line-height: 1.3; }
   box-shadow: 0 10px 22px rgb(98 77 204 / 24%);
 }
 .button-soft { color: var(--violet-dark); background: var(--violet-soft); }
+.button-danger { color: white; background: var(--coral); box-shadow: 0 10px 22px rgb(233 111 97 / 24%); }
 .button-wide { width: 100%; min-height: 56px; }
+/* Мелкие действия в списках: «изменить», «удалить», «отметить». */
+.button-tiny { min-height: 38px; padding: 7px 14px; border-radius: 11px; font-size: .82rem; }
 .field { display: flex; min-width: 0; flex: 1 1 220px; flex-direction: column; gap: 7px; }
 .field-small { flex: 0 1 140px; }
 .field-label { font-size: .87rem; font-weight: 800; }
@@ -208,6 +216,11 @@ select { cursor: pointer; }
   border-radius: 18px; font-size: 1.55rem; place-items: center;
 }
 .login-hint { margin-bottom: 25px; color: var(--muted); font-size: .9rem; }
+.login-error {
+  display: flex; margin: 0 0 20px; padding: 13px 16px; align-items: center; gap: 9px;
+  color: #a3493e; background: var(--coral-soft); border-radius: 16px; font-size: .9rem;
+}
+.login-error span { color: var(--coral); }
 .stack-form { display: grid; gap: 17px; }
 .input-wrap { position: relative; display: block; }
 .input-wrap input { min-height: 54px; padding-left: 47px; }
@@ -347,6 +360,9 @@ select { cursor: pointer; }
 .subject-details dd { margin: 0; font-size: .9rem; font-weight: 700; }
 .books-list { display: grid; margin: 0; padding: 0; gap: 10px; list-style: none; }
 .books-list li { display: flex; flex-direction: column; gap: 2px; }
+/* Выбор текущей главы в карточке: место, куда родитель и так смотрит */
+.chapter-pick { display: flex; margin-top: 7px; flex-wrap: wrap; align-items: center; gap: 7px; }
+.chapter-pick select { min-width: 0; flex: 1 1 170px; min-height: 38px; padding: 6px 10px; font-size: .82rem; }
 .book-title { overflow-wrap: anywhere; }
 .books-list small { color: var(--muted); font-weight: 550; }
 .current-chapter { width: fit-content; margin-top: 5px; padding: 5px 9px; color: #22715e; background: var(--mint-soft); font-size: .73rem; }
@@ -407,19 +423,20 @@ select { cursor: pointer; }
 .overview-card { padding: 20px; background: white; border: 1px solid var(--line); border-radius: var(--radius); }
 .overview-card h3 { display: flex; margin-bottom: 16px; align-items: center; gap: 9px; }
 .overview-card h3 span { color: var(--violet); }
-.overview-list, .account-list { display: grid; margin: 0; padding: 0; gap: 9px; list-style: none; }
-.overview-list li, .account-list li {
-  display: flex; min-height: 58px; padding: 9px 11px; align-items: center; gap: 11px;
-  background: #fbfaf8; border-radius: 14px;
-}
 .mini-avatar { width: 38px; height: 38px; font-size: .9rem; }
-.overview-list li > span:nth-child(2), .account-list li > span:first-child { display: flex; min-width: 0; flex: 1; flex-direction: column; }
-.overview-list strong, .account-list strong { overflow: hidden; font-size: .88rem; text-overflow: ellipsis; }
-.overview-list small, .account-list small { color: var(--muted); font-size: .7rem; }
-.overview-list a {
-  display: grid; width: 36px; height: 36px; color: var(--violet-dark);
-  background: var(--violet-soft); border-radius: 12px; text-decoration: none; place-items: center;
+/* Запись в списке: сводка раскрывается в форму со своими значениями */
+.record { margin-bottom: 9px; background: #fbfaf8; border-radius: 14px; }
+.record > summary {
+  display: flex; min-height: 58px; padding: 9px 11px; align-items: center; gap: 11px;
+  border-radius: 14px; cursor: pointer;
 }
+.record[open] > summary { border-bottom: 1px solid var(--line); border-radius: 14px 14px 0 0; }
+.record > summary > span:not(.mini-avatar):not(.role-badge) { display: flex; min-width: 0; flex: 1; flex-direction: column; }
+.record summary strong { overflow: hidden; font-size: .88rem; text-overflow: ellipsis; }
+.record summary small { color: var(--muted); font-size: .7rem; }
+.record .compact-form { padding: 14px; border-top: 0; }
+.record .prerequisite-note { padding: 0 0 10px; background: none; border-top: 0; }
+.record-actions { display: flex; width: 100%; flex-wrap: wrap; gap: 8px; }
 .role-badge { padding: 5px 9px; color: var(--violet-dark); background: var(--violet-soft); font-size: .67rem; }
 
 /* Switches in setup forms */
@@ -476,6 +493,20 @@ select { cursor: pointer; }
   animation-duration: .01ms !important;
 }
 .motion-calm .button:hover, .motion-calm .student-card:hover { transform: none; }
+
+/* Подтверждение необратимых действий: удаление записи, новый учебный год */
+.confirm-card {
+  width: min(100%, 640px); margin: 0 auto; padding: clamp(26px, 5vw, 42px);
+  background: white; border: 1px solid var(--line); border-radius: var(--radius-lg); box-shadow: var(--shadow);
+}
+.confirm-card h1 { margin-bottom: 16px; font-size: clamp(1.5rem, 4vw, 2.1rem); }
+.confirm-note { margin-bottom: 12px; color: var(--muted); }
+.confirm-list { margin: 0 0 22px; padding-left: 22px; display: grid; gap: 6px; }
+.confirm-actions { display: flex; margin-top: 8px; flex-wrap: wrap; align-items: center; gap: 12px; }
+.confirm-warning {
+  margin: 20px 0 0; padding: 13px 16px; color: #a3493e;
+  background: var(--coral-soft); border-radius: 16px; font-size: .88rem;
+}
 
 /* Friendly errors */
 .error-layout { display: grid; width: min(100%, 620px); margin: auto; padding: 55px 0 75px; place-items: center; }

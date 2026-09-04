@@ -35,6 +35,30 @@ def add_textbook(
     return int(cursor.lastrowid)
 
 
+def update_textbook(
+    conn: sqlite3.Connection,
+    textbook_id: int,
+    title: str,
+    authors: str | None,
+    edition: str | None,
+    year: int | None,
+) -> None:
+    """Редакция правится наравне с названием: не та редакция — не те номера задач."""
+    updated = conn.execute(
+        "UPDATE textbook SET title = ?, authors = ?, edition = ?, year = ? WHERE id = ?",
+        (
+            clean_text(title, field="Название", max_length=TITLE_MAX),
+            clean_optional_text(authors, field="Авторы", max_length=AUTHORS_MAX),
+            clean_optional_text(edition, field="Редакция", max_length=EDITION_MAX),
+            clean_publish_year(year),
+            textbook_id,
+        ),
+    )
+    conn.commit()
+    if updated.rowcount != 1:
+        raise NotFound("Такого учебника нет.")
+
+
 def list_textbooks(conn: sqlite3.Connection, subject_id: int) -> list[sqlite3.Row]:
     return list(
         conn.execute(
@@ -68,6 +92,30 @@ def add_chapter(
     return int(cursor.lastrowid)
 
 
+def list_chapters(conn: sqlite3.Connection, textbook_id: int) -> list[sqlite3.Row]:
+    return list(
+        conn.execute(
+            "SELECT * FROM chapter WHERE textbook_id = ? ORDER BY id", (textbook_id,)
+        )
+    )
+
+
+def update_chapter(
+    conn: sqlite3.Connection, chapter_id: int, title: str, number: str | None
+) -> None:
+    updated = conn.execute(
+        "UPDATE chapter SET title = ?, number = ? WHERE id = ?",
+        (
+            clean_text(title, field="Название главы", max_length=TITLE_MAX),
+            clean_optional_text(number, field="Номер", max_length=CHAPTER_NUMBER_MAX),
+            chapter_id,
+        ),
+    )
+    conn.commit()
+    if updated.rowcount != 1:
+        raise NotFound("Такой главы нет.")
+
+
 def set_current_chapter(
     conn: sqlite3.Connection, textbook_id: int | None, chapter_id: int
 ) -> int:
@@ -99,6 +147,16 @@ def set_current_chapter(
         if marked.rowcount != 1:  # pragma: no cover — глава проверена выше
             raise NotFound("Такой главы нет.")
     return owner
+
+
+def clear_current_chapter(conn: sqlite3.Connection, textbook_id: int) -> None:
+    """Снять отметку текущей главы в учебнике.
+
+    Летом и между темами верного ответа на «что проходим сейчас» нет, а отметка
+    висела до тех пор, пока её не перебьют другой главой: снять её было нечем.
+    """
+    conn.execute("UPDATE chapter SET is_current = 0 WHERE textbook_id = ?", (textbook_id,))
+    conn.commit()
 
 
 def get_current_chapter(

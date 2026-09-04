@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}Новый учебный год{% endblock %}
+{% block content %}
+<section class="confirm-card">
+  <p class="section-kicker">Раз в году</p>
+  <h1>Начать {{ plan.year }}/{{ plan.year + 1 }} учебный год</h1>
+
+  {% if plan.started %}
+  <p class="confirm-note">Этот учебный год уже начат — повторно классы не переводятся.</p>
+  <a class="button button-primary" href="{{ base }}/parent/children">Вернуться к настройкам</a>
+  {% elif not plan.children %}
+  <p class="confirm-note">Пока нет ни одного ученика — переводить некого.</p>
+  <a class="button button-primary" href="{{ base }}/parent/children">Добавить ученика</a>
+  {% else %}
+  <p class="confirm-note">Каждый ученик перейдёт в следующий класс:</p>
+  <ul class="confirm-list">
+    {% for child in plan.children %}
+    <li>
+      {{ child.name }}: {{ child.grade }} класс →
+      {% if child.next_grade == child.grade %}остаётся (последний класс){% else %}{{ child.next_grade }} класс{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+
+  {# Предметы прошлого года копируются с теми же учителями и учебниками, но без
+     глав и отметок: главы — это прогресс прошлого года, а не план нового. #}
+  <form class="confirm-actions" method="post" action="{{ base }}/parent/school-year">
+    <label class="switch">
+      <input type="checkbox" name="copy_subjects" value="true" checked>
+      Перенести предметы прошлого года ({{ plan.subjects }}) с учителями и учебниками
+    </label>
+    <button class="button button-primary" type="submit">Начать учебный год</button>
+    <a class="button button-soft" href="{{ base }}/parent/children">Отмена</a>
+  </form>
+  <p class="confirm-warning">Отменить перевод потом нечем: класс придётся править вручную у каждого ученика.</p>
+  {% endif %}
+</section>
+{% endblock %}

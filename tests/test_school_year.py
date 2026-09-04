@@ -1,0 +1,138 @@
+"""Начало учебного года: перевод в следующий класс и перенос предметов.
+
+Операция необратима и повторяема — два нажатия подряд отправили бы
+пятиклассника в седьмой класс, поэтому факт начала года записывается в базе.
+"""
+
+from datetime import UTC, datetime
+
+import pytest
+
+from app.errors import Conflict
+from app.profile.store import (
+    add_child,
+    add_subject,
+    school_year_of,
+    school_year_plan,
+    start_school_year,
+)
+from app.textbooks.store import add_chapter, add_textbook
+
+MOMENT = datetime(2026, 9, 1, 8, 0, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("moment", "year"),
+    [
+        (datetime(2026, 9, 1, tzinfo=UTC), 2026),
+        (datetime(2026, 12, 31, tzinfo=UTC), 2026),
+        (datetime(2027, 1, 1, tzinfo=UTC), 2026),
+        (datetime(2027, 8, 31, tzinfo=UTC), 2026),
+        (datetime(2027, 9, 1, tzinfo=UTC), 2027),
+    ],
+)
+def test_school_year_is_counted_from_september(moment, year):
+    """Учебный год называется по сентябрю, а не по календарю."""
+    assert school_year_of(moment) == year
+
+
+def test_every_child_moves_up_a_grade(client, conn_factory):
+    with conn_factory() as conn:
+        add_child(conn, "Младший", grade=1)
+        add_child(conn, "Старший", grade=5)
+
+        start_school_year(conn, 2026, MOMENT, copy_subjects=False)
+        grades = [row["grade"] for row in conn.execute("SELECT grade FROM child ORDER BY id")]
+
+    assert grades == [2, 6]
+
+
+def test_the_last_grade_does_not_grow(client, conn_factory):
+    """Одиннадцатый класс последний, и `grade` ограничен схемой."""
+    with conn_factory() as conn:
+        add_child(conn, "Выпускник", grade=11)
+
+        start_school_year(conn, 2026, MOMENT, copy_subjects=False)
+
+        assert conn.execute("SELECT grade FROM child").fetchone()["grade"] == 11
+
+
+def test_subjects_move_with_their_teachers_and_textbooks(client, conn_factory):
+    with conn_factory() as conn:
+        child = add_child(conn, "Миша", grade=5)
+        subject = add_subject(conn, child, "Математика", year=2025, teacher_id=None)
+        book = add_textbook(conn, subject, "Математика 5 класс", edition="2-е издание")
+        add_chapter(conn, book, "Дроби")
+
+        moved = start_school_year(conn, 2026, MOMENT, copy_subjects=True)
+
+        fresh = conn.execute("SELECT id, name FROM subject WHERE year = 2026").fetchone()
+        books = list(conn.execute("SELECT title, edition FROM textbook WHERE subject_id = ?", (fresh["id"],)))
+        chapters = conn.execute(
+            "SELECT COUNT(*) FROM chapter ch JOIN textbook b ON b.id = ch.textbook_id"
+            " WHERE b.subject_id = ?",
+            (fresh["id"],),
+        ).fetchone()[0]
+
+    assert moved == {"children": 1, "subjects": 1, "textbooks": 1}
+    assert fresh["name"] == "Математика"
+    assert dict(books[0]) == {"title": "Математика 5 класс", "edition": "2-е издание"}
+    assert chapters == 0, "главы — это прогресс прошлого года, а не план нового"
+
+
+def test_subjects_stay_put_when_the_parent_says_so(client, conn_factory):
+    with conn_factory() as conn:
+        child = add_child(conn, "Миша", grade=5)
+        add_subject(conn, child, "Математика", year=2025)
+
+        start_school_year(conn, 2026, MOMENT, copy_subjects=False)
+
+        assert conn.execute("SELECT COUNT(*) FROM subject WHERE year = 2026").fetchone()[0] == 0
+
+
+def test_the_same_year_cannot_be_started_twice(client, conn_factory):
+    """Иначе двойное нажатие переводит пятиклассника в седьмой класс."""
+    with conn_factory() as conn:
+        add_child(conn, "Миша", grade=5)
+        start_school_year(conn, 2026, MOMENT, copy_subjects=False)
+
+        with pytest.raises(Conflict):
+            start_school_year(conn, 2026, MOMENT, copy_subjects=False)
+
+        assert conn.execute("SELECT grade FROM child").fetchone()["grade"] == 6
+
+
+def test_the_plan_changes_nothing_by_itself(client, conn_factory):
+    """Родитель должен видеть список до нажатия — операция необратима."""
+    with conn_factory() as conn:
+        add_child(conn, "Миша", grade=5)
+        add_subject(conn, add_child(conn, "Маша", grade=1), "Чтение", year=2025)
+
+        plan = school_year_plan(conn, 2026)
+
+        assert plan["children"][0] == {"name": "Миша", "grade": 5, "next_grade": 6}
+        assert plan["subjects"] == 1
+        assert plan["started"] is False
+        assert conn.execute("SELECT grade FROM child WHERE id = 1").fetchone()["grade"] == 5
+
+
+def test_the_screen_shows_the_plan_and_starts_the_year(client, parent_login, conn_factory):
+    parent_login()
+
+    screen = client.get("/parent/school-year")
+    started = client.post("/parent/school-year", data={"copy_subjects": "true"})
+    again = client.get("/parent/school-year")
+
+    with conn_factory() as conn:
+        grade = conn.execute("SELECT grade FROM child WHERE id = 1").fetchone()["grade"]
+
+    assert "Старший: 5 класс" in screen.text
+    assert started.status_code == 200
+    assert grade == 6
+    assert "уже начат" in again.text
+
+
+def test_the_school_year_screen_is_parent_only(client, child_login):
+    child_login()
+
+    assert client.get("/parent/school-year").status_code == 403

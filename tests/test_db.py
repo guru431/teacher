@@ -26,6 +26,27 @@ def test_migrate_creates_child_table(tmp_path):
     assert {"account", "child", "teacher", "subject", "textbook", "chapter"} <= names
 
 
+def test_deleted_rows_do_not_stay_in_the_file(tmp_path):
+    """docs/data-lifecycle.md обещает родителю, что удаление удаляет.
+
+    Без `secure_delete` SQLite оставляет содержимое строки в освободившейся
+    странице: удалённое имя ребёнка читается из файла обычным просмотрщиком до
+    ближайшего VACUUM.
+    """
+    from app.profile.store import add_child
+
+    database = tmp_path / "t.db"
+    conn = connect(database)
+    migrate(conn, MIGRATIONS)
+    child = add_child(conn, "Иннокентий", grade=5)
+    conn.execute("DELETE FROM child WHERE id = ?", (child,))
+    conn.commit()
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    conn.close()
+
+    assert "Иннокентий".encode() not in database.read_bytes()
+
+
 def test_foreign_keys_enforced(tmp_path):
     import sqlite3
 

@@ -13,6 +13,12 @@ def connect(db_path: Path) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
+    # docs/data-lifecycle.md обещает родителю, что удаление действительно удаляет
+    # строки, а не помечает их. По умолчанию SQLite оставляет содержимое в
+    # освободившихся страницах файла: удалённое имя ребёнка или реплика диалога
+    # читались бы с диска до ближайшего VACUUM. На базе такого размера
+    # перезапись страниц ничего не стоит, а обещание становится правдой.
+    conn.execute("PRAGMA secure_delete = ON")
     return conn
 
 
@@ -30,6 +36,13 @@ def migrate(
     `backup_dir` — куда положить копию базы перед первой же применяемой
     миграцией. Копия локальная и делается только при наличии данных.
     """
+    # Миграции, приводящие данные к виду, который задаёт код, зовут ту же
+    # функцию, что и код. Своими силами SQLite этого не может: `lower()` знает
+    # только латиницу — ровно та причина, по которой понадобилась 004.
+    from app.validation import normalise_login
+
+    conn.create_function("normalise_login", 1, normalise_login, deterministic=True)
+
     conn.execute(
         "CREATE TABLE IF NOT EXISTS schema_migrations ("
         " name TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"

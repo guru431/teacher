@@ -12,8 +12,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from app.clock import now
 from app.config import get_settings
 from app.db import connect, migrate
-from app.errors import Conflict, Invalid, NotFound
-from app.health import readiness_problems
+from app.errors import Conflict, Invalid, NotFound, translate_integrity_error
+from app.health import backup_state, readiness_problems
 from app.web import auth, routes_child, routes_parent
 from app.web.deps import MIGRATIONS, template_globals
 
@@ -43,39 +43,35 @@ def _comes_from_elsewhere(request: Request) -> bool:
     return urlsplit(origin).netloc.casefold() != host.casefold()
 
 
-def _error_page(request: Request, status_code: int, detail: str):
+def _error_page(
+    request: Request, status_code: int, detail: str, *, back_to_login: bool = False
+):
+    """Страница ошибки. Кнопка ведёт туда, где человеку что-то доступно.
+
+    `back_to_login` ставится, когда сессии нет или она больше не действует:
+    наличия cookie для этого мало. Cookie остаётся в браузере и после смены
+    пароля, и после удаления учётной записи, и по истечении срока — а `/` в
+    любом из этих случаев отвечает тем же отказом, что привёл сюда.
+    """
     settings = get_settings()
-    has_session = auth.COOKIE_NAME in request.cookies
+    home = not back_to_login and auth.COOKIE_NAME in request.cookies
     return templates.TemplateResponse(
         request,
         "error.html",
         {
             "status_code": status_code,
             "detail": detail,
-            "back_href": settings.base_path + ("/" if has_session else "/login"),
-            "back_label": "Вернуться в учебную" if has_session else "Вернуться ко входу",
+            "back_href": settings.base_path + ("/" if home else "/login"),
+            "back_label": "Вернуться в учебную" if home else "Вернуться ко входу",
             **template_globals(),
         },
         status_code=status_code,
     )
 
 
-def _translate_integrity_error(exc: sqlite3.IntegrityError) -> tuple[int, str]:
-    """Ошибка ограничения БД → код и понятная фраза, без единого слова из SQL.
-
-    Ограничения — часть контракта («один вход на ребёнка», «одна текущая
-    глава»), и попасть в них можно обычным вводом, а не только ошибкой в коде.
-    """
-    text = str(exc).lower()
-    if "unique" in text and "account.login" in text:
-        return 409, "Такой логин уже занят — придумайте другой."
-    if "unique" in text and "account.child_id" in text:
-        return 409, "У этого ученика уже есть свой вход."
-    if "unique" in text:
-        return 409, "Такая запись уже есть."
-    if "foreign key" in text:
-        return 400, "Выбранной записи больше нет — обновите страницу и попробуйте снова."
-    return 400, "Эти данные не удалось сохранить: проверьте заполненные поля."
+def _wants_html(request: Request) -> bool:
+    """Запрос от браузера, а не от монитора или curl."""
+    return "text/html" in request.headers.get("accept", "")
 
 
 def create_app() -> FastAPI:
@@ -112,6 +108,21 @@ def create_app() -> FastAPI:
         detail = exc.detail if isinstance(exc.detail, str) else "Что-то пошло не так"
         return _error_page(request, exc.status_code, detail)
 
+    # Сессии нет или она больше не действует. Браузеру — сразу форма входа, и
+    # cookie удаляется: держать недействительную незачем, а её наличие ещё и
+    # решало, куда вести кнопку на странице ошибки. Всем остальным (монитор,
+    # curl) — честный 403: их редирект на HTML-страницу только запутает.
+    @app.exception_handler(auth.SessionInvalid)
+    def session_invalid(request: Request, exc: auth.SessionInvalid):
+        if _wants_html(request):
+            response = RedirectResponse(
+                get_settings().base_path + "/login", status_code=303
+            )
+        else:
+            response = _error_page(request, 403, str(exc), back_to_login=True)
+        response.delete_cookie(auth.COOKIE_NAME, path=auth.cookie_path())
+        return response
+
     @app.exception_handler(RequestValidationError)
     def validation_error(request: Request, _exc: RequestValidationError):
         return _error_page(
@@ -137,7 +148,7 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(sqlite3.IntegrityError)
     def integrity_error(request: Request, exc: sqlite3.IntegrityError):
-        status_code, detail = _translate_integrity_error(exc)
+        status_code, detail = translate_integrity_error(exc)
         return _error_page(request, status_code, detail)
 
     # Форма входа — единственный анонимный роут, который что-то принимает.
@@ -171,14 +182,35 @@ def create_app() -> FastAPI:
     # планшета и в промежуточных кэшах: выход из учётной записи удаляет
     # cookie, но не ранее сохранённый HTML. Статика, наоборот, versioned
     # (?v=…), поэтому кэшируется надолго.
+    #
+    # Надолго — только удавшийся ответ. В окно выкладки, между `rm -rf app` и
+    # `cp -a`, статики на диске нет, и планшет запоминал HTML-страницу ошибки
+    # под адресом стилей на год вперёд. 304 сюда же: этим ответом браузер
+    # продлевает уже сохранённый файл, и `no-store` заставил бы его выбросить.
     @app.middleware("http")
     async def cache_headers(request: Request, call_next) -> Response:
         response = await call_next(request)
-        if "/static/" in request.url.path:
+        if "/static/" in request.url.path and response.status_code in (200, 304):
             response.headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
         else:
             response.headers["Cache-Control"] = "private, no-store"
             response.headers["Pragma"] = "no-cache"
+        # Ни строки JavaScript на страницах нет, поэтому политика ничего не
+        # ломает сегодня и превращает в no-op любой скрипт, внедрённый завтра.
+        # frame-ancestors — второй замок на той же двери, что и SameSite=Lax:
+        # cookie в чужой iframe не уходит, но и кадра теперь не будет.
+        #
+        # Часть этого уже ставит vhost (проверено 2026-09-05 на живом:
+        # `Strict-Transport-Security: max-age=15768000; includeSubDomains; preload`,
+        # `nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: SAMEORIGIN`).
+        # Приложение всё равно ставит своё: чужой конфиг может поменяться, а
+        # значения выбраны те же, чтобы два источника не спорили о разном.
+        # HSTS остаётся за Apache — он и владеет TLS.
+        response.headers.setdefault(
+            "Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'"
+        )
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
         return response
 
     # /health и /ready — единственные анонимные роуты кроме входа. /health
@@ -195,8 +227,7 @@ def create_app() -> FastAPI:
             settings.db_path,
             settings.files_root,
             MIGRATIONS,
-            backup_dir=settings.backup_dir,
-            moment=now(),
+            backup=backup_state(settings.backup_dir, now()),
         )
         if problems:
             response.status_code = 503

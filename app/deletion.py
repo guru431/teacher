@@ -1,0 +1,163 @@
+"""Удаление записей родительского раздела: что именно уйдёт и как это сказать.
+
+Каскады описаны в схеме (`ON DELETE CASCADE`), поэтому одна строка `DELETE` по
+ученику уносит его предметы, учебники, главы и вход. Родитель должен видеть это
+до нажатия, а не после — восстанавливать придётся из ночной копии, потеряв
+вместе с ошибкой и всё, что сделано за день.
+
+Виды перечислены здесь списком, а не собираются по схеме: заголовок и фразы
+пишутся для человека («учебников: 5»), а `PRAGMA foreign_key_list` даёт имена
+таблиц. Список короткий и меняется вместе с формами, которые эти записи заводят.
+"""
+
+import sqlite3
+from dataclasses import dataclass
+
+from app.errors import Conflict, NotFound
+
+
+class LastParent(Conflict):
+    """Удаляют единственный родительский вход — 409 с понятным текстом."""
+
+
+@dataclass(frozen=True)
+class Kind:
+    what: str
+    """Родительный падеж для заголовка: «Удалить ученика?»"""
+
+    table: str
+    title_sql: str
+    """SELECT одной колонки — как назвать запись на экране подтверждения."""
+
+    dependants: tuple[tuple[str, str], ...] = ()
+    """(что это, SELECT COUNT(*) с одним параметром). Ноль не показывается."""
+
+
+KINDS: dict[str, Kind] = {
+    "child": Kind(
+        what="ученика",
+        table="child",
+        title_sql="SELECT name FROM child WHERE id = ?",
+        dependants=(
+            ("предметов", "SELECT COUNT(*) FROM subject WHERE child_id = ?"),
+            (
+                "учебников",
+                "SELECT COUNT(*) FROM textbook b JOIN subject s ON s.id = b.subject_id"
+                " WHERE s.child_id = ?",
+            ),
+            (
+                "глав",
+                "SELECT COUNT(*) FROM chapter ch JOIN textbook b ON b.id = ch.textbook_id"
+                " JOIN subject s ON s.id = b.subject_id WHERE s.child_id = ?",
+            ),
+            ("входов ребёнка", "SELECT COUNT(*) FROM account WHERE child_id = ?"),
+        ),
+    ),
+    # Учитель — единственный, чьё удаление ничего не уносит: `ON DELETE SET NULL`
+    # оставляет предметы на месте, но без учителя. Так и написано.
+    "teacher": Kind(
+        what="учителя",
+        table="teacher",
+        title_sql="SELECT full_name FROM teacher WHERE id = ?",
+        dependants=(
+            (
+                "предметов останутся без учителя",
+                "SELECT COUNT(*) FROM subject WHERE teacher_id = ?",
+            ),
+        ),
+    ),
+    "subject": Kind(
+        what="предмет",
+        table="subject",
+        title_sql="SELECT name FROM subject WHERE id = ?",
+        dependants=(
+            ("учебников", "SELECT COUNT(*) FROM textbook WHERE subject_id = ?"),
+            (
+                "глав",
+                "SELECT COUNT(*) FROM chapter ch JOIN textbook b ON b.id = ch.textbook_id"
+                " WHERE b.subject_id = ?",
+            ),
+        ),
+    ),
+    "textbook": Kind(
+        what="учебник",
+        table="textbook",
+        title_sql="SELECT title FROM textbook WHERE id = ?",
+        dependants=(("глав", "SELECT COUNT(*) FROM chapter WHERE textbook_id = ?"),),
+    ),
+    "chapter": Kind(
+        what="главу",
+        table="chapter",
+        title_sql="SELECT title FROM chapter WHERE id = ?",
+        dependants=(
+            ("вложенных глав", "SELECT COUNT(*) FROM chapter WHERE parent_id = ?"),
+        ),
+    ),
+    "account": Kind(
+        what="вход",
+        table="account",
+        title_sql="SELECT login FROM account WHERE id = ?",
+    ),
+}
+
+
+def _kind(kind: str) -> Kind:
+    if kind not in KINDS:
+        raise NotFound("Такой записи нет.")
+    return KINDS[kind]
+
+
+def describe_deletion(
+    conn: sqlite3.Connection, kind: str, record_id: int
+) -> tuple[Kind, str, list[str]]:
+    """(вид, название записи, перечень того, что уйдёт вместе с ней)."""
+    described = _kind(kind)
+    row = conn.execute(described.title_sql, (record_id,)).fetchone()
+    if row is None:
+        raise NotFound("Такой записи нет.")
+    losses = []
+    for label, counting in described.dependants:
+        count = conn.execute(counting, (record_id,)).fetchone()[0]
+        if count:
+            losses.append(f"{label}: {count}")
+    return described, row[0], losses
+
+
+def delete_record(conn: sqlite3.Connection, kind: str, record_id: int) -> None:
+    """Удалить запись. Каскады доделывает сама база — на то они и в схеме.
+
+    Имя таблицы подставляется в SQL, потому что параметром его подставить
+    нельзя; берётся оно из `KINDS`, а не из запроса, поэтому в строку попадает
+    только то, что написано в этом файле.
+
+    Родительский вход проверяется на «последний» здесь же, в одной транзакции с
+    удалением: проверка снаружи разошлась бы с удалением на двух одновременных
+    запросах, и семья осталась бы без входа в настройки — заводится он только
+    командой на сервере.
+    """
+    described = _kind(kind)
+    with conn:
+        if kind == "account" and last_parent_account(conn, record_id):
+            raise LastParent(
+                "Это единственный родительский вход. Без него в настройки больше"
+                " не попасть — сначала заведите второй."
+            )
+        removed = conn.execute(f"DELETE FROM {described.table} WHERE id = ?", (record_id,))
+        if removed.rowcount != 1:
+            raise NotFound("Такой записи нет.")
+
+
+def last_parent_account(conn: sqlite3.Connection, account_id: int) -> bool:
+    """Это единственный оставшийся родительский вход?
+
+    Удалить его — значит закрыть родительский раздел навсегда: заводится
+    первая запись только командой на сервере, а без родителя некому завести
+    ни детей, ни новые входы.
+    """
+    row = conn.execute("SELECT role FROM account WHERE id = ?", (account_id,)).fetchone()
+    if row is None or row["role"] != "parent":
+        return False
+    others = conn.execute(
+        "SELECT COUNT(*) FROM account WHERE role = 'parent' AND id <> ?", (account_id,)
+    ).fetchone()[0]
+    return not others

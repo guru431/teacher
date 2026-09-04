@@ -7,7 +7,7 @@ from fastapi.templating import Jinja2Templates
 
 from app.config import get_settings
 from app.profile.store import list_children, list_subjects, view_classes
-from app.textbooks.store import get_current_chapter, list_textbooks
+from app.textbooks.store import get_current_chapter, list_chapters, list_textbooks
 from app.web.auth import current_account
 from app.web.deps import get_conn, template_globals
 
@@ -61,6 +61,17 @@ def child_card(
         for books in textbooks.values()
         for book in books
     }
+    # Главы нужны только родителю — для выбора текущей прямо здесь. Ребёнку их
+    # список не показывается и не запрашивается.
+    chapters = (
+        {
+            book["id"]: list_chapters(conn, book["id"])
+            for books in textbooks.values()
+            for book in books
+        }
+        if account["role"] == "parent"
+        else {}
+    )
     return templates.TemplateResponse(
         request,
         "child_card.html",
@@ -69,6 +80,7 @@ def child_card(
             "subjects": subjects,
             "textbooks": textbooks,
             "current": current,
+            "chapters": chapters,
             # Карточку открывают и ребёнок, и родитель, а вид задан ребёнком:
             # родитель должен видеть ровно тот экран, который настроил.
             "view_classes": view_classes(child),

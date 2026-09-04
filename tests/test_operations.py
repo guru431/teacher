@@ -35,6 +35,74 @@ def test_static_is_versioned_and_cacheable(client):
     assert "max-age=31536000" in style.headers["cache-control"]
 
 
+def test_a_missing_static_file_is_not_cached_for_a_year(client):
+    """В окно выкладки, между `rm -rf app` и `cp -a`, статики на диске нет.
+
+    Планшет запоминал HTML-страницу ошибки под адресом стилей на год вперёд, и
+    спасал только меняющийся `?v=` — неявная зависимость от того, что mtime
+    файлам выставляет `git archive`.
+    """
+    missing = client.get("/static/нет-такого-файла.css")
+
+    assert missing.status_code == 404
+    assert missing.headers["cache-control"] == "private, no-store"
+
+
+def test_pages_carry_the_security_headers(client):
+    """Ни строки JavaScript на страницах нет — политика ничего не ломает сегодня
+    и обезвреживает любой внедрённый завтра скрипт."""
+    headers = client.get("/login").headers
+
+    assert "default-src 'self'" in headers["content-security-policy"]
+    assert "frame-ancestors 'none'" in headers["content-security-policy"]
+    assert headers["x-content-type-options"] == "nosniff"
+    # То же значение, что уже ставит vhost: два источника не должны спорить.
+    assert headers["referrer-policy"] == "no-referrer"
+
+
+def test_readiness_probe_does_not_create_the_files_directory(client, settings_env):
+    """Опечатка в `TEACHER_FILES_ROOT` — это неисправность, а не повод завести
+    каталог на шаре и отчитаться «files в порядке»."""
+    missing = settings_env / "нет-такого-каталога"
+
+    problems = _problems(settings_env, settings_env / "teacher.db", files_root=missing)
+
+    assert "files" in problems
+    assert not missing.exists(), "проба завела каталог вместо того, чтобы сообщить о нём"
+
+
+def test_backup_age_is_read_from_the_name_not_the_file_time(tmp_path):
+    """mtime на CIFS ставит storage-host своими часами, метку в имени — debian.
+
+    Расхождение часов уводило `/ready` в 503 при свежей копии и показывало
+    родителю «сделана −3 ч назад».
+    """
+    import os
+    from datetime import timedelta
+
+    from app.health import backup_state
+
+    dest = tmp_path / "backups"
+    dest.mkdir()
+    (dest / "teacher-20260820-030000.db").write_bytes(b"")
+    wrong_clock = (STAMP + timedelta(days=400)).timestamp()
+    os.utime(dest / "teacher-20260820-030000.db", (wrong_clock, wrong_clock))
+
+    assert backup_state(dest, STAMP + timedelta(hours=5)) == (1, 5)
+
+
+def test_files_without_a_readable_stamp_are_ignored(tmp_path):
+    """Чужой файл в каталоге копий не должен считаться копией — `_prune` его
+    тоже не трогает."""
+    from app.health import backup_state
+
+    dest = tmp_path / "backups"
+    dest.mkdir()
+    (dest / "teacher-заметка.db").write_bytes(b"")
+
+    assert backup_state(dest, STAMP) == (0, None)
+
+
 @pytest.fixture
 def fresh_backup(client):
     """Свежая копия: без неё /ready честно отвечает 503 с контуром «backup»."""
@@ -49,12 +117,16 @@ def fresh_backup(client):
 
 def _problems(settings_env, db_path, **overrides):
     """Проверки контуров БД: копия подсовывается свежей, чтобы не мешала."""
+    from app.health import backup_state
+
     return readiness_problems(
         db_path,
         overrides.get("files_root", settings_env / "files"),
         MIGRATIONS,
-        backup_dir=overrides.get("backup_dir", settings_env / "backups"),
-        moment=overrides.get("moment", STAMP),
+        backup=backup_state(
+            overrides.get("backup_dir", settings_env / "backups"),
+            overrides.get("moment", STAMP),
+        ),
     )
 
 
@@ -250,6 +322,27 @@ def test_migration_makes_a_copy_before_touching_a_filled_database(tmp_path):
     assert fresh == expected
     saved = tmp_path / "backups" / f"before-{expected[0]}.db"
     assert verify_backup(saved) == 1
+
+
+def test_migration_normalises_logins_written_before_it(tmp_path):
+    """Старые строки приводит к одному виду миграция, а не `lower()`.
+
+    SQLite складывает регистр только у латиницы — ровно та причина, по которой
+    не годился `COLLATE NOCASE`, поэтому migrate() отдаёт SQL ту же функцию,
+    которой пользуется код.
+    """
+    conn = connect(tmp_path / "teacher.db")
+    migrate(conn, MIGRATIONS)
+    conn.execute(
+        "INSERT INTO account (login, password_hash, role, child_id, created_at)"
+        " VALUES ('Маша', 'scrypt$нестрашно', 'parent', NULL, '2026-08-19')"
+    )
+    conn.execute("DELETE FROM schema_migrations WHERE name = '004_login_normalisation.sql'")
+    conn.commit()
+
+    migrate(conn, MIGRATIONS)
+
+    assert conn.execute("SELECT login FROM account").fetchone()["login"] == "маша"
 
 
 def test_failed_migration_leaves_no_half_applied_schema(tmp_path):

@@ -1,8 +1,10 @@
 import sqlite3
+from datetime import datetime
 
-from app.errors import Invalid, NotFound
+from app.errors import Conflict, Invalid, NotFound
 from app.validation import (
     FULL_NAME_MAX,
+    GRADE_MAX,
     NAME_MAX,
     PUBLISH_YEAR_MAX,
     PUBLISH_YEAR_MIN,
@@ -18,6 +20,18 @@ MOTIVATION_MODES = frozenset({"calm", "game"})
 UI_PROFILES = frozenset({"auto", "junior", "senior"})
 TEXT_SCALES = frozenset({"normal", "large"})
 JUNIOR_GRADE_MAX = 4
+# Учебный год начинается в сентябре.
+SCHOOL_YEAR_START_MONTH = 9
+
+
+def school_year_of(moment: datetime) -> int:
+    """Год начала учебного года: сентябрь–декабрь — текущий, январь–август — прошлый.
+
+    Год — именно начало, а не «нынешний календарный»: подпись «2026» посреди
+    мая двусмысленна (2026/27 или 2025/26?), а зашитая в шаблон — ещё и неверна
+    с января. Момент передаётся аргументом: часы читает только `app.clock`.
+    """
+    return moment.year if moment.month >= SCHOOL_YEAR_START_MONTH else moment.year - 1
 
 
 def add_child(
@@ -42,6 +56,17 @@ def add_child(
 
 def list_children(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     return list(conn.execute("SELECT * FROM child ORDER BY id"))
+
+
+def update_child(conn: sqlite3.Connection, child_id: int, name: str, grade: int) -> None:
+    """Имя и класс. Проверки те же, что при добавлении: границы живут в одном месте."""
+    updated = conn.execute(
+        "UPDATE child SET name = ?, grade = ? WHERE id = ?",
+        (clean_text(name, field="Имя", max_length=NAME_MAX), clean_grade(grade), child_id),
+    )
+    conn.commit()
+    if updated.rowcount != 1:
+        raise NotFound("Такого ученика нет.")
 
 
 def set_child_view(
@@ -112,6 +137,95 @@ def add_teacher(
     return int(cursor.lastrowid)
 
 
+def school_year_plan(conn: sqlite3.Connection, year: int) -> dict:
+    """Что произойдёт при переходе на учебный год `year`. Ничего не меняет.
+
+    Отдельно от самого перехода: он необратим, и родитель должен видеть список
+    заранее — кого в какой класс и сколько предметов перенесётся.
+    """
+    children = [
+        {
+            "name": row["name"],
+            "grade": row["grade"],
+            "next_grade": min(row["grade"] + 1, GRADE_MAX),
+        }
+        for row in conn.execute("SELECT name, grade FROM child ORDER BY id")
+    ]
+    return {
+        "year": year,
+        "children": children,
+        "subjects": conn.execute(
+            "SELECT COUNT(*) FROM subject WHERE year = ?", (year - 1,)
+        ).fetchone()[0],
+        "started": bool(
+            conn.execute("SELECT 1 FROM school_year WHERE year = ?", (year,)).fetchone()
+        ),
+    }
+
+
+def start_school_year(
+    conn: sqlite3.Connection, year: int, moment: datetime, *, copy_subjects: bool
+) -> dict[str, int]:
+    """Перевести детей в следующий класс и, если нужно, перенести предметы.
+
+    Каждый сентябрь класс ребёнка приходилось либо перезаводить руками, либо
+    жить с прошлогодним на карточке: `grade` не менялся ниоткуда, а у предметов
+    есть `year`, но нет понятия «прошлый».
+
+    Одиннадцатиклассник остаётся в одиннадцатом: школа кончилась, а `grade`
+    ограничен схемой. Предметы копируются с теми же учителями и учебниками, но
+    без глав и отметок — это прогресс прошлого года, а не план нового.
+
+    Целиком или никак: перевод классов без переноса предметов оставил бы
+    карточки полупустыми, и понять, докуда дошло, было бы нечем.
+    """
+    moved: dict[str, int] = {"children": 0, "subjects": 0, "textbooks": 0}
+    with conn:
+        started = conn.execute(
+            "INSERT OR IGNORE INTO school_year (year, started_at) VALUES (?, ?)",
+            (year, moment.isoformat()),
+        )
+        if not started.rowcount:
+            raise Conflict(f"Учебный год {year}/{(year + 1) % 100:02d} уже начат.")
+
+        moved["children"] = conn.execute(
+            "UPDATE child SET grade = grade + 1 WHERE grade < ?", (GRADE_MAX,)
+        ).rowcount
+        if not copy_subjects:
+            return moved
+
+        for subject in conn.execute(
+            "SELECT id, child_id, name, teacher_id FROM subject WHERE year = ?", (year - 1,)
+        ).fetchall():
+            fresh = conn.execute(
+                "INSERT INTO subject (child_id, name, year, teacher_id) VALUES (?, ?, ?, ?)",
+                (subject["child_id"], subject["name"], year, subject["teacher_id"]),
+            ).lastrowid
+            moved["subjects"] += 1
+            moved["textbooks"] += conn.execute(
+                "INSERT INTO textbook (subject_id, title, authors, edition, year)"
+                " SELECT ?, title, authors, edition, year FROM textbook WHERE subject_id = ?",
+                (fresh, subject["id"]),
+            ).rowcount
+    return moved
+
+
+def update_teacher(
+    conn: sqlite3.Connection, teacher_id: int, full_name: str, short_name: str | None
+) -> None:
+    updated = conn.execute(
+        "UPDATE teacher SET full_name = ?, short_name = ? WHERE id = ?",
+        (
+            clean_text(full_name, field="Полное имя", max_length=FULL_NAME_MAX),
+            clean_optional_text(short_name, field="Короткая подпись", max_length=NAME_MAX),
+            teacher_id,
+        ),
+    )
+    conn.commit()
+    if updated.rowcount != 1:
+        raise NotFound("Такого учителя нет.")
+
+
 def add_subject(
     conn: sqlite3.Connection,
     child_id: int,
@@ -130,6 +244,29 @@ def add_subject(
     )
     conn.commit()
     return int(cursor.lastrowid)
+
+
+def update_subject(
+    conn: sqlite3.Connection,
+    subject_id: int,
+    name: str,
+    year: int,
+    teacher_id: int | None,
+) -> None:
+    """Название, учебный год и учитель. Ребёнок не меняется: это был бы перенос
+    предмета между детьми вместе с учебниками и главами — другая операция."""
+    updated = conn.execute(
+        "UPDATE subject SET name = ?, year = ?, teacher_id = ? WHERE id = ?",
+        (
+            clean_text(name, field="Название предмета", max_length=SUBJECT_MAX),
+            clean_school_year(year),
+            teacher_id,
+            subject_id,
+        ),
+    )
+    conn.commit()
+    if updated.rowcount != 1:
+        raise NotFound("Такого предмета нет.")
 
 
 def list_subjects(conn: sqlite3.Connection, child_id: int) -> list[sqlite3.Row]:

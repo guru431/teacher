@@ -84,6 +84,24 @@ def test_login_is_case_insensitive_and_unique(conn):
         create_account(conn, "Mama", "другой пароль", role="parent", child_id=None, now=NOW)
 
 
+def test_cyrillic_login_is_case_insensitive_too(conn):
+    """`COLLATE NOCASE` складывает 26 латинских букв и ничего больше.
+
+    Семья русскоязычная: завести «Маша» ничто не мешает, а первоклассник с Caps
+    Lock на планшете получал отказ, неотличимый от неверного пароля. Регистр
+    складывает Python до запроса — иначе «Маша» и «маша» были бы двумя записями
+    для базы и одним ключом для счётчика перебора.
+    """
+    import sqlite3
+
+    create_account(conn, "Маша", "пароль-маши", role="parent", child_id=None, now=NOW)
+
+    assert authenticate(conn, "маша", "пароль-маши") is not None
+    assert authenticate(conn, "МАША", "пароль-маши") is not None
+    with pytest.raises(sqlite3.IntegrityError):
+        create_account(conn, "МАША", "другой пароль", role="parent", child_id=None, now=NOW)
+
+
 def test_child_account_requires_child_id(conn):
     import sqlite3
 
@@ -182,6 +200,110 @@ def test_parent_session_expires_after_its_ttl(client, parent_login, monkeypatch)
     monkeypatch.setattr(auth, "epoch", lambda: later)
 
     assert client.get("/parent/").status_code == 403
+
+
+def test_child_session_lives_longer_than_the_parent_one(client, child_login, monkeypatch):
+    """Оба срока считает `app.clock`, а не часы itsdangerous.
+
+    Иначе 180-дневный детский срок проверяется только календарём, а у одного
+    понятия оказывается два источника времени.
+    """
+    from app.clock import epoch
+    from app.web import auth
+
+    child_login()
+    started = epoch()
+
+    monkeypatch.setattr(auth, "epoch", lambda: started + auth.PARENT_TTL + 1)
+    assert client.get("/child/1").status_code == 200, "ребёнку выдан родительский срок"
+
+    monkeypatch.setattr(auth, "epoch", lambda: started + auth.CHILD_TTL + 1)
+    assert client.get("/child/1").status_code == 403
+
+
+def test_invalid_session_sends_a_browser_to_the_login_form(client, parent_login, monkeypatch):
+    """403 с кнопкой на `/`, который отвечает тем же 403, — это тупик.
+
+    С планшета в режиме приложения `/` и есть первый экран: ребёнок, которому
+    сменили пароль, видел ошибку и кнопку, ведущую на ту же ошибку.
+    """
+    from app.clock import epoch
+    from app.web import auth
+
+    parent_login()
+    monkeypatch.setattr(auth, "epoch", lambda: epoch() + auth.PARENT_TTL + 1)
+
+    page = client.get("/", headers={"accept": "text/html"}, follow_redirects=False)
+
+    assert page.status_code == 303
+    assert page.headers["location"] == "/login"
+    assert "Max-Age=0" in page.headers["set-cookie"], "недействительная cookie осталась в браузере"
+
+
+def test_invalid_session_still_answers_403_to_a_monitor(client):
+    """Монитору и curl нужен код, а не переход на страницу входа."""
+    assert client.get("/").status_code == 403
+
+
+def test_wrong_password_returns_the_form_with_a_message(client, accounts):
+    """Опечатка — не повод показывать экран ошибки с пустым полем логина."""
+    answer = client.post("/login", data={"login": "mama", "password": "не тот"})
+
+    assert answer.status_code == 403
+    assert "Неверный логин или пароль." in answer.text
+    assert 'name="password"' in answer.text, "форма исчезла — вводить заново негде"
+    assert 'value="mama"' in answer.text, "логин очищен, набирать заново"
+
+
+def test_parent_stays_signed_in_after_changing_own_password(client, parent_login):
+    """Смена пароля обрывает сессии записи — включая ту, из которой её сменили."""
+    parent_login()
+
+    changed = client.post(
+        "/parent/accounts/password", data={"account_id": "1", "password": "новый пароль"}
+    )
+
+    assert changed.status_code == 200
+    assert client.get("/parent/children").status_code == 200, "родителя выбросило со своего же экрана"
+
+
+def test_changing_someone_elses_password_ends_their_session(client, parent_login, child_login):
+    """А вот чужую сессию смена пароля обязана оборвать — это и есть отзыв доступа."""
+    child_login()
+    child = client.cookies.get("teacher_session")
+
+    parent_login()
+    client.post("/parent/accounts/password", data={"account_id": "2", "password": "новый пароль"})
+
+    client.cookies.set("teacher_session", child)
+    assert client.get("/child/1").status_code == 403
+
+
+def test_ending_all_sessions_revokes_a_copied_cookie(client, parent_login, child_login):
+    """Отзыв доступа без нового пароля: детская сессия живёт полгода.
+
+    «Выйти» удаляет cookie только в том браузере, где нажато, — скопированная
+    остаётся действующей до конца срока, а сменить пароль значит заставить
+    семилетку выучить новый.
+    """
+    child_login()
+    stolen = client.cookies.get("teacher_session")
+
+    parent_login()
+    client.post("/parent/accounts/end-sessions", data={"account_id": "2"})
+
+    client.cookies.set("teacher_session", stolen)
+    assert client.get("/child/1").status_code == 403
+
+
+def test_ending_own_sessions_keeps_the_current_one(client, parent_login):
+    """Свой вход завершают, когда потерян телефон, — не выходя при этом сами."""
+    parent_login()
+
+    ended = client.post("/parent/accounts/end-sessions", data={"account_id": "1"})
+
+    assert ended.status_code == 200
+    assert client.get("/parent/children").status_code == 200
 
 
 def test_form_from_a_foreign_page_is_rejected(client, parent_login):

@@ -17,6 +17,11 @@ def cheap_password_hashing(monkeypatch):
 
 @pytest.fixture
 def settings_env(tmp_path, monkeypatch):
+    # Каталог файлов создаётся здесь, а не пробой готовности: на хосте его
+    # заводят один раз руками, с проверкой записи от `teacher` (deploy/install.md).
+    # Проба только наблюдает — иначе опечатка в пути молча создавала бы чужой
+    # каталог на шаре и отчитывалась «files в порядке».
+    (tmp_path / "files").mkdir()
     monkeypatch.setenv("TEACHER_DB_PATH", str(tmp_path / "teacher.db"))
     monkeypatch.setenv("TEACHER_FILES_ROOT", str(tmp_path / "files"))
     monkeypatch.setenv("TEACHER_SESSION_SECRET", "test-secret")
@@ -52,6 +57,7 @@ def reset_login_throttle():
     except ImportError:
         return
     auth._LOGIN_THROTTLE.clear()
+    auth._ADDRESS_THROTTLE.clear()
     auth._GLOBAL_THROTTLE.clear()
 
 

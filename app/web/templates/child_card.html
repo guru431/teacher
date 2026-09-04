@@ -52,6 +52,24 @@
                 {% if current[book['id']] %}
                 <span class="current-chapter"><span aria-hidden="true">●</span> Сейчас: {{ current[book['id']]['title'] }}</span>
                 {% endif %}
+                {# Отметка главы — единственное, что родитель делает каждую
+                   неделю, а лежала она в разделе первичной настройки, в одном
+                   списке на все главы всех учебников обоих детей. Здесь выбор
+                   ограничен главами этой книги. Ребёнку — только чтение. #}
+                {% if is_parent and chapters[book['id']] %}
+                <form class="chapter-pick" method="post" action="{{ base }}/parent/chapters/current">
+                  <input type="hidden" name="textbook_id" value="{{ book['id'] }}">
+                  <input type="hidden" name="child_id" value="{{ child['id'] }}">
+                  <label class="visually-hidden" for="chapter-{{ book['id'] }}">Текущая глава, {{ book['title'] }}</label>
+                  <select id="chapter-{{ book['id'] }}" name="chapter_id" required>
+                    <option value="" selected disabled>Отметить главу</option>
+        {% for chapter in chapters[book['id']] %}
+                    <option value="{{ chapter['id'] }}"{% if chapter['is_current'] %} disabled{% endif %}>{% if chapter['number'] %}{{ chapter['number'] }} · {% endif %}{{ chapter['title'] }}</option>
+        {% endfor %}
+                  </select>
+                  <button class="button button-soft button-tiny" type="submit">Отметить</button>
+                </form>
+                {% endif %}
               </li>
       {% endfor %}
             </ul>

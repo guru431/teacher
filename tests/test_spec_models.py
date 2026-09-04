@@ -1,15 +1,19 @@
-"""Модели из спецификации должны существовать в шлюзе.
+"""Модели из спецификации должны существовать там, где их собираются вызывать.
 
 Спецификация называла основной моделью `gemini-3.5-flash`, которой в каталоге
 нет, — то есть первый же вызов вернул бы ошибку, а проектная wiki при этом
 сообщала, что проблема закрыта. Проверять это должен запрос к каталогу, а не
-память. Сетевой тест, поэтому `integration` и вне быстрого набора:
+память. То же и для локальных моделей: `qwen3-vl:8b` и `qwen3-vl:8b-instruct` —
+разные теги Ollama, и в спецификации какое-то время стояли оба. Сетевой тест,
+поэтому `integration` и вне быстрого набора:
 
     pytest -m integration tests/test_spec_models.py
 """
 
+import json
 import os
 import re
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -20,6 +24,7 @@ SPEC = (
     / "docs/superpowers/specs/2026-08-19-teacher-homework-assistant-design.md"
 )
 CATALOGUE = "https://ai-gateway.helicone.ai/v1/models"
+OLLAMA_TAGS = "http://storage-host:11434/api/tags"
 
 pytestmark = pytest.mark.integration
 
@@ -28,12 +33,45 @@ def _spec_model_ids() -> set[str]:
     return set(re.findall(r"`(gemini-[a-z0-9.\-]+)`", SPEC.read_text(encoding="utf-8")))
 
 
+def _spec_ollama_tags() -> set[str]:
+    """Теги вида `qwen3-vl:8b-instruct` — с двоеточием, в обратных кавычках.
+
+    В версии обязательна буква: иначе под разбор попадают `storage-host:11434` и
+    прочие адреса, и тест уходит проверять, «установлена ли модель 8080».
+    """
+    return set(
+        re.findall(
+            r"`([a-z0-9][a-z0-9.\-]*:[a-z0-9.\-]*[a-z][a-z0-9.\-]*)`",
+            SPEC.read_text(encoding="utf-8"),
+        )
+    )
+
+
+def test_every_ollama_tag_in_the_spec_is_installed():
+    """Локальные модели — тоже идентификаторы, и тоже врут при опечатке.
+
+    Проверяется список установленного на storage-host: тег, которого там нет, — это
+    отказ на первом же вызове, только уже не облачный, а «основной режим».
+    """
+    try:
+        with urllib.request.urlopen(OLLAMA_TAGS, timeout=15) as response:
+            payload = json.load(response)
+    except (urllib.error.URLError, TimeoutError) as error:
+        pytest.skip(f"Ollama на storage-host недоступна: {error}")
+
+    installed = {model["name"] for model in payload.get("models", [])}
+    # Ollama отдаёт полное имя с тегом; `name:latest` в спецификации пишется без суффикса.
+    installed |= {name.removesuffix(":latest") for name in installed}
+
+    named = _spec_ollama_tags()
+    assert named, "в спецификации не нашлось ни одного тега — сломался разбор"
+    assert named <= installed, f"на storage-host не установлено: {sorted(named - installed)}"
+
+
 def test_every_gemini_id_in_the_spec_exists_in_the_gateway():
     key = os.environ.get("HELICONE_GATEWAY_KEY")
     if not key:
         pytest.skip("нет HELICONE_GATEWAY_KEY — проверять каталог нечем")
-
-    import json
 
     # User-Agent обязателен: со стандартным «Python-urllib» шлюз отвечает 403,
     # хотя тот же запрос curl'ом проходит.

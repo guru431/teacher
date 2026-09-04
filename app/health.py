@@ -17,12 +17,15 @@
 import sqlite3
 import threading
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
-from typing import TypeVar
+from typing import TypeAlias, TypeVar
 
-from app.backup import PREFIX, SUFFIX
+from app.backup import PREFIX, SUFFIX, stamp_of
 from app.db import connect
+
+# (сколько копий, возраст свежайшей в часах)
+BackupState: TypeAlias = tuple[int, int | None]
 
 WRITE_PROBE = ".teacher-write-probe"
 # Здоровая шара отвечает за единицы миллисекунд; две секунды — это уже отказ.
@@ -89,9 +92,15 @@ def _database_problem(db_path: Path, migrations_dir: Path) -> str | None:
 
 
 def _write_probe(files_root: Path) -> str | None:
+    """Проба наблюдает, а не готовит: каталога нет — это неисправность контура.
+
+    Раньше здесь стоял `mkdir(parents=True)`, и опечатка в `TEACHER_FILES_ROOT`
+    молча создавала чужой каталог на шаре, после чего проба отчитывалась «files
+    в порядке». Каталог заводится один раз руками, с проверкой записи от `teacher`
+    (deploy/install.md).
+    """
     probe = files_root / WRITE_PROBE
     try:
-        files_root.mkdir(parents=True, exist_ok=True)
         probe.write_bytes(b"")
         probe.unlink()
     except OSError:
@@ -104,14 +113,23 @@ def _files_problem(files_root: Path) -> str | None:
 
 
 def _read_backup_state(backup_dir: Path, moment: datetime) -> tuple[int, int | None]:
-    copies = sorted(backup_dir.glob(f"{PREFIX}*{SUFFIX}")) if backup_dir.exists() else []
-    if not copies:
+    """Возраст считается по метке в имени копии, а не по mtime файла.
+
+    Каталог копий лежит на CIFS: mtime там ставит storage-host своими часами, а метку
+    в имени пишет debian через `clock.now()`. Расхождение часов давало то
+    «сделана −3 ч назад» на экране родителя, то 503 с контуром `backup` при
+    свежей копии. Метку уже разбирает `_prune`, и файлы без разборной метки он
+    так же не трогает — здесь тот же разбор, а не второй способ читать тот же
+    каталог.
+    """
+    found = backup_dir.glob(f"{PREFIX}*{SUFFIX}") if backup_dir.exists() else []
+    stamps = sorted(stamp for path in found if (stamp := stamp_of(path)) is not None)
+    if not stamps:
         return 0, None
-    made = datetime.fromtimestamp(copies[-1].stat().st_mtime, tz=UTC)
-    return len(copies), int((moment - made).total_seconds() // 3600)
+    return len(stamps), int((moment - stamps[-1]).total_seconds() // 3600)
 
 
-def backup_state(backup_dir: Path, moment: datetime) -> tuple[int, int | None] | None:
+def backup_state(backup_dir: Path, moment: datetime) -> BackupState | None:
     """(сколько копий, возраст свежайшей в часах). None — шара не ответила.
 
     Каталог копий лежит на той же CIFS-шаре, что и файлы, поэтому его читает
@@ -120,7 +138,7 @@ def backup_state(backup_dir: Path, moment: datetime) -> tuple[int, int | None] |
     return with_deadline("backup", lambda: _read_backup_state(backup_dir, moment), None)
 
 
-def _backup_problem(backup_dir: Path, moment: datetime) -> str | None:
+def _backup_problem(backup: BackupState | None) -> str | None:
     """Протухшая копия — неисправность, а не мелочь на экране родителя.
 
     База — единственный экземпляр семейных данных. Копия может тихо не
@@ -128,10 +146,9 @@ def _backup_problem(backup_dir: Path, moment: datetime) -> str | None:
     раньше это было видно, только если родитель сам откроет «Систему».
     Монитор уже опрашивает `/ready` — алерт приходит без нового канала.
     """
-    state = backup_state(backup_dir, moment)
-    if state is None:
+    if backup is None:
         return "backup"
-    count, age_hours = state
+    count, age_hours = backup
     if not count or age_hours is None or age_hours > BACKUP_MAX_AGE_HOURS:
         return "backup"
     return None
@@ -142,13 +159,18 @@ def readiness_problems(
     files_root: Path,
     migrations_dir: Path,
     *,
-    backup_dir: Path,
-    moment: datetime,
+    backup: BackupState | None,
 ) -> list[str]:
-    """Список неисправных контуров. Пустой список — сервис готов принимать людей."""
+    """Список неисправных контуров. Пустой список — сервис готов принимать людей.
+
+    Состояние копий передаётся готовым, а не читается здесь: экрану «Система»
+    оно нужно и само по себе, а каждое чтение — это `glob` по CIFS и до
+    `SHARE_TIMEOUT` ожидания. Раньше экран опрашивал шару дважды на одно
+    открытие.
+    """
     problems = [
         _database_problem(db_path, migrations_dir),
         _files_problem(files_root),
-        _backup_problem(backup_dir, moment),
+        _backup_problem(backup),
     ]
     return [problem for problem in problems if problem]
