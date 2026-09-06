@@ -62,14 +62,20 @@ def has_text_layer(pages: list[str]) -> bool:
     return len(filled) >= max(3, len(pages) // 10)
 
 
-def split_into_chapters(pages: list[str]) -> list[Piece]:
+def split_into_chapters(
+    pages: list[str], *, require_text_layer: bool = True
+) -> list[Piece]:
     """Разбить книгу на главы по заголовкам.
 
     Если заголовков не нашлось вовсе, книга не выбрасывается: она кладётся
     одним куском. Учебник без структуры всё равно полезен для поиска, а
     пустая полка бесполезна совсем.
+
+    `require_text_layer=False` — для страниц, уже распознанных моделью: там
+    текст взялся не из файла, и проверять исходный слой не только незачем, но
+    и неверно — она отвергла бы как раз то, ради чего распознавание делалось.
     """
-    if not has_text_layer(pages):
+    if require_text_layer and not has_text_layer(pages):
         raise NoTextLayer("в файле нет текстового слоя — это скан")
 
     marks: list[tuple[int, str | None, str]] = []

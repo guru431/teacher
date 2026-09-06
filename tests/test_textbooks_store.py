@@ -79,3 +79,69 @@ def test_headings_are_found_even_without_a_paragraph_number():
         "Деление с остатком",
     ]
     assert pieces[1].number == "§ 2"
+
+
+def test_scanned_textbook_is_recognised_page_by_page(
+    client, conn_factory, accounts, monkeypatch, tmp_path
+):
+    """Скан читается моделью постранично и раскладывается по главам.
+
+    Большинство школьных учебников в сети — сканы без текстового слоя:
+    обычный разбор про них честно говорит «это скан», и без распознавания
+    полка остаётся пустой.
+    """
+    from app.llm import Reply
+    from app.profile.store import add_subject
+    from app.textbooks import ocr
+    from app.textbooks.store import add_textbook, import_outline
+
+    seen = []
+
+    def fake_render(pdf, number, workdir):
+        page = workdir / f"p{number}.jpg"
+        page.write_bytes(b"\xff\xd8jpeg")
+        return page
+
+    def fake_ask(conn, role, messages, **kwargs):
+        seen.append(role)
+        number = len(seen)
+        text = (
+            "27. Сравнение дробей\nРавные дроби на прямой — одна точка. " + "текст " * 40
+            if number == 1
+            else "28. Правильные и неправильные дроби\nЧислитель меньше знаменателя. "
+            + "текст " * 40
+        )
+        return Reply(text, "gemma4:12b", 5, 5, 0.0)
+
+    monkeypatch.setattr(ocr, "render_page", fake_render)
+    monkeypatch.setattr(ocr, "ask", fake_ask)
+    monkeypatch.setattr(
+        "pypdf.PdfReader", lambda path: type("R", (), {"pages": [None, None]})()
+    )
+
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Математика", 2026)
+        book = add_textbook(conn, subject, "Математика 5")
+        import_outline(conn, book, [("27", "Сравнение дробей")])
+        scan = tmp_path / "scan.pdf"
+        scan.write_bytes(b"%PDF-1.4")
+        conn.execute("UPDATE textbook SET file_path = ? WHERE id = ?", (str(scan), book))
+        conn.commit()
+
+        ocr.recognise(conn, book)
+
+        chapters = list(
+            conn.execute(
+                "SELECT title, text FROM chapter WHERE textbook_id = ? ORDER BY id", (book,)
+            )
+        )
+        status = conn.execute(
+            "SELECT parse_status FROM textbook WHERE id = ?", (book,)
+        ).fetchone()[0]
+
+    assert status == "done"
+    titles = [row["title"] for row in chapters]
+    assert "Сравнение дробей" in titles
+    # Глава из оглавления дополнена текстом, а не продублирована.
+    assert titles.count("Сравнение дробей") == 1
+    assert "Равные дроби" in dict((r["title"], r["text"]) for r in chapters)["Сравнение дробей"]
