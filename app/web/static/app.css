@@ -582,9 +582,31 @@ select { cursor: pointer; }
   .parent-stats strong { font-size: 1.35rem; }
 }
 
+/* Выбор файла и запись голоса */
+/* Системную кнопку `<input type=file>` браузер рисует на своём языке и обрезает
+   в узкой карточке («Choose File», «No fi...osen»). Настоящий input скрыт, а
+   кнопку изображает подпись к нему — она переводится и не ломает вёрстку. */
+.file-field { width: 100%; }
+.file-pick { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; cursor: pointer; }
+.file-button {
+  display: inline-flex; padding: 12px 18px; align-items: center;
+  color: var(--violet-dark); background: var(--violet-soft); border-radius: 13px;
+  font-size: .9rem; font-weight: 800; white-space: nowrap;
+}
+.file-pick:hover .file-button { background: #e3ddff; }
+.file-pick input:focus-visible + .file-button { box-shadow: 0 0 0 4px rgb(98 77 204 / 25%); }
+.file-name { overflow: hidden; min-width: 0; flex: 1 1 120px; color: var(--muted); font-size: .84rem; text-overflow: ellipsis; white-space: nowrap; }
+.recorder { display: flex; margin-bottom: 12px; align-items: center; flex-wrap: wrap; gap: 11px; }
+.record-status { min-width: 0; flex: 1 1 180px; color: var(--muted); font-size: .84rem; }
+/* Во время записи карточка подсвечена — видно, что микрофон включён */
+.is-recording .record-status { color: var(--coral); font-weight: 700; }
+.card-note { margin: 0; padding: 0 19px 19px; color: var(--muted); font-size: .84rem; }
+
 /* Tutor */
 .ask-form textarea, .field-wide textarea { width: 100%; padding: 12px 14px; border: 1px solid var(--line); border-radius: 14px; resize: vertical; }
-.field-wide { grid-column: 1 / -1; }
+/* И в grid, и во flex-форме: поле занимает строку целиком, иначе выбор файла
+   и соседний список жмутся в один ряд и обрезают друг друга. */
+.field-wide { flex: 1 1 100%; grid-column: 1 / -1; }
 .task-banner { padding: 22px 24px; background: var(--violet-soft); border-radius: var(--radius); }
 .task-text { margin: 6px 0 14px; font-size: 1.1rem; font-weight: 700; }
 /* Ступени лестницы: ребёнок видит, что разбор конечен и движется */

@@ -49,12 +49,20 @@
       </summary>
       <form class="compact-form" method="post" enctype="multipart/form-data"
             action="{{ base }}/child/{{ child['id'] }}/ask/photo">
-        <label class="field field-wide">
+        {# Системную кнопку выбора файла браузер рисует на своём языке
+           («Choose File») и перевести её нечем — поэтому input скрыт, а
+           кнопку изображает подпись к нему. #}
+        <div class="field field-wide file-field">
           <span class="field-label">Фотография</span>
-          <input name="file" type="file" accept="image/*" capture="environment" required>
-        </label>
+          <label class="file-pick">
+            <input name="file" type="file" accept="image/*" capture="environment" required
+                   class="visually-hidden">
+            <span class="file-button">Выбрать или снять</span>
+            <span class="file-name">Файл не выбран</span>
+          </label>
+        </div>
         {% if subjects %}
-        <label class="field">
+        <label class="field field-wide">
           <span class="field-label">Предмет <small>необязательно</small></span>
           <select name="subject_id">
             <option value="">Не выбран</option>
@@ -62,9 +70,9 @@
           </select>
         </label>
         {% endif %}
-        <button class="button button-soft" type="submit">Прочитать с фото</button>
+        <button class="button button-primary button-wide" type="submit">Прочитать с фото</button>
       </form>
-      <p class="muted">Снимок читает домашний компьютер, в интернет он не уходит и после распознавания удаляется.</p>
+      <p class="card-note">Снимок читает домашний компьютер, в интернет он не уходит и после распознавания удаляется.</p>
     </details>
 
     <details class="setup-card">
@@ -74,13 +82,31 @@
         <span class="summary-arrow" aria-hidden="true">⌄</span>
       </summary>
       <form class="compact-form" method="post" enctype="multipart/form-data"
-            action="{{ base }}/child/{{ child['id'] }}/ask/voice">
-        <label class="field field-wide">
-          <span class="field-label">Запись</span>
-          <input name="file" type="file" accept="audio/*" capture="user" required>
-        </label>
+            action="{{ base }}/child/{{ child['id'] }}/ask/voice" data-recorder>
+        <div class="field field-wide">
+          <span class="field-label">Запись с микрофона</span>
+          <div class="recorder">
+            {# Кнопки записи появляются скриптом: без него и без разрешения на
+               микрофон остаётся выбор файла — форма работает в любом случае. #}
+            <button class="button button-primary" type="button" data-record-start hidden>
+              <span aria-hidden="true">●</span> Записать
+            </button>
+            <button class="button button-danger" type="button" data-record-stop hidden>
+              <span aria-hidden="true">■</span> Остановить
+            </button>
+            <span class="record-status" data-record-status aria-live="polite">Нажми «Записать» и продиктуй задачу</span>
+          </div>
+          <div class="file-field" data-record-fallback>
+            <label class="file-pick">
+              <input name="file" type="file" accept="audio/*" capture="user" required
+                     class="visually-hidden">
+              <span class="file-button">Выбрать запись</span>
+              <span class="file-name">Файл не выбран</span>
+            </label>
+          </div>
+        </div>
         {% if subjects %}
-        <label class="field">
+        <label class="field field-wide">
           <span class="field-label">Предмет <small>необязательно</small></span>
           <select name="subject_id">
             <option value="">Не выбран</option>
@@ -88,9 +114,9 @@
           </select>
         </label>
         {% endif %}
-        <button class="button button-soft" type="submit">Разобрать сказанное</button>
+        <button class="button button-primary button-wide" type="submit">Разобрать сказанное</button>
       </form>
-      <p class="muted">Запись расшифровывает домашний компьютер и сразу удаляет — остаётся только текст.</p>
+      <p class="card-note">Запись расшифровывает домашний компьютер и сразу удаляет — остаётся только текст.</p>
     </details>
   </div>
 </section>
