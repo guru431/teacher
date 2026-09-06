@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% block title %}{{ child['name'] }} · Расписание{% endblock %}
+{% block content %}
+<section class="profile-hero">
+  <div class="profile-avatar tone-{{ child['id'] % 4 }}" aria-hidden="true">{{ child['name'][:1] }}</div>
+  <div class="profile-copy">
+    <p class="section-kicker">Расписание</p>
+    <h1>Неделя с {{ monday.strftime('%d.%m.%Y') }}</h1>
+    {% if this_week %}<span class="grade-pill"><span aria-hidden="true">★</span> текущая неделя</span>{% endif %}
+  </div>
+</section>
+
+<nav class="week-switch" aria-label="Переключение недели">
+  <a class="button button-soft button-tiny" href="{{ base }}/child/{{ child['id'] }}/schedule?week={{ previous_week }}"><span aria-hidden="true">←</span> Прошлая</a>
+  {% if not this_week %}<a class="button button-soft button-tiny" href="{{ base }}/child/{{ child['id'] }}/schedule">Текущая</a>{% endif %}
+  <a class="button button-soft button-tiny" href="{{ base }}/child/{{ child['id'] }}/schedule?week={{ next_week }}">Следующая <span aria-hidden="true">→</span></a>
+</nav>
+
+<div class="week-grid">
+{% for day in days %}
+  <section class="day-card{% if day['is_today'] %} day-today{% endif %}" aria-labelledby="day-{{ day['date'] }}">
+    <h2 id="day-{{ day['date'] }}" class="day-title">
+      {{ day['name'] }}<small>{{ day['date'].strftime('%d.%m') }}</small>
+      {% if day['is_today'] %}<span class="today-badge">сегодня</span>{% endif %}
+    </h2>
+
+    {% if day['lessons'] %}
+    <ol class="lesson-list">
+      {% for lesson in day['lessons'] %}
+      <li class="lesson lesson-{{ lesson.status }}">
+        <span class="lesson-no" aria-hidden="true">{{ lesson.lesson_no }}</span>
+        <span class="lesson-body">
+          <strong>{{ lesson.subject_name }}</strong>
+          {% if lesson.time_from %}<small>{{ lesson.time_from }}{% if lesson.time_to %}–{{ lesson.time_to }}{% endif %}</small>{% endif %}
+          {% if lesson.room %}<small>каб. {{ lesson.room }}</small>{% endif %}
+          {% if lesson.teacher_name %}<small>{{ lesson.teacher_name }}</small>{% endif %}
+          {% if lesson.status == 'cancelled' %}<span class="lesson-mark">отменён</span>
+          {% elif lesson.status == 'moved-out' %}<span class="lesson-mark">перенесён</span>
+          {% elif lesson.status == 'moved-in' %}<span class="lesson-mark">перенесён сюда</span>
+          {% elif lesson.status == 'added' %}<span class="lesson-mark">добавлен</span>{% endif %}
+          {% if lesson.note %}<small class="muted">{{ lesson.note }}</small>{% endif %}
+        </span>
+      </li>
+      {% endfor %}
+    </ol>
+    {% else %}
+    <p class="muted">Уроков нет</p>
+    {% endif %}
+  </section>
+{% endfor %}
+</div>
+
+<a class="back-link" href="{{ base }}/child/{{ child['id'] }}"><span aria-hidden="true">←</span> К карточке</a>
+{% endblock %}

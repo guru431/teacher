@@ -51,6 +51,7 @@ KINDS: dict[str, Kind] = {
                 " JOIN subject s ON s.id = b.subject_id WHERE s.child_id = ?",
             ),
             ("входов ребёнка", "SELECT COUNT(*) FROM account WHERE child_id = ?"),
+            ("периодов расписания", "SELECT COUNT(*) FROM schedule_period WHERE child_id = ?"),
         ),
     ),
     # Учитель — единственный, чьё удаление ничего не уносит: `ON DELETE SET NULL`
@@ -77,7 +78,32 @@ KINDS: dict[str, Kind] = {
                 "SELECT COUNT(*) FROM chapter ch JOIN textbook b ON b.id = ch.textbook_id"
                 " WHERE b.subject_id = ?",
             ),
+            ("уроков в расписании", "SELECT COUNT(*) FROM schedule_slot WHERE subject_id = ?"),
         ),
+    ),
+    "period": Kind(
+        what="период расписания",
+        table="schedule_period",
+        title_sql="SELECT name FROM schedule_period WHERE id = ?",
+        dependants=(
+            ("уроков в сетке", "SELECT COUNT(*) FROM schedule_slot WHERE period_id = ?"),
+        ),
+    ),
+    # Слот уносит с собой свои замены: отмена урока, которого больше нет в
+    # сетке, ни на что не ссылается и на экране выглядит уроком-призраком.
+    "slot": Kind(
+        what="урок из расписания",
+        table="schedule_slot",
+        title_sql="SELECT sub.name FROM schedule_slot s"
+        " JOIN subject sub ON sub.id = s.subject_id WHERE s.id = ?",
+        dependants=(
+            ("отмен и переносов", "SELECT COUNT(*) FROM schedule_override WHERE slot_id = ?"),
+        ),
+    ),
+    "override": Kind(
+        what="изменение в расписании",
+        table="schedule_override",
+        title_sql="SELECT date FROM schedule_override WHERE id = ?",
     ),
     "textbook": Kind(
         what="учебник",

@@ -582,6 +582,46 @@ select { cursor: pointer; }
   .parent-stats strong { font-size: 1.35rem; }
 }
 
+/* Schedule */
+.week-switch { display: flex; margin-bottom: 16px; flex-wrap: wrap; gap: 9px; }
+/* Семь дней: на телефоне колонкой, на планшете и шире — сеткой. Суббота с
+   воскресеньем чаще всего пусты, поэтому колонки одинаковой ширины, а не
+   растянутые по содержимому: иначе будний день сжимается ради пустого. */
+.week-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
+.two-days { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }
+.day-card { padding: 16px 18px; background: white; border: 1px solid var(--line); border-radius: var(--radius); }
+.day-today { border-color: var(--violet); box-shadow: var(--shadow); }
+.day-title { display: flex; margin: 0 0 12px; flex-wrap: wrap; align-items: baseline; gap: 8px; font-size: 1.05rem; }
+.day-title small { color: var(--muted); font-size: .78rem; font-weight: 600; }
+.today-badge { padding: 3px 9px; color: var(--violet-dark); background: var(--violet-soft); border-radius: 9px; font-size: .68rem; }
+.lesson-list { display: grid; margin: 0; padding: 0; gap: 9px; list-style: none; }
+.lesson { display: flex; align-items: flex-start; gap: 10px; }
+.lesson-no {
+  display: flex; width: 26px; height: 26px; flex: none; align-items: center; justify-content: center;
+  color: var(--muted); background: var(--violet-soft); border-radius: 9px; font-size: .78rem; font-weight: 800;
+}
+.lesson-body { display: flex; min-width: 0; flex-direction: column; gap: 1px; }
+.lesson-body strong { overflow-wrap: anywhere; font-size: .95rem; }
+.lesson-body small { color: var(--muted); font-size: .76rem; font-weight: 600; }
+.lesson-mark { width: fit-content; margin-top: 4px; padding: 3px 8px; border-radius: 8px; font-size: .68rem; font-weight: 700; }
+/* Отменённый и уехавший урок остаются видимыми, но приглушены: ребёнок должен
+   понять, что день отличается от привычного, а не искать пропавший урок. */
+.lesson-cancelled, .lesson-moved-out { opacity: .62; }
+.lesson-cancelled .lesson-body strong { text-decoration: line-through; }
+.lesson-cancelled .lesson-mark { color: #a2382a; background: var(--coral-soft); }
+.lesson-moved-out .lesson-mark { color: var(--muted); background: var(--violet-soft); }
+.lesson-moved-in .lesson-mark, .lesson-added .lesson-mark { color: #22715e; background: var(--mint-soft); }
+.lesson-moved-in .lesson-no, .lesson-added .lesson-no { color: #22715e; background: var(--mint-soft); }
+
+/* Сетка расписания у родителя: таблица шире экрана телефона, поэтому прокрутка
+   живёт в своей обёртке — страница по горизонтали не едет. */
+.table-scroll { overflow-x: auto; margin: 14px 0; }
+.grid-table { width: 100%; border-collapse: collapse; font-size: .86rem; }
+.grid-table th, .grid-table td { padding: 8px 10px; border-bottom: 1px solid var(--line); text-align: left; }
+.grid-table th { color: var(--muted); font-size: .72rem; text-transform: uppercase; }
+.grid-table tbody tr:last-child td { border-bottom: none; }
+.link-quiet { color: var(--muted); font-size: .8rem; font-weight: 700; }
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; }
 }

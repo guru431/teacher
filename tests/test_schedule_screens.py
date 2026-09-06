@@ -1,0 +1,215 @@
+from datetime import UTC, date, datetime
+
+import pytest
+
+MONDAY = datetime(2026, 9, 7, 8, 0, tzinfo=UTC)
+
+
+@pytest.fixture
+def frozen_monday(monkeypatch):
+    """Экраны расписания читают «сегодня» — календарь на время теста замирает.
+
+    Без этого «сегодня и завтра» проверялись бы только в тот день недели,
+    когда прогнали тесты: в субботу набор краснел бы сам по себе.
+    """
+    monkeypatch.setattr("app.web.routes_child.now", lambda: MONDAY)
+    monkeypatch.setattr("app.web.routes_parent.now", lambda: MONDAY)
+    return MONDAY.date()
+
+
+@pytest.fixture
+def week(client, conn_factory, accounts):
+    """Период на сентябрь и два урока в понедельник у ребёнка #1."""
+    from app.profile.store import add_subject
+    from app.schedule.store import add_period, add_slot
+
+    with conn_factory() as conn:
+        math = add_subject(conn, 1, "Математика", 2026)
+        russian = add_subject(conn, 1, "Русский язык", 2026)
+        period = add_period(conn, 1, "Сентябрь", "2026-09-01", "2026-09-30", "2026-09-07")
+        first = add_slot(
+            conn, period, weekday=1, lesson_no=1, subject_id=math, time_from="08:30", room="214"
+        )
+        add_slot(conn, period, weekday=1, lesson_no=2, subject_id=russian)
+        return {"period": period, "math": math, "russian": russian, "slot": first}
+
+
+def test_child_sees_own_week(client, child_login, week, frozen_monday):
+    child_login()
+
+    page = client.get("/child/1/schedule")
+
+    assert page.status_code == 200
+    assert "Математика" in page.text
+    assert "08:30" in page.text
+    assert "каб. 214" in page.text
+    assert "сегодня" in page.text
+
+
+def test_child_cannot_open_someone_elses_week(client, child_login, conn_factory, week):
+    from app.profile.store import add_child
+
+    with conn_factory() as conn:
+        other = add_child(conn, "Кирилл", grade=1)
+    child_login()
+
+    # 404, а не 403: 403 подтвердил бы, что такой ребёнок существует.
+    assert client.get(f"/child/{other}/schedule").status_code == 404
+
+
+def test_week_can_be_switched(client, parent_login, week, frozen_monday):
+    parent_login()
+
+    page = client.get("/child/1/schedule?week=2026-09-14")
+
+    assert page.status_code == 200
+    assert "14.09.2026" in page.text
+
+
+def test_broken_week_parameter_is_a_readable_error(client, parent_login, week):
+    parent_login()
+
+    page = client.get("/child/1/schedule?week=позавчера")
+
+    assert page.status_code == 400
+    assert "2026-09-07" in page.text
+
+
+def test_card_shows_today_and_tomorrow(client, child_login, week, frozen_monday):
+    child_login()
+
+    page = client.get("/child/1")
+
+    assert "Сегодня и завтра" in page.text
+    assert "Математика" in page.text
+
+
+def test_parent_screen_lists_the_grid(client, parent_login, week, frozen_monday):
+    parent_login()
+
+    page = client.get("/parent/schedule")
+
+    assert page.status_code == 200
+    assert "Сентябрь" in page.text
+    assert "Математика" in page.text
+    assert "Действует сейчас" in page.text
+
+
+def test_parent_adds_period_and_slot_through_forms(client, parent_login, conn_factory, accounts):
+    from app.profile.store import add_subject
+
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Биология", 2026)
+    parent_login()
+
+    created = client.post(
+        "/parent/schedule/periods",
+        data={
+            "child_id": 1,
+            "name": "Второе полугодие",
+            "date_from": "2027-01-10",
+            "date_to": "2027-05-30",
+        },
+        follow_redirects=False,
+    )
+    assert created.status_code == 303
+
+    with conn_factory() as conn:
+        period = conn.execute("SELECT id FROM schedule_period").fetchone()["id"]
+
+    added = client.post(
+        "/parent/schedule/slots",
+        data={
+            "period_id": period,
+            "weekday": 3,
+            "lesson_no": 4,
+            "subject_id": subject,
+            "time_from": "11:35",
+            "week_parity": "every",
+        },
+        follow_redirects=False,
+    )
+
+    assert added.status_code == 303
+    with conn_factory() as conn:
+        slot = conn.execute("SELECT * FROM schedule_slot").fetchone()
+    assert slot["weekday"] == 3
+    assert slot["time_from"] == "11:35"
+
+
+def test_cancelled_lesson_disappears_from_the_card(client, parent_login, conn_factory, week, frozen_monday):
+    parent_login()
+
+    client.post(
+        "/parent/schedule/cancel",
+        data={"child_id": 1, "slot_id": week["slot"], "day": "2026-09-07", "note": "карантин"},
+        follow_redirects=False,
+    )
+
+    # Именно блок расписания: ниже по странице «Математика» остаётся как
+    # предмет школьной полки, и поиск по всей странице ничего не доказывает.
+    today_block = client.get("/child/1").text.split('id="subjects-title"')[0]
+    assert "Математика" not in today_block, "карточка отвечает «что брать с собой»"
+    assert "Русский язык" in today_block, "остальные уроки дня на месте"
+
+    week_page = client.get("/child/1/schedule")
+    assert "отменён" in week_page.text, "в расписании отмена видна"
+    assert "карантин" in week_page.text
+
+
+def test_schedule_conflict_is_409_not_500(client, parent_login, week):
+    parent_login()
+
+    clash = client.post(
+        "/parent/schedule/periods",
+        data={
+            "child_id": 1,
+            "name": "Ещё сентябрь",
+            "date_from": "2026-09-15",
+            "date_to": "2026-10-15",
+        },
+    )
+
+    assert clash.status_code == 409
+    assert "пересекается" in clash.text
+
+
+def test_bad_date_is_400_not_500(client, parent_login, accounts):
+    parent_login()
+
+    broken = client.post(
+        "/parent/schedule/periods",
+        data={"child_id": 1, "name": "Кривой", "date_from": "2026-13-45", "date_to": "2026-12-01"},
+    )
+
+    assert broken.status_code == 400
+
+
+def test_deleting_period_lists_what_goes_with_it(client, parent_login, week):
+    parent_login()
+
+    confirm = client.get(f"/parent/delete/period/{week['period']}")
+
+    assert confirm.status_code == 200
+    assert "уроков в сетке: 2" in confirm.text
+
+
+def test_slot_deletion_removes_it_from_the_week(client, parent_login, conn_factory, week, frozen_monday):
+    parent_login()
+
+    client.post(f"/parent/delete/slot/{week['slot']}", follow_redirects=False)
+
+    page = client.get("/child/1/schedule")
+    assert "Математика" not in page.text
+    assert "Русский язык" in page.text
+
+
+def test_schedule_screens_are_closed_to_anonymous(client, week):
+    for path in ("/parent/schedule", "/child/1/schedule"):
+        assert client.get(path, follow_redirects=False).status_code in (303, 403)
+
+
+def test_child_cannot_reach_parent_schedule(client, child_login, week):
+    child_login()
+
+    assert client.get("/parent/schedule").status_code == 403

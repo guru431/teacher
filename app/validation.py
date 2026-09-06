@@ -8,6 +8,7 @@
 """
 
 import unicodedata
+from datetime import date, time
 
 from app.errors import Invalid
 
@@ -26,6 +27,12 @@ PARENT_PASSWORD_MIN = 8
 GRADE_MIN, GRADE_MAX = 1, 11
 SCHOOL_YEAR_MIN, SCHOOL_YEAR_MAX = 2020, 2100
 PUBLISH_YEAR_MIN, PUBLISH_YEAR_MAX = 1900, 2100
+PERIOD_NAME_MAX = 100
+ROOM_MAX = 30
+NOTE_MAX = 200
+WEEKDAY_MIN, WEEKDAY_MAX = 1, 7
+LESSON_NO_MIN, LESSON_NO_MAX = 0, 12
+WEEK_PARITIES = ("every", "odd", "even")
 
 # Управляющие символы: перевод строки в имени ломает разметку списков и логов,
 # а «пустой» символ вроде \x00 обрывает строку внутри SQLite.
@@ -81,6 +88,53 @@ def clean_publish_year(value: int | None) -> int | None:
     return clean_optional_int(
         value, field="Год издания", minimum=PUBLISH_YEAR_MIN, maximum=PUBLISH_YEAR_MAX
     )
+
+
+def clean_date(value: str | date | None, *, field: str) -> str:
+    """Дата как `YYYY-MM-DD`. Проверяется разбором, а не длиной строки.
+
+    Формат в базе текстовый, потому что SQLite не знает типа даты, и сравнение
+    `date_from <= ?` работает только на ISO-виде. «2026-13-45» проходит и длину,
+    и шаблон `____-__-__`, поэтому единственная надёжная проверка — разбор.
+    """
+    if isinstance(value, date):
+        return value.isoformat()
+    text = (value or "").strip()
+    if not text:
+        raise Invalid(f"Заполните поле «{field}».")
+    try:
+        return date.fromisoformat(text).isoformat()
+    except ValueError:
+        raise Invalid(f"Поле «{field}»: дата пишется как 2026-09-07.") from None
+
+
+def clean_optional_time(value: str | None, *, field: str) -> str | None:
+    """Время урока как `HH:MM`. Пустое — «не задано»: время знает не всякая школа."""
+    text = (value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = time.fromisoformat(text)
+    except ValueError:
+        raise Invalid(f"Поле «{field}»: время пишется как 08:30.") from None
+    if parsed.second or parsed.microsecond:
+        raise Invalid(f"Поле «{field}»: время пишется как 08:30.")
+    return parsed.strftime("%H:%M")
+
+
+def clean_weekday(value: int | None) -> int:
+    return clean_int(value, field="День недели", minimum=WEEKDAY_MIN, maximum=WEEKDAY_MAX)
+
+
+def clean_lesson_no(value: int | None) -> int:
+    return clean_int(value, field="Номер урока", minimum=LESSON_NO_MIN, maximum=LESSON_NO_MAX)
+
+
+def clean_week_parity(value: str | None) -> str:
+    parity = (value or "every").strip()
+    if parity not in WEEK_PARITIES:
+        raise Invalid("Неизвестная чётность недели.")
+    return parity
 
 
 def normalise_login(value: str | None) -> str:

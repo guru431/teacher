@@ -1,0 +1,280 @@
+from datetime import date
+
+import pytest
+
+from app.errors import Conflict, Invalid, NotFound
+from app.schedule.store import (
+    add_lesson,
+    add_period,
+    add_slot,
+    cancel_lesson,
+    day_schedule,
+    list_overrides,
+    move_lesson,
+    parity_on,
+    period_on,
+    update_period,
+    update_slot,
+    week_schedule,
+)
+
+# Учебная неделя, по которой собраны тесты: понедельник 7 сентября 2026.
+MONDAY = date(2026, 9, 7)
+TUESDAY = date(2026, 9, 8)
+NEXT_MONDAY = date(2026, 9, 14)
+
+
+@pytest.fixture
+def school(client, conn_factory):
+    """Ребёнок, два предмета и период на сентябрь. Через store, не через формы."""
+    from app.profile.store import add_child, add_subject, add_teacher
+
+    with conn_factory() as conn:
+        child_id = add_child(conn, "Ученик", grade=5)
+        math = add_subject(conn, child_id, "Математика", 2026)
+        russian = add_subject(conn, child_id, "Русский язык", 2026)
+        teacher_id = add_teacher(conn, "Пашкова Анна Ивановна", "Пашкова")
+        period_id = add_period(
+            conn, child_id, "Сентябрь", "2026-09-01", "2026-09-30", "2026-09-07"
+        )
+        yield {
+            "conn": conn,
+            "child_id": child_id,
+            "math": math,
+            "russian": russian,
+            "teacher_id": teacher_id,
+            "period_id": period_id,
+        }
+
+
+def test_parity_counts_from_anchor_not_iso_week():
+    anchor = date(2026, 9, 7)
+    assert parity_on(anchor, date(2026, 9, 7)) == "odd"
+    assert parity_on(anchor, date(2026, 9, 13)) == "odd", "воскресенье той же недели"
+    assert parity_on(anchor, date(2026, 9, 14)) == "even"
+    # Якорь посреди недели не сдвигает границу чётности на среду.
+    assert parity_on(date(2026, 9, 9), date(2026, 9, 7)) == "odd"
+
+
+def test_day_schedule_returns_grid_sorted_by_lesson(school):
+    conn, period = school["conn"], school["period_id"]
+    add_slot(conn, period, weekday=1, lesson_no=2, subject_id=school["russian"])
+    add_slot(
+        conn,
+        period,
+        weekday=1,
+        lesson_no=1,
+        subject_id=school["math"],
+        teacher_id=school["teacher_id"],
+        time_from="08:30",
+        time_to="09:15",
+        room="214",
+    )
+
+    lessons = day_schedule(conn, school["child_id"], MONDAY)
+
+    assert [lesson.lesson_no for lesson in lessons] == [1, 2]
+    assert lessons[0].subject_name == "Математика"
+    assert lessons[0].teacher_name == "Пашкова Анна Ивановна"
+    assert lessons[0].time_from == "08:30"
+    assert lessons[0].room == "214"
+    assert lessons[0].status == "normal"
+
+
+def test_day_outside_any_period_is_empty(school):
+    add_slot(school["conn"], school["period_id"], weekday=1, lesson_no=1, subject_id=school["math"])
+
+    assert day_schedule(school["conn"], school["child_id"], date(2026, 10, 5)) == []
+
+
+def test_odd_and_even_slots_alternate_by_week(school):
+    conn, period = school["conn"], school["period_id"]
+    add_slot(conn, period, weekday=1, lesson_no=1, subject_id=school["math"], week_parity="odd")
+    add_slot(conn, period, weekday=1, lesson_no=1, subject_id=school["russian"], week_parity="even")
+
+    first = day_schedule(conn, school["child_id"], MONDAY)
+    second = day_schedule(conn, school["child_id"], NEXT_MONDAY)
+
+    assert [lesson.subject_name for lesson in first] == ["Математика"]
+    assert [lesson.subject_name for lesson in second] == ["Русский язык"]
+
+
+def test_every_week_slot_refuses_to_share_a_cell_with_parity_slot(school):
+    conn, period = school["conn"], school["period_id"]
+    add_slot(conn, period, weekday=1, lesson_no=1, subject_id=school["math"])
+
+    # Уникальный индекс этого не ловит: значения week_parity разные.
+    with pytest.raises(Conflict, match="понедельник"):
+        add_slot(
+            conn, period, weekday=1, lesson_no=1, subject_id=school["russian"], week_parity="odd"
+        )
+
+
+def test_slot_can_be_moved_to_a_free_cell(school):
+    conn, period = school["conn"], school["period_id"]
+    slot_id = add_slot(conn, period, weekday=1, lesson_no=1, subject_id=school["math"])
+
+    update_slot(conn, slot_id, weekday=2, lesson_no=3, subject_id=school["math"])
+
+    assert day_schedule(conn, school["child_id"], MONDAY) == []
+    assert [lesson.lesson_no for lesson in day_schedule(conn, school["child_id"], TUESDAY)] == [3]
+
+
+def test_cancelled_lesson_stays_visible_but_marked(school):
+    conn = school["conn"]
+    slot_id = add_slot(conn, school["period_id"], weekday=1, lesson_no=1, subject_id=school["math"])
+    cancel_lesson(conn, school["child_id"], slot_id, MONDAY, note="учитель заболел")
+
+    [lesson] = day_schedule(conn, school["child_id"], MONDAY)
+    assert lesson.status == "cancelled"
+    assert lesson.note == "учитель заболел"
+    # Ребёнку, который смотрит «что взять с собой», отменённое не нужно.
+    assert day_schedule(conn, school["child_id"], MONDAY, with_cancelled=False) == []
+
+
+def test_cancelling_touches_only_the_named_day(school):
+    conn = school["conn"]
+    slot_id = add_slot(conn, school["period_id"], weekday=1, lesson_no=1, subject_id=school["math"])
+    cancel_lesson(conn, school["child_id"], slot_id, MONDAY)
+
+    [lesson] = day_schedule(conn, school["child_id"], NEXT_MONDAY)
+    assert lesson.status == "normal"
+
+
+def test_moved_lesson_leaves_one_day_and_appears_in_another(school):
+    conn = school["conn"]
+    slot_id = add_slot(
+        conn, school["period_id"], weekday=1, lesson_no=1, subject_id=school["math"], room="214"
+    )
+    move_lesson(
+        conn,
+        school["child_id"],
+        slot_id,
+        MONDAY,
+        new_date=TUESDAY,
+        new_lesson_no=4,
+        new_room="301",
+    )
+
+    [gone] = day_schedule(conn, school["child_id"], MONDAY)
+    assert gone.status == "moved-out"
+
+    [arrived] = day_schedule(conn, school["child_id"], TUESDAY)
+    assert arrived.status == "moved-in"
+    assert arrived.lesson_no == 4
+    assert arrived.room == "301", "заданное заменой перекрывает слот"
+    assert arrived.subject_name == "Математика", "незаданное берётся из слота"
+
+
+def test_lesson_moved_within_the_same_day_does_not_duplicate(school):
+    conn = school["conn"]
+    slot_id = add_slot(conn, school["period_id"], weekday=1, lesson_no=1, subject_id=school["math"])
+    move_lesson(conn, school["child_id"], slot_id, MONDAY, new_lesson_no=5)
+
+    lessons = day_schedule(conn, school["child_id"], MONDAY)
+    assert len(lessons) == 1
+    assert lessons[0].lesson_no == 5
+
+
+def test_move_that_moves_nothing_is_refused(school):
+    conn = school["conn"]
+    slot_id = add_slot(conn, school["period_id"], weekday=1, lesson_no=1, subject_id=school["math"])
+
+    with pytest.raises(Invalid, match="куда переносится"):
+        move_lesson(conn, school["child_id"], slot_id, MONDAY)
+
+
+def test_added_lesson_appears_without_any_slot(school):
+    conn = school["conn"]
+    add_lesson(
+        conn,
+        school["child_id"],
+        TUESDAY,
+        new_subject_id=school["russian"],
+        new_lesson_no=7,
+        new_time_from="15:00",
+        note="консультация",
+    )
+
+    [lesson] = day_schedule(conn, school["child_id"], TUESDAY)
+    assert lesson.status == "added"
+    assert lesson.slot_id is None
+    assert lesson.subject_name == "Русский язык"
+    assert lesson.time_from == "15:00"
+
+
+def test_override_for_unknown_slot_is_refused(school):
+    with pytest.raises(NotFound):
+        cancel_lesson(school["conn"], school["child_id"], 999, MONDAY)
+
+
+def test_one_slot_cannot_be_cancelled_twice_in_a_day(school):
+    conn = school["conn"]
+    slot_id = add_slot(conn, school["period_id"], weekday=1, lesson_no=1, subject_id=school["math"])
+    cancel_lesson(conn, school["child_id"], slot_id, MONDAY)
+
+    import sqlite3
+
+    with pytest.raises(sqlite3.IntegrityError):
+        cancel_lesson(conn, school["child_id"], slot_id, MONDAY)
+
+
+def test_periods_of_one_child_cannot_overlap(school):
+    with pytest.raises(Conflict, match="Сентябрь"):
+        add_period(
+            school["conn"], school["child_id"], "Осень", "2026-09-15", "2026-11-30"
+        )
+
+
+def test_overlapping_periods_of_different_children_are_fine(school, conn_factory):
+    from app.profile.store import add_child
+
+    conn = school["conn"]
+    other = add_child(conn, "Кирилл", grade=1)
+
+    assert add_period(conn, other, "Сентябрь", "2026-09-01", "2026-09-30")
+
+
+def test_period_edit_does_not_collide_with_itself(school):
+    update_period(
+        school["conn"], school["period_id"], "Сентябрь и октябрь", "2026-09-01", "2026-10-31"
+    )
+
+    period = period_on(school["conn"], school["child_id"], date(2026, 10, 20))
+    assert period["name"] == "Сентябрь и октябрь"
+
+
+def test_period_cannot_end_before_it_starts(school):
+    with pytest.raises(Invalid, match="раньше"):
+        add_period(school["conn"], school["child_id"], "Задом наперёд", "2026-12-01", "2026-11-01")
+
+
+def test_week_returns_all_seven_days(school):
+    conn = school["conn"]
+    add_slot(conn, school["period_id"], weekday=1, lesson_no=1, subject_id=school["math"])
+
+    week = week_schedule(conn, school["child_id"], TUESDAY)
+
+    assert [day.isoformat() for day, _ in week][0] == "2026-09-07"
+    assert len(week) == 7
+    assert [len(lessons) for _, lessons in week] == [1, 0, 0, 0, 0, 0, 0]
+
+
+def test_overrides_are_listed_by_both_dates(school):
+    conn = school["conn"]
+    slot_id = add_slot(conn, school["period_id"], weekday=1, lesson_no=1, subject_id=school["math"])
+    move_lesson(conn, school["child_id"], slot_id, MONDAY, new_date=date(2026, 9, 30))
+
+    # Отрезок не содержит исходный день, но содержит день переноса.
+    found = list_overrides(conn, school["child_id"], "2026-09-20", "2026-09-30")
+    assert [row["action"] for row in found] == ["moved"]
+
+
+def test_deleting_subject_removes_its_lessons(school):
+    from app.deletion import delete_record
+
+    conn = school["conn"]
+    add_slot(conn, school["period_id"], weekday=1, lesson_no=1, subject_id=school["math"])
+    delete_record(conn, "subject", school["math"])
+
+    assert day_schedule(conn, school["child_id"], MONDAY) == []

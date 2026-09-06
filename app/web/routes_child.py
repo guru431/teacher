@@ -1,12 +1,16 @@
 import sqlite3
+from datetime import date, timedelta
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse
 from fastapi.templating import Jinja2Templates
 
+from app.clock import now
 from app.config import get_settings
+from app.errors import Invalid
 from app.profile.store import list_children, list_subjects, view_classes
+from app.schedule.store import WEEKDAY_NAMES, day_schedule, monday_of, week_schedule
 from app.textbooks.store import get_current_chapter, list_chapters, list_textbooks
 from app.web.auth import current_account
 from app.web.deps import get_conn, template_globals
@@ -39,6 +43,76 @@ def home_screen(
     )
 
 
+def _visible_child(
+    conn: sqlite3.Connection, account: dict, child_id: int
+) -> sqlite3.Row:
+    """Карточка, которую этому вошедшему можно показать.
+
+    404, а не 403: 403 подтвердил бы, что такой ребёнок существует. Проверка
+    вынесена сюда, потому что теперь её делает не один экран, а каждый —
+    забытая в новом роуте, она открыла бы чужой контур.
+    """
+    if account["role"] == "child" and account["child_id"] != child_id:
+        raise HTTPException(status_code=404, detail="Такой карточки нет.")
+    child = conn.execute("SELECT * FROM child WHERE id = ?", (child_id,)).fetchone()
+    if child is None:
+        raise HTTPException(status_code=404, detail="Такой карточки нет.")
+    return child
+
+
+@router.get("/child/{child_id}/schedule")
+def child_schedule(
+    request: Request,
+    child_id: int,
+    week: str | None = None,
+    account: dict = Depends(current_account),
+    conn: sqlite3.Connection = Depends(get_conn),
+):
+    """Неделя целиком, сегодняшний день выделен.
+
+    `week` — любой день нужной недели, чтобы листать соседние: номер недели в
+    адресе означал бы ISO-нумерацию, а школьная неделя считается от якоря
+    периода и с ней не совпадает.
+    """
+    child = _visible_child(conn, account, child_id)
+    today = now().date()
+    if week:
+        try:
+            anchor = date.fromisoformat(week)
+        except ValueError:
+            raise Invalid("Неделя указывается датой вида 2026-09-07.") from None
+    else:
+        anchor = today
+
+    monday = monday_of(anchor)
+    days = [
+        {
+            "date": day,
+            "name": WEEKDAY_NAMES[day.isoweekday() - 1],
+            "lessons": lessons,
+            "is_today": day == today,
+        }
+        for day, lessons in week_schedule(conn, child_id, monday)
+    ]
+    return templates.TemplateResponse(
+        request,
+        "child_schedule.html",
+        {
+            "child": child,
+            "days": days,
+            "monday": monday,
+            "previous_week": (monday - timedelta(days=7)).isoformat(),
+            "next_week": (monday + timedelta(days=7)).isoformat(),
+            "this_week": monday == monday_of(today),
+            "view_classes": view_classes(child),
+            "authenticated": True,
+            "is_parent": account["role"] == "parent",
+            "active_page": "child",
+            **template_globals(),
+        },
+    )
+
+
 @router.get("/child/{child_id}")
 def child_card(
     request: Request,
@@ -46,14 +120,8 @@ def child_card(
     account: dict = Depends(current_account),
     conn: sqlite3.Connection = Depends(get_conn),
 ):
-    # 404, а не 403: 403 подтвердил бы, что такой ребёнок существует.
-    if account["role"] == "child" and account["child_id"] != child_id:
-        raise HTTPException(status_code=404, detail="Такой карточки нет.")
-
-    child = conn.execute("SELECT * FROM child WHERE id = ?", (child_id,)).fetchone()
-    if child is None:
-        raise HTTPException(status_code=404, detail="Такой карточки нет.")
-
+    child = _visible_child(conn, account, child_id)
+    today = now().date()
     subjects = list_subjects(conn, child_id)
     textbooks = {row["id"]: list_textbooks(conn, row["id"]) for row in subjects}
     current = {
@@ -78,6 +146,14 @@ def child_card(
         {
             "child": child,
             "subjects": subjects,
+            # «Что сегодня и что завтра» — то, ради чего карточку открывают
+            # утром и вечером. Отменённое здесь не показывается: это ответ на
+            # вопрос «что брать с собой», а не летопись изменений.
+            "today_lessons": day_schedule(conn, child_id, today, with_cancelled=False),
+            "tomorrow_lessons": day_schedule(
+                conn, child_id, today + timedelta(days=1), with_cancelled=False
+            ),
+            "tomorrow_name": WEEKDAY_NAMES[(today + timedelta(days=1)).isoweekday() - 1],
             "textbooks": textbooks,
             "current": current,
             "chapters": chapters,

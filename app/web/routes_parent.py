@@ -1,4 +1,5 @@
 import sqlite3
+from datetime import timedelta
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, Form, Request
@@ -16,6 +17,7 @@ from app.profile.store import (
     add_subject,
     add_teacher,
     list_children,
+    list_subjects,
     school_year_of,
     school_year_plan,
     set_child_view,
@@ -23,6 +25,19 @@ from app.profile.store import (
     update_child,
     update_subject,
     update_teacher,
+)
+from app.schedule.store import (
+    WEEKDAY_NAMES,
+    add_lesson,
+    add_period,
+    add_slot,
+    cancel_lesson,
+    list_overrides,
+    list_periods,
+    list_slots,
+    move_lesson,
+    update_period,
+    update_slot,
 )
 from app.textbooks.store import (
     add_chapter,
@@ -463,6 +478,212 @@ def system_screen(request: Request, conn: sqlite3.Connection = Depends(get_conn)
             **template_globals(),
         },
     )
+
+
+def _back_to_schedule() -> RedirectResponse:
+    return RedirectResponse(get_settings().base_path + "/parent/schedule", status_code=303)
+
+
+@router.get("/schedule")
+def schedule_screen(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
+    """Сетка расписания и разовые изменения — по ребёнку и периоду.
+
+    Отдельный экран, а не блок на «Что уже настроено»: там формы заводят
+    справочники раз в год, а сюда родитель заходит с сентябрьским листком из
+    школы и вбивает три десятка уроков подряд.
+    """
+    today = now().date()
+    children = []
+    for child in list_children(conn):
+        periods = []
+        for period in list_periods(conn, child["id"]):
+            periods.append(
+                {
+                    "row": period,
+                    "slots": list_slots(conn, period["id"]),
+                    "current": period["date_from"] <= today.isoformat() <= period["date_to"],
+                }
+            )
+        children.append(
+            {
+                "row": child,
+                "periods": periods,
+                "subjects": list_subjects(conn, child["id"]),
+                # Изменения показываются от сегодняшнего дня и на год вперёд:
+                # прошлогодние отмены родителю не нужны, а список рос бы вечно.
+                # Год отсчитывается в сутках, а не `replace(year=…)`: 29 февраля
+                # такой подменой падает с ValueError.
+                "overrides": list_overrides(
+                    conn, child["id"], today, today + timedelta(days=365)
+                ),
+            }
+        )
+    return templates.TemplateResponse(
+        request,
+        "parent_schedule.html",
+        {
+            "children": children,
+            "teachers": list(
+                conn.execute("SELECT id, full_name FROM teacher ORDER BY full_name")
+            ),
+            "weekdays": list(enumerate(WEEKDAY_NAMES, start=1)),
+            "today": today.isoformat(),
+            "authenticated": True,
+            "is_parent": True,
+            "active_page": "schedule",
+            **template_globals(),
+        },
+    )
+
+
+@router.post("/schedule/periods")
+def create_period(
+    child_id: int = Form(...),
+    name: str = Form(...),
+    date_from: str = Form(...),
+    date_to: str = Form(...),
+    parity_anchor_date: str | None = Form(None),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    add_period(conn, child_id, name, date_from, date_to, parity_anchor_date or None)
+    return _back_to_schedule()
+
+
+@router.post("/schedule/periods/edit")
+def edit_period(
+    period_id: int = Form(...),
+    name: str = Form(...),
+    date_from: str = Form(...),
+    date_to: str = Form(...),
+    parity_anchor_date: str | None = Form(None),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    update_period(conn, period_id, name, date_from, date_to, parity_anchor_date or None)
+    return _back_to_schedule()
+
+
+@router.post("/schedule/slots")
+def create_slot(
+    period_id: int = Form(...),
+    weekday: int = Form(...),
+    lesson_no: int = Form(...),
+    subject_id: int = Form(...),
+    teacher_id: int | None = Form(None),
+    time_from: str | None = Form(None),
+    time_to: str | None = Form(None),
+    week_parity: str = Form("every"),
+    room: str | None = Form(None),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    add_slot(
+        conn,
+        period_id,
+        weekday,
+        lesson_no,
+        subject_id,
+        teacher_id=teacher_id,
+        time_from=time_from,
+        time_to=time_to,
+        week_parity=week_parity,
+        room=room,
+    )
+    return _back_to_schedule()
+
+
+@router.post("/schedule/slots/edit")
+def edit_slot(
+    slot_id: int = Form(...),
+    weekday: int = Form(...),
+    lesson_no: int = Form(...),
+    subject_id: int = Form(...),
+    teacher_id: int | None = Form(None),
+    time_from: str | None = Form(None),
+    time_to: str | None = Form(None),
+    week_parity: str = Form("every"),
+    room: str | None = Form(None),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    update_slot(
+        conn,
+        slot_id,
+        weekday,
+        lesson_no,
+        subject_id,
+        teacher_id=teacher_id,
+        time_from=time_from,
+        time_to=time_to,
+        week_parity=week_parity,
+        room=room,
+    )
+    return _back_to_schedule()
+
+
+@router.post("/schedule/cancel")
+def cancel_one_lesson(
+    child_id: int = Form(...),
+    slot_id: int = Form(...),
+    day: str = Form(...),
+    note: str | None = Form(None),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    cancel_lesson(conn, child_id, slot_id, day, note)
+    return _back_to_schedule()
+
+
+@router.post("/schedule/move")
+def move_one_lesson(
+    child_id: int = Form(...),
+    slot_id: int = Form(...),
+    day: str = Form(...),
+    new_date: str | None = Form(None),
+    new_lesson_no: int | None = Form(None),
+    new_time_from: str | None = Form(None),
+    new_time_to: str | None = Form(None),
+    new_room: str | None = Form(None),
+    note: str | None = Form(None),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    move_lesson(
+        conn,
+        child_id,
+        slot_id,
+        day,
+        new_date=new_date or None,
+        new_lesson_no=new_lesson_no,
+        new_time_from=new_time_from,
+        new_time_to=new_time_to,
+        new_room=new_room,
+        note=note,
+    )
+    return _back_to_schedule()
+
+
+@router.post("/schedule/add")
+def add_one_lesson(
+    child_id: int = Form(...),
+    day: str = Form(...),
+    new_subject_id: int = Form(...),
+    new_lesson_no: int = Form(...),
+    new_teacher_id: int | None = Form(None),
+    new_time_from: str | None = Form(None),
+    new_time_to: str | None = Form(None),
+    new_room: str | None = Form(None),
+    note: str | None = Form(None),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    add_lesson(
+        conn,
+        child_id,
+        day,
+        new_subject_id=new_subject_id,
+        new_lesson_no=new_lesson_no,
+        new_teacher_id=new_teacher_id,
+        new_time_from=new_time_from,
+        new_time_to=new_time_to,
+        new_room=new_room,
+        note=note,
+    )
+    return _back_to_schedule()
 
 
 @router.post("/chapters/current")

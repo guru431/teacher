@@ -14,6 +14,60 @@
   </div>
 </section>
 
+{# «Что сегодня и что завтра» — первое, зачем открывают карточку утром.
+   Отменённые уроки сюда не попадают: это ответ на «что брать с собой». #}
+<section class="section-block" aria-labelledby="today-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Расписание</p>
+      <h2 id="today-title">Сегодня и завтра</h2>
+    </div>
+    <a class="button button-soft button-tiny" href="{{ base }}/child/{{ child['id'] }}/schedule">Вся неделя</a>
+  </div>
+
+  <div class="two-days">
+    <article class="day-card day-today">
+      <h3 class="day-title">Сегодня</h3>
+      {% if today_lessons %}
+      <ol class="lesson-list">
+        {% for lesson in today_lessons %}
+        <li class="lesson lesson-{{ lesson.status }}">
+          <span class="lesson-no" aria-hidden="true">{{ lesson.lesson_no }}</span>
+          <span class="lesson-body">
+            <strong>{{ lesson.subject_name }}</strong>
+            {% if lesson.time_from %}<small>{{ lesson.time_from }}</small>{% endif %}
+            {% if lesson.room %}<small>каб. {{ lesson.room }}</small>{% endif %}
+          </span>
+        </li>
+        {% endfor %}
+      </ol>
+      {% else %}
+      <p class="muted">Уроков нет</p>
+      {% endif %}
+    </article>
+
+    <article class="day-card">
+      <h3 class="day-title">Завтра<small>{{ tomorrow_name }}</small></h3>
+      {% if tomorrow_lessons %}
+      <ol class="lesson-list">
+        {% for lesson in tomorrow_lessons %}
+        <li class="lesson lesson-{{ lesson.status }}">
+          <span class="lesson-no" aria-hidden="true">{{ lesson.lesson_no }}</span>
+          <span class="lesson-body">
+            <strong>{{ lesson.subject_name }}</strong>
+            {% if lesson.time_from %}<small>{{ lesson.time_from }}</small>{% endif %}
+            {% if lesson.room %}<small>каб. {{ lesson.room }}</small>{% endif %}
+          </span>
+        </li>
+        {% endfor %}
+      </ol>
+      {% else %}
+      <p class="muted">Уроков нет</p>
+      {% endif %}
+    </article>
+  </div>
+</section>
+
 <section class="section-block" aria-labelledby="subjects-title">
   <div class="section-heading">
     <div>

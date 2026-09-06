@@ -1,0 +1,305 @@
+{% extends "base.html" %}
+{% block title %}Расписание{% endblock %}
+{% block content %}
+<section class="parent-hero">
+  <div>
+    <div class="eyebrow"><span aria-hidden="true">✦</span> Родительский раздел</div>
+    <h1>Расписание уроков</h1>
+    <p>Сначала период действия (четверть или полугодие), потом уроки по дням. Отмены и переносы — отдельно, они разовые.</p>
+  </div>
+</section>
+
+{% for entry in children %}
+{% set child = entry['row'] %}
+<section class="section-block" aria-labelledby="child-{{ child['id'] }}-schedule">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Ученик</p>
+      <h2 id="child-{{ child['id'] }}-schedule">{{ child['name'] }}, {{ child['grade'] }} класс</h2>
+    </div>
+    <a class="button button-soft button-tiny" href="{{ base }}/child/{{ child['id'] }}/schedule">Как видит ребёнок</a>
+  </div>
+
+  {% if not entry['subjects'] %}
+  <div class="empty-state">
+    <span class="empty-icon" aria-hidden="true">▤</span>
+    <h3>Сначала предметы</h3>
+    <p>Урок в расписании ссылается на предмет — заведите их в настройках.</p>
+    <a class="button button-primary" href="{{ base }}/parent/children">К настройкам</a>
+  </div>
+  {% else %}
+
+  <details class="setup-card"{% if not entry['periods'] %} open{% endif %}>
+    <summary>
+      <span class="setup-number">+</span>
+      <span><strong>Период действия</strong><small>Четверть, полугодие, «до конца года»</small></span>
+      <span class="summary-arrow" aria-hidden="true">⌄</span>
+    </summary>
+    <form class="compact-form" method="post" action="{{ base }}/parent/schedule/periods">
+      <input type="hidden" name="child_id" value="{{ child['id'] }}">
+      <label class="field">
+        <span class="field-label">Название</span>
+        <input name="name" maxlength="100" placeholder="Первое полугодие" required>
+      </label>
+      <label class="field field-small">
+        <span class="field-label">С</span>
+        <input name="date_from" type="date" value="{{ today }}" required>
+      </label>
+      <label class="field field-small">
+        <span class="field-label">По</span>
+        <input name="date_to" type="date" required>
+      </label>
+      <label class="field field-small">
+        <span class="field-label">Нечётная неделя с <small>необязательно</small></span>
+        <input name="parity_anchor_date" type="date">
+      </label>
+      <button class="button button-primary" type="submit">Добавить период</button>
+    </form>
+  </details>
+
+  {% for period in entry['periods'] %}
+  {% set row = period['row'] %}
+  <article class="subject-card{% if period['current'] %} subject-tone-1{% endif %}">
+    <header class="subject-card-header">
+      <span class="subject-icon" aria-hidden="true">▦</span>
+      <div>
+        <p>{% if period['current'] %}Действует сейчас{% else %}Период{% endif %}</p>
+        <h3>{{ row['name'] }} <small>{{ row['date_from'] }} — {{ row['date_to'] }}</small></h3>
+      </div>
+    </header>
+
+    <p class="muted">Нечётные недели считаются от {{ row['parity_anchor_date'] }}. Уроков в сетке: {{ period['slots']|length }}.</p>
+
+    {% if period['slots'] %}
+    <div class="table-scroll">
+      <table class="grid-table">
+        <caption class="visually-hidden">Сетка расписания, {{ row['name'] }}</caption>
+        <thead>
+          <tr><th scope="col">День</th><th scope="col">№</th><th scope="col">Время</th><th scope="col">Предмет</th><th scope="col">Учитель</th><th scope="col">Кабинет</th><th scope="col">Недели</th><th scope="col"><span class="visually-hidden">Действия</span></th></tr>
+        </thead>
+        <tbody>
+        {% for slot in period['slots'] %}
+          <tr>
+            <td>{{ weekdays[slot['weekday'] - 1][1] }}</td>
+            <td>{{ slot['lesson_no'] }}</td>
+            <td>{% if slot['time_from'] %}{{ slot['time_from'] }}{% if slot['time_to'] %}–{{ slot['time_to'] }}{% endif %}{% else %}—{% endif %}</td>
+            <td>{{ slot['subject_name'] }}</td>
+            <td>{{ slot['teacher_name'] or '—' }}</td>
+            <td>{{ slot['room'] or '—' }}</td>
+            <td>{% if slot['week_parity'] == 'odd' %}нечётные{% elif slot['week_parity'] == 'even' %}чётные{% else %}каждую{% endif %}</td>
+            <td><a class="link-quiet" href="{{ base }}/parent/delete/slot/{{ slot['id'] }}">Убрать</a></td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+
+    <details class="setup-card">
+      <summary>
+        <span class="setup-number setup-mint">+</span>
+        <span><strong>Урок в сетку</strong><small>День недели и номер урока</small></span>
+        <span class="summary-arrow" aria-hidden="true">⌄</span>
+      </summary>
+      <form class="compact-form" method="post" action="{{ base }}/parent/schedule/slots">
+        <input type="hidden" name="period_id" value="{{ row['id'] }}">
+        <label class="field field-small">
+          <span class="field-label">День</span>
+          <select name="weekday" required>
+            {% for number, name in weekdays %}<option value="{{ number }}">{{ name }}</option>{% endfor %}
+          </select>
+        </label>
+        <label class="field field-small">
+          <span class="field-label">Урок №</span>
+          <input name="lesson_no" type="number" min="0" max="12" value="1" required>
+        </label>
+        <label class="field">
+          <span class="field-label">Предмет</span>
+          <select name="subject_id" required>
+            <option value="" selected disabled>Выберите предмет</option>
+            {% for subject in entry['subjects'] %}<option value="{{ subject['id'] }}">{{ subject['name'] }}</option>{% endfor %}
+          </select>
+        </label>
+        <label class="field">
+          <span class="field-label">Учитель <small>необязательно</small></span>
+          <select name="teacher_id">
+            <option value="">Как у предмета</option>
+            {% for teacher in teachers %}<option value="{{ teacher['id'] }}">{{ teacher['full_name'] }}</option>{% endfor %}
+          </select>
+        </label>
+        <label class="field field-small">
+          <span class="field-label">Начало <small>необязательно</small></span>
+          <input name="time_from" type="time" placeholder="08:30">
+        </label>
+        <label class="field field-small">
+          <span class="field-label">Конец <small>необязательно</small></span>
+          <input name="time_to" type="time">
+        </label>
+        <label class="field field-small">
+          <span class="field-label">Кабинет <small>необязательно</small></span>
+          <input name="room" maxlength="30">
+        </label>
+        <label class="field field-small">
+          <span class="field-label">Недели</span>
+          <select name="week_parity">
+            <option value="every">каждую</option>
+            <option value="odd">нечётные</option>
+            <option value="even">чётные</option>
+          </select>
+        </label>
+        <button class="button button-primary" type="submit">Добавить урок</button>
+      </form>
+    </details>
+
+    <details class="setup-card">
+      <summary>
+        <span class="setup-number setup-coral">✎</span>
+        <span><strong>Правка периода</strong><small>Даты и точка отсчёта чётности</small></span>
+        <span class="summary-arrow" aria-hidden="true">⌄</span>
+      </summary>
+      <form class="compact-form" method="post" action="{{ base }}/parent/schedule/periods/edit">
+        <input type="hidden" name="period_id" value="{{ row['id'] }}">
+        <label class="field">
+          <span class="field-label">Название</span>
+          <input name="name" maxlength="100" value="{{ row['name'] }}" required>
+        </label>
+        <label class="field field-small">
+          <span class="field-label">С</span>
+          <input name="date_from" type="date" value="{{ row['date_from'] }}" required>
+        </label>
+        <label class="field field-small">
+          <span class="field-label">По</span>
+          <input name="date_to" type="date" value="{{ row['date_to'] }}" required>
+        </label>
+        <label class="field field-small">
+          <span class="field-label">Нечётная неделя с</span>
+          <input name="parity_anchor_date" type="date" value="{{ row['parity_anchor_date'] }}">
+        </label>
+        <button class="button button-soft" type="submit">Сохранить</button>
+        <a class="link-quiet" href="{{ base }}/parent/delete/period/{{ row['id'] }}">Удалить период</a>
+      </form>
+    </details>
+  </article>
+  {% endfor %}
+
+  {% if entry['periods'] %}
+  <details class="setup-card">
+    <summary>
+      <span class="setup-number setup-coral">!</span>
+      <span><strong>Отмена, перенос, разовый урок</strong><small>Только на один день</small></span>
+      <span class="summary-arrow" aria-hidden="true">⌄</span>
+    </summary>
+
+    <form class="compact-form" method="post" action="{{ base }}/parent/schedule/cancel">
+      <input type="hidden" name="child_id" value="{{ child['id'] }}">
+      <label class="field">
+        <span class="field-label">Отменить урок</span>
+        <select name="slot_id" required>
+          <option value="" selected disabled>Выберите урок сетки</option>
+          {% for period in entry['periods'] %}{% for slot in period['slots'] %}
+          <option value="{{ slot['id'] }}">{{ weekdays[slot['weekday'] - 1][1] }}, №{{ slot['lesson_no'] }} · {{ slot['subject_name'] }}</option>
+          {% endfor %}{% endfor %}
+        </select>
+      </label>
+      <label class="field field-small">
+        <span class="field-label">В какой день</span>
+        <input name="day" type="date" value="{{ today }}" required>
+      </label>
+      <label class="field">
+        <span class="field-label">Почему <small>необязательно</small></span>
+        <input name="note" maxlength="200" placeholder="учитель заболел">
+      </label>
+      <button class="button button-soft" type="submit">Отменить урок</button>
+    </form>
+
+    <form class="compact-form" method="post" action="{{ base }}/parent/schedule/move">
+      <input type="hidden" name="child_id" value="{{ child['id'] }}">
+      <label class="field">
+        <span class="field-label">Перенести урок</span>
+        <select name="slot_id" required>
+          <option value="" selected disabled>Выберите урок сетки</option>
+          {% for period in entry['periods'] %}{% for slot in period['slots'] %}
+          <option value="{{ slot['id'] }}">{{ weekdays[slot['weekday'] - 1][1] }}, №{{ slot['lesson_no'] }} · {{ slot['subject_name'] }}</option>
+          {% endfor %}{% endfor %}
+        </select>
+      </label>
+      <label class="field field-small">
+        <span class="field-label">Из дня</span>
+        <input name="day" type="date" value="{{ today }}" required>
+      </label>
+      <label class="field field-small">
+        <span class="field-label">В день <small>необязательно</small></span>
+        <input name="new_date" type="date">
+      </label>
+      <label class="field field-small">
+        <span class="field-label">Новый № <small>необязательно</small></span>
+        <input name="new_lesson_no" type="number" min="0" max="12">
+      </label>
+      <label class="field field-small">
+        <span class="field-label">Новое время <small>необязательно</small></span>
+        <input name="new_time_from" type="time">
+      </label>
+      <label class="field field-small">
+        <span class="field-label">Кабинет <small>необязательно</small></span>
+        <input name="new_room" maxlength="30">
+      </label>
+      <button class="button button-soft" type="submit">Перенести</button>
+    </form>
+
+    <form class="compact-form" method="post" action="{{ base }}/parent/schedule/add">
+      <input type="hidden" name="child_id" value="{{ child['id'] }}">
+      <label class="field">
+        <span class="field-label">Разовый урок</span>
+        <select name="new_subject_id" required>
+          <option value="" selected disabled>Выберите предмет</option>
+          {% for subject in entry['subjects'] %}<option value="{{ subject['id'] }}">{{ subject['name'] }}</option>{% endfor %}
+        </select>
+      </label>
+      <label class="field field-small">
+        <span class="field-label">В день</span>
+        <input name="day" type="date" value="{{ today }}" required>
+      </label>
+      <label class="field field-small">
+        <span class="field-label">Урок №</span>
+        <input name="new_lesson_no" type="number" min="0" max="12" value="7" required>
+      </label>
+      <label class="field field-small">
+        <span class="field-label">Начало <small>необязательно</small></span>
+        <input name="new_time_from" type="time">
+      </label>
+      <label class="field">
+        <span class="field-label">Заметка <small>необязательно</small></span>
+        <input name="note" maxlength="200" placeholder="консультация перед контрольной">
+      </label>
+      <button class="button button-soft" type="submit">Добавить урок</button>
+    </form>
+  </details>
+  {% endif %}
+
+  {% if entry['overrides'] %}
+  <div class="table-scroll">
+    <table class="grid-table">
+      <caption class="visually-hidden">Изменения в расписании</caption>
+      <thead>
+        <tr><th scope="col">День</th><th scope="col">Что</th><th scope="col">Куда</th><th scope="col">Заметка</th><th scope="col"><span class="visually-hidden">Действия</span></th></tr>
+      </thead>
+      <tbody>
+      {% for change in entry['overrides'] %}
+        <tr>
+          <td>{{ change['date'] }}</td>
+          <td>{% if change['action'] == 'cancelled' %}отменён{% elif change['action'] == 'moved' %}перенесён{% else %}добавлен {{ change['new_subject_name'] }}{% endif %}</td>
+          <td>{% if change['new_date'] %}{{ change['new_date'] }}{% endif %}{% if change['new_lesson_no'] is not none %} №{{ change['new_lesson_no'] }}{% endif %}{% if not change['new_date'] and change['new_lesson_no'] is none %}—{% endif %}</td>
+          <td>{{ change['note'] or '—' }}</td>
+          <td><a class="link-quiet" href="{{ base }}/parent/delete/override/{{ change['id'] }}">Убрать</a></td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+  {% endif %}
+</section>
+{% endfor %}
+
+<a class="back-link" href="{{ base }}/parent/children"><span aria-hidden="true">←</span> К настройкам</a>
+{% endblock %}

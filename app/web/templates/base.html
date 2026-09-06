@@ -37,6 +37,9 @@
           <span aria-hidden="true">⌂</span> Главная
         </a>
         {% if is_parent %}
+        <a class="nav-link{% if active_page == 'schedule' %} is-active{% endif %}" href="{{ base }}/parent/schedule">
+          <span aria-hidden="true">▦</span> Расписание
+        </a>
         <a class="nav-link{% if active_page == 'parent' %} is-active{% endif %}" href="{{ base }}/parent/children">
           <span aria-hidden="true">⚙</span> Настройки
         </a>
