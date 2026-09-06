@@ -32,6 +32,8 @@ log = logging.getLogger("teacher.vision")
 
 WHISPER_URL = "http://gateway.example.com:8000/v1/audio/transcriptions"
 WHISPER_TIMEOUT = 180
+# Сервис на storage-host — OpenAI-совместимый: имя модели обязательно.
+WHISPER_MODEL = "whisper-1"
 # Снимок с телефона — 3–8 МБ; 20 даёт запас на планшетную камеру и отсекает
 # видео, случайно выбранное вместо фотографии.
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
@@ -139,17 +141,23 @@ def transcribe(path: Path) -> str:
     """
     boundary = uuid.uuid4().hex
     mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-    body = b"".join(
-        [
+    parts = [
+        f"--{boundary}\r\n".encode(),
+        f'Content-Disposition: form-data; name="file"; filename="{path.name}"\r\n'.encode(),
+        f"Content-Type: {mime}\r\n\r\n".encode(),
+        path.read_bytes(),
+        b"\r\n",
+    ]
+    # `model` обязательно, иначе сервис отвечает 422 и запрос выглядит как
+    # сетевая ошибка (проверено на живом 2026-09-07). `language` подсказывает
+    # русский: без него на короткой фразе распознавание уходит в другой язык.
+    for name, value in (("model", WHISPER_MODEL), ("language", "ru")):
+        parts += [
             f"--{boundary}\r\n".encode(),
-            f'Content-Disposition: form-data; name="file"; filename="{path.name}"\r\n'.encode(),
-            f"Content-Type: {mime}\r\n\r\n".encode(),
-            path.read_bytes(),
-            f"\r\n--{boundary}\r\n".encode(),
-            b'Content-Disposition: form-data; name="language"\r\n\r\nru\r\n',
-            f"--{boundary}--\r\n".encode(),
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode(),
         ]
-    )
+    parts.append(f"--{boundary}--\r\n".encode())
+    body = b"".join(parts)
     request = urllib.request.Request(
         WHISPER_URL,
         data=body,

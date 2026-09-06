@@ -234,3 +234,37 @@ def test_real_photo_recognition(client, child_login, conn_factory):
             "SELECT text FROM task ORDER BY id DESC LIMIT 1"
         ).fetchone()["text"]
     assert "яблок" in text.lower()
+
+
+def test_voice_request_carries_the_required_model_field(monkeypatch, tmp_path):
+    """Сервис распознавания требует поле `model` — без него 422.
+
+    На живом это выглядело как «не получилось разобрать запись», то есть как
+    сетевая ошибка, хотя канал работал (2026-09-07).
+    """
+    from app.vision import store
+
+    sent = {}
+
+    class FakeResponse:
+        def read(self):
+            return b'{"text": "\u0437\u0430\u0434\u0430\u0447\u0430"}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(request, timeout=None):
+        sent["body"] = request.data
+        return FakeResponse()
+
+    monkeypatch.setattr(store.urllib.request, "urlopen", fake_urlopen)
+    recording = tmp_path / "note.wav"
+    recording.write_bytes(b"RIFF0000WAVE")
+
+    assert store.transcribe(recording) == "задача"
+    assert b'name="model"' in sent["body"]
+    assert store.WHISPER_MODEL.encode() in sent["body"]
+    assert b'name="language"' in sent["body"]
