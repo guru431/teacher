@@ -1,6 +1,9 @@
 def test_root_lists_children_for_parent(client, parent_login):
     parent_login()
-    client.post("/parent/children", data={"name": "Младший", "grade": "1"})
+    client.post(
+        "/parent/children",
+        data={"name": "Младший", "grade": "1", "login": "mladshiy", "password": "пароль"},
+    )
 
     page = client.get("/")
 
@@ -153,13 +156,13 @@ def test_current_chapter_rejects_mismatched_textbook(
     assert current["title"] == "Глава 1"
 
 
-def test_parent_creates_child_account(client, parent_login):
+def test_parent_creates_pupil_with_a_working_login(client, parent_login):
+    """Ученик заводится одной формой и сразу может войти — второго шага нет."""
     parent_login()
-    client.post("/parent/children", data={"name": "Младший", "grade": "1"})
 
     created = client.post(
-        "/parent/accounts",
-        data={"login": "doch", "password": "пароль-дочери", "child_id": "2"},
+        "/parent/children",
+        data={"name": "Младший", "grade": "1", "login": "doch", "password": "пароль-дочери"},
     )
 
     assert created.status_code == 200

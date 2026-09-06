@@ -2,6 +2,9 @@ from datetime import UTC, date, datetime
 
 import pytest
 
+# Учётные записи учеников заводятся вместе с ними — нужна отметка времени.
+NOW = datetime(2026, 8, 19, 12, 0, tzinfo=UTC)
+
 MONDAY = datetime(2026, 9, 7, 8, 0, tzinfo=UTC)
 
 
@@ -50,7 +53,7 @@ def test_child_cannot_open_someone_elses_week(client, child_login, conn_factory,
     from app.profile.store import add_child
 
     with conn_factory() as conn:
-        other = add_child(conn, "Кирилл", grade=1)
+        other = add_child(conn, "Кирилл", grade=1, login="uch41", password="пароль-ученика", now=NOW)
     child_login()
 
     # 404, а не 403: 403 подтвердил бы, что такой ребёнок существует.

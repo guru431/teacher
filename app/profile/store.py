@@ -1,6 +1,7 @@
 import sqlite3
 from datetime import datetime
 
+from app.accounts import insert_account
 from app.errors import Conflict, Invalid, NotFound
 from app.validation import (
     FULL_NAME_MAX,
@@ -35,23 +36,43 @@ def school_year_of(moment: datetime) -> int:
 
 
 def add_child(
-    conn: sqlite3.Connection, name: str, grade: int, birth_year: int | None = None
+    conn: sqlite3.Connection,
+    name: str,
+    grade: int,
+    *,
+    login: str,
+    password: str,
+    now: datetime,
+    birth_year: int | None = None,
 ) -> int:
-    cursor = conn.execute(
-        "INSERT INTO child (name, grade, birth_year) VALUES (?, ?, ?)",
-        (
-            clean_text(name, field="Имя", max_length=NAME_MAX),
-            clean_grade(grade),
-            clean_optional_int(
-                birth_year,
-                field="Год рождения",
-                minimum=PUBLISH_YEAR_MIN,
-                maximum=PUBLISH_YEAR_MAX,
+    """Ученик и его вход — одна операция и одна транзакция.
+
+    Раздельно их заводить больше нельзя. Сервис семейный: ученик, в которого
+    нельзя войти, — это половина записи, и она молча появлялась при каждом
+    добавлении ребёнка, потому что вход жил отдельной формой в конце списка
+    настроек. Пароль ребёнку назначает родитель (за первоклассника — вводит
+    сам), поэтому оба поля обязательны, а не «можно потом».
+
+    Целиком или никак: занятый логин не должен оставлять после себя ученика
+    без входа, а ошибка в имени — вход без ученика.
+    """
+    with conn:
+        cursor = conn.execute(
+            "INSERT INTO child (name, grade, birth_year) VALUES (?, ?, ?)",
+            (
+                clean_text(name, field="Имя", max_length=NAME_MAX),
+                clean_grade(grade),
+                clean_optional_int(
+                    birth_year,
+                    field="Год рождения",
+                    minimum=PUBLISH_YEAR_MIN,
+                    maximum=PUBLISH_YEAR_MAX,
+                ),
             ),
-        ),
-    )
-    conn.commit()
-    return int(cursor.lastrowid)
+        )
+        child_id = int(cursor.lastrowid)
+        insert_account(conn, login, password, "child", child_id, now)
+    return child_id
 
 
 def list_children(conn: sqlite3.Connection) -> list[sqlite3.Row]:

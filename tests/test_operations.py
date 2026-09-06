@@ -10,6 +10,9 @@ from app.db import connect, migrate
 from app.health import readiness_problems
 from app.profile.store import add_child
 
+# Учётные записи учеников заводятся вместе с ними — нужна отметка времени.
+NOW = datetime(2026, 8, 19, 12, 0, tzinfo=UTC)
+
 MIGRATIONS = Path(__file__).resolve().parent.parent / "migrations"
 STAMP = datetime(2026, 8, 20, 3, 0, tzinfo=UTC)
 
@@ -214,7 +217,7 @@ def test_backup_is_a_readable_copy_with_the_same_data(tmp_path):
     source = tmp_path / "teacher.db"
     conn = connect(source)
     migrate(conn, MIGRATIONS)
-    add_child(conn, "Миша", grade=5)
+    add_child(conn, "Миша", grade=5, login="uch34", password="пароль-ученика", now=NOW)
     conn.close()
 
     copy_path = backup_database(source, tmp_path / "backups", STAMP)
@@ -312,7 +315,7 @@ def test_migration_makes_a_copy_before_touching_a_filled_database(tmp_path):
     conn.executescript((MIGRATIONS / "001_foundation.sql").read_text(encoding="utf-8"))
     conn.execute("INSERT INTO schema_migrations (name) VALUES ('001_foundation.sql')")
     conn.commit()
-    add_child(conn, "Миша", grade=5)
+    add_child(conn, "Миша", grade=5, login="uch35", password="пароль-ученика", now=NOW)
 
     fresh = migrate(conn, MIGRATIONS, backup_dir=tmp_path / "backups")
 

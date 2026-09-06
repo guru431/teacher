@@ -23,16 +23,19 @@ def conn(tmp_path):
 
 
 def test_child_cannot_get_a_second_login(conn):
-    """«У каждого свой логин» — иначе непонятно, чей вход отзывать."""
-    child_id = add_child(conn, "Миша", grade=5)
-    create_account(conn, "misha", "пароль", role="child", child_id=child_id, now=NOW)
+    """«У каждого свой логин» — иначе непонятно, чей вход отзывать.
+
+    Первый вход появляется вместе с учеником, поэтому вторым здесь оказывается
+    уже любая попытка добавить ему ещё один.
+    """
+    child_id = add_child(conn, "Миша", grade=5, login="misha", password="пароль", now=NOW)
 
     with pytest.raises(sqlite3.IntegrityError):
         create_account(conn, "misha2", "пароль", role="child", child_id=child_id, now=NOW)
 
 
 def test_two_current_chapters_are_impossible(conn):
-    child_id = add_child(conn, "Миша", grade=5)
+    child_id = add_child(conn, "Миша", grade=5, login="uch32", password="пароль-ученика", now=NOW)
     subject_id = add_subject(conn, child_id, "Математика", year=2026)
     book = add_textbook(conn, subject_id, "Математика 5")
     first = add_chapter(conn, book, "Глава 1")
@@ -44,7 +47,7 @@ def test_two_current_chapters_are_impossible(conn):
 
 
 def test_boolean_flags_reject_other_values(conn):
-    child_id = add_child(conn, "Миша", grade=5)
+    child_id = add_child(conn, "Миша", grade=5, login="uch33", password="пароль-ученика", now=NOW)
 
     with pytest.raises(sqlite3.IntegrityError):
         conn.execute("UPDATE child SET tts_enabled = 7 WHERE id = ?", (child_id,))

@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,9 @@ from app.profile.store import (
     set_motivation_mode,
 )
 
+# Учётные записи учеников заводятся вместе с ними — нужна отметка времени.
+NOW = datetime(2026, 8, 19, 12, 0, tzinfo=UTC)
+
 MIGRATIONS = Path(__file__).resolve().parent.parent / "migrations"
 
 
@@ -23,8 +27,8 @@ def conn(tmp_path):
 
 
 def test_add_and_list_children(conn):
-    add_child(conn, "Старший", grade=5)
-    add_child(conn, "Младший", grade=1)
+    add_child(conn, "Старший", grade=5, login="uch83", password="пароль-ученика", now=NOW)
+    add_child(conn, "Младший", grade=1, login="uch82", password="пароль-ученика", now=NOW)
 
     children = list_children(conn)
 
@@ -33,7 +37,7 @@ def test_add_and_list_children(conn):
 
 
 def test_subject_joins_teacher_name(conn):
-    child_id = add_child(conn, "Старший", grade=5)
+    child_id = add_child(conn, "Старший", grade=5, login="uch84", password="пароль-ученика", now=NOW)
     teacher_id = add_teacher(conn, "Иванова Мария Петровна", short_name="М. П.")
     add_subject(conn, child_id, "Математика", year=2026, teacher_id=teacher_id)
 
@@ -44,14 +48,14 @@ def test_subject_joins_teacher_name(conn):
 
 
 def test_subject_without_teacher_is_allowed(conn):
-    child_id = add_child(conn, "Младший", grade=1)
+    child_id = add_child(conn, "Младший", grade=1, login="uch83", password="пароль-ученика", now=NOW)
     add_subject(conn, child_id, "Окружающий мир", year=2026)
 
     assert list_subjects(conn, child_id)[0]["teacher_name"] is None
 
 
 def test_set_motivation_mode_rejects_unknown_value(conn):
-    child_id = add_child(conn, "Старший", grade=5)
+    child_id = add_child(conn, "Старший", grade=5, login="uch85", password="пароль-ученика", now=NOW)
 
     with pytest.raises(ValueError):
         set_motivation_mode(conn, child_id, "arcade")

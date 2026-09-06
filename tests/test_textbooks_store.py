@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,9 @@ from app.textbooks.store import (
     set_current_chapter,
 )
 
+# Учётные записи учеников заводятся вместе с ними — нужна отметка времени.
+NOW = datetime(2026, 8, 19, 12, 0, tzinfo=UTC)
+
 MIGRATIONS = Path(__file__).resolve().parent.parent / "migrations"
 
 
@@ -24,7 +28,7 @@ def conn(tmp_path):
 
 @pytest.fixture
 def subject_id(conn):
-    child_id = add_child(conn, "Старший", grade=5)
+    child_id = add_child(conn, "Старший", grade=5, login="uch86", password="пароль-ученика", now=NOW)
     return add_subject(conn, child_id, "Математика", year=2026)
 
 

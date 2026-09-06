@@ -1,6 +1,10 @@
+from datetime import UTC, datetime
 from pathlib import Path
 
 from app.db import connect, migrate
+
+# Учётные записи учеников заводятся вместе с ними — нужна отметка времени.
+NOW = datetime(2026, 8, 19, 12, 0, tzinfo=UTC)
 
 MIGRATIONS = Path(__file__).resolve().parent.parent / "migrations"
 
@@ -38,7 +42,7 @@ def test_deleted_rows_do_not_stay_in_the_file(tmp_path):
     database = tmp_path / "t.db"
     conn = connect(database)
     migrate(conn, MIGRATIONS)
-    child = add_child(conn, "Иннокентий", grade=5)
+    child = add_child(conn, "Иннокентий", grade=5, login="uch21", password="пароль-ученика", now=NOW)
     conn.execute("DELETE FROM child WHERE id = ?", (child,))
     conn.commit()
     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")

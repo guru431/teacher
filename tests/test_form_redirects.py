@@ -51,19 +51,49 @@ def test_parent_forms_return_to_parent_page(client, parent_login):
     parent_login()
 
     for path, data in [
-        ("/parent/children", {"name": "Младший", "grade": "1"}),
+        (
+            "/parent/children",
+            {"name": "Младший", "grade": "1", "login": "mladshiy", "password": "пароль"},
+        ),
         ("/parent/teachers", {"full_name": "Иванова Мария Петровна"}),
         ("/parent/subjects", {"child_id": "1", "name": "Математика", "year": "2026"}),
         ("/parent/textbooks", {"subject_id": "1", "title": "Математика 5 класс"}),
         ("/parent/chapters", {"textbook_id": "1", "title": "Дроби"}),
         ("/parent/chapters/current", {"textbook_id": "1", "chapter_id": "1"}),
-        ("/parent/accounts", {"login": "doch", "password": "пароль-дочери", "child_id": "2"}),
+        ("/parent/accounts", {"login": "babushka", "password": "пароль-бабушки", "role": "parent"}),
         ("/parent/accounts/password", {"account_id": "1", "password": "новый пароль"}),
     ]:
         response = client.post(path, data=data, follow_redirects=False)
 
         assert response.status_code == 303, f"{path} отдаёт JSON вместо возврата на страницу"
         assert response.headers["location"] == "/parent/children", path
+
+
+def test_forms_about_one_pupil_return_to_that_pupils_card(client, parent_login, conn_factory):
+    """Вход ученика правят из его карточки — туда же и возврат.
+
+    Возврат на общий экран настроек после каждой правки уводил бы родителя со
+    страницы, ради которой он её и делал: логин, пароль и «выйти на всех
+    устройствах» живут в карточке ученика.
+    """
+    parent_login()
+    with conn_factory() as conn:
+        account_id = conn.execute(
+            "SELECT id FROM account WHERE child_id = 1"
+        ).fetchone()["id"]
+
+    for path, data in [
+        ("/parent/accounts/login", {"account_id": account_id, "login": "syn2", "child_id": "1"}),
+        (
+            "/parent/accounts/password",
+            {"account_id": account_id, "password": "новый пароль", "child_id": "1"},
+        ),
+        ("/parent/accounts/end-sessions", {"account_id": account_id, "child_id": "1"}),
+    ]:
+        response = client.post(path, data=data, follow_redirects=False)
+
+        assert response.status_code == 303, path
+        assert response.headers["location"] == "/child/1", path
 
 
 def test_parent_page_links_to_own_section_and_child_cards(client, parent_login):

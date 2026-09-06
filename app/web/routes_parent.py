@@ -142,9 +142,12 @@ def parent_screen(request: Request, conn: sqlite3.Connection = Depends(get_conn)
 def create_child(
     name: str = Form(...),
     grade: int = Form(...),
+    login: str = Form(...),
+    password: str = Form(...),
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
-    add_child(conn, name, grade)
+    """Ученик заводится сразу со своим входом — это одна запись, а не две."""
+    add_child(conn, name, grade, login=login, password=password, now=now())
     return _back_to_parent_page()
 
 
@@ -260,13 +263,17 @@ def edit_chapter(
 def edit_account_login(
     account_id: int = Form(...),
     login: str = Form(...),
+    child_id: int | None = Form(None),
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
     """Логин правится отдельно от пароля: смена пароля обрывает сессии, смена
     логина — нет, и объединять их значило бы выбрасывать ребёнка с планшета
-    из-за исправленной опечатки."""
+    из-за исправленной опечатки.
+
+    `child_id` присылает форма из карточки ученика — туда и возвращаемся:
+    вход ученика правят там, где видно, чей он."""
     set_login(conn, account_id, login)
-    return _back_to_parent_page()
+    return _back_to_child(child_id)
 
 
 @router.get("/delete/{kind}/{record_id}")
@@ -338,12 +345,14 @@ def create_login(
         child_id=child_id if role == "child" else None,
         now=now(),
     )
-    return _back_to_parent_page()
+    # Детский вход заводится теперь только из карточки ученика — туда и назад.
+    return _back_to_child(child_id if role == "child" else None)
 
 
 @router.post("/accounts/end-sessions")
 def end_account_sessions(
     account_id: int = Form(...),
+    child_id: int | None = Form(None),
     account: dict = Depends(require_parent),
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
@@ -354,7 +363,7 @@ def end_account_sessions(
     вместе с потерянным устройством.
     """
     end_all_sessions(conn, account_id)
-    response = _back_to_parent_page()
+    response = _back_to_child(child_id)
     if account_id == account["id"]:
         updated = conn.execute(
             "SELECT * FROM account WHERE id = ?", (account_id,)
@@ -367,6 +376,7 @@ def end_account_sessions(
 def change_account_password(
     account_id: int = Form(...),
     password: str = Form(...),
+    child_id: int | None = Form(None),
     account: dict = Depends(require_parent),
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
@@ -379,7 +389,7 @@ def change_account_password(
     пути к ней.
     """
     set_password(conn, account_id, password)
-    response = _back_to_parent_page()
+    response = _back_to_child(child_id)
     if account_id == account["id"]:
         updated = conn.execute(
             "SELECT * FROM account WHERE id = ?", (account_id,)

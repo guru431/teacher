@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import UTC, date, datetime
 
 import pytest
 
@@ -18,6 +18,9 @@ from app.schedule.store import (
     week_schedule,
 )
 
+# Учётные записи учеников заводятся вместе с ними — нужна отметка времени.
+NOW = datetime(2026, 8, 19, 12, 0, tzinfo=UTC)
+
 # Учебная неделя, по которой собраны тесты: понедельник 7 сентября 2026.
 MONDAY = date(2026, 9, 7)
 TUESDAY = date(2026, 9, 8)
@@ -30,7 +33,7 @@ def school(client, conn_factory):
     from app.profile.store import add_child, add_subject, add_teacher
 
     with conn_factory() as conn:
-        child_id = add_child(conn, "Ученик", grade=5)
+        child_id = add_child(conn, "Ученик", grade=5, login="uch51", password="пароль-ученика", now=NOW)
         math = add_subject(conn, child_id, "Математика", 2026)
         russian = add_subject(conn, child_id, "Русский язык", 2026)
         teacher_id = add_teacher(conn, "Пашкова Анна Ивановна", "Пашкова")
@@ -230,7 +233,7 @@ def test_overlapping_periods_of_different_children_are_fine(school, conn_factory
     from app.profile.store import add_child
 
     conn = school["conn"]
-    other = add_child(conn, "Кирилл", grade=1)
+    other = add_child(conn, "Кирилл", grade=1, login="uch52", password="пароль-ученика", now=NOW)
 
     assert add_period(conn, other, "Сентябрь", "2026-09-01", "2026-09-30")
 

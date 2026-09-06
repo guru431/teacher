@@ -154,6 +154,17 @@ def child_card(
                 conn, child_id, today + timedelta(days=1), with_cancelled=False
             ),
             "tomorrow_name": WEEKDAY_NAMES[(today + timedelta(days=1)).isoweekday() - 1],
+            # Вход ученика — часть карточки, а не отдельная запись в настройках:
+            # логин и пароль правит родитель там, где видно, чей это вход.
+            # Ребёнку он не показывается: свой логин он и так знает, а форма
+            # смены пароля у него в руках — это отзыв доступа у родителя.
+            "login_row": (
+                conn.execute(
+                    "SELECT id, login FROM account WHERE child_id = ?", (child_id,)
+                ).fetchone()
+                if account["role"] == "parent"
+                else None
+            ),
             "textbooks": textbooks,
             "current": current,
             "chapters": chapters,

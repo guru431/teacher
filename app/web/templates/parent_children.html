@@ -27,9 +27,12 @@
     <details class="setup-card" open>
       <summary>
         <span class="setup-number">1</span>
-        <span><strong>Ученик</strong><small>Имя и класс</small></span>
+        <span><strong>Ученик</strong><small>Имя, класс и свой вход</small></span>
         <span class="summary-arrow" aria-hidden="true">⌄</span>
       </summary>
+      {# Ученик и его вход — одна запись и одна форма. Раздельно они не
+         заводятся: ученик, в которого нельзя войти, — половина записи, и
+         появлялась она молча, потому что вход жил отдельным шагом ниже. #}
       <form class="compact-form" method="post" action="{{ base }}/parent/children">
         <label class="field">
           <span class="field-label">Имя</span>
@@ -38,6 +41,14 @@
         <label class="field field-small">
           <span class="field-label">Класс</span>
           <input name="grade" type="number" min="1" max="11" placeholder="5" required>
+        </label>
+        <label class="field">
+          <span class="field-label">Логин ученика</span>
+          <input name="login" autocomplete="off" maxlength="64" placeholder="Короткий и понятный" required>
+        </label>
+        <label class="field">
+          <span class="field-label">Пароль <small>от 4 знаков, вводит родитель</small></span>
+          <input name="password" type="password" autocomplete="new-password" maxlength="256" required>
         </label>
         <button class="button button-primary" type="submit">Добавить ученика</button>
       </form>
@@ -186,41 +197,24 @@
     <details class="setup-card">
       <summary>
         <span class="setup-number setup-pink">6</span>
-        <span><strong>Вход</strong><small>Ученику или второму родителю</small></span>
+        <span><strong>Родительский вход</strong><small>Второй родитель или бабушка</small></span>
         <span class="summary-arrow" aria-hidden="true">⌄</span>
       </summary>
-      {# Роль выбирается здесь: вторая родительская запись (второй родитель,
-         бабушка) допускалась базой с самого начала, а завести её можно было
-         только командой на сервере. Ученик выбирается только для детской
-         роли — у родителя child_id пуст, это держит схема. #}
+      {# Только родительский: вход ученика заводится вместе с самим учеником
+         (шаг 1) и правится в его карточке. Вторая родительская запись
+         допускалась базой с самого начала, а завести её можно было только
+         командой на сервере. #}
       <form class="compact-form" method="post" action="{{ base }}/parent/accounts">
-        <label class="field field-small">
-          <span class="field-label">Кому</span>
-          <select name="role">
-            <option value="child" selected>Ученику</option>
-            <option value="parent">Родителю</option>
-          </select>
-        </label>
-        {% if children %}
-        <label class="field">
-          <span class="field-label">Ученик <small>для детского входа</small></span>
-          <select name="child_id">
-            <option value="" selected disabled>Выберите ученика</option>
-            {% for child in children %}<option value="{{ child['id'] }}">{{ child['name'] }}</option>{% endfor %}
-          </select>
-        </label>
-        {% else %}
-        <p class="prerequisite-note">Учеников пока нет — сейчас можно завести только родительский вход.</p>
-        {% endif %}
+        <input type="hidden" name="role" value="parent">
         <label class="field">
           <span class="field-label">Логин</span>
           <input name="login" autocomplete="off" maxlength="64" placeholder="Короткий и понятный" required>
         </label>
         <label class="field">
-          <span class="field-label">Пароль</span>
-          <input name="password" type="password" autocomplete="new-password" maxlength="256" placeholder="Ученику — от 4 знаков, родителю — от 8" required>
+          <span class="field-label">Пароль <small>от 8 знаков</small></span>
+          <input name="password" type="password" autocomplete="new-password" maxlength="256" required>
         </label>
-        <button class="button button-primary" type="submit">Создать вход</button>
+        <button class="button button-primary" type="submit">Создать родительский вход</button>
       </form>
 
       {% if accounts %}

@@ -72,7 +72,7 @@ def _password_min(role: str) -> int:
     return PARENT_PASSWORD_MIN if role == "parent" else CHILD_PASSWORD_MIN
 
 
-def create_account(
+def insert_account(
     conn: sqlite3.Connection,
     login: str,
     password: str,
@@ -80,6 +80,13 @@ def create_account(
     child_id: int | None,
     now: datetime,
 ) -> int:
+    """Вставка без фиксации — чтобы вызвать её внутри чужой транзакции.
+
+    Ученик и его вход заводятся вместе и целиком: `add_child` открывает одну
+    транзакцию на обе строки. Со своим `commit()` внутри вход фиксировался бы
+    раньше, чем станет ясно, что ученик записался, — и занятый логин оставлял
+    бы за собой учётную запись без ученика.
+    """
     # Invalid, а не ValueError: роль приходит формой (родитель заводит и второй
     # родительский вход, и детский), а ожидаемая ошибка ввода — это 400.
     if role not in ROLES:
@@ -95,8 +102,20 @@ def create_account(
             now.isoformat(),
         ),
     )
-    conn.commit()
     return int(cursor.lastrowid)
+
+
+def create_account(
+    conn: sqlite3.Connection,
+    login: str,
+    password: str,
+    role: str,
+    child_id: int | None,
+    now: datetime,
+) -> int:
+    """Отдельный вход: второй родительский или добавленный ученику задним числом."""
+    with conn:
+        return insert_account(conn, login, password, role, child_id, now)
 
 
 def authenticate(conn: sqlite3.Connection, login: str, password: str) -> sqlite3.Row | None:

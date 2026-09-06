@@ -151,6 +151,89 @@
 </section>
 
 {% if is_parent %}
+{# Вход ученика правится здесь, а не в общих настройках: он часть ученика.
+   Раньше форма лежала последним шагом в списке настроек на всю семью, и
+   привязку к ребёнку приходилось выбирать в выпадающем списке. #}
+<section class="section-block" aria-labelledby="login-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Доступ</p>
+      <h2 id="login-title">Вход ученика</h2>
+    </div>
+  </div>
+
+  {% if login_row %}
+  <div class="setup-grid">
+    <details class="setup-card" open>
+      <summary>
+        <span class="setup-number setup-pink">⌨</span>
+        <span><strong>{{ login_row['login'] }}</strong><small>Логин для входа</small></span>
+        <span class="summary-arrow" aria-hidden="true">⌄</span>
+      </summary>
+      <form class="compact-form" method="post" action="{{ base }}/parent/accounts/login">
+        <input type="hidden" name="account_id" value="{{ login_row['id'] }}">
+        <input type="hidden" name="child_id" value="{{ child['id'] }}">
+        <label class="field">
+          <span class="field-label">Логин</span>
+          <input name="login" autocomplete="off" maxlength="64" value="{{ login_row['login'] }}" required>
+        </label>
+        <button class="button button-soft" type="submit">Сохранить логин</button>
+      </form>
+    </details>
+
+    <details class="setup-card">
+      <summary>
+        <span class="setup-number setup-coral">✱</span>
+        <span><strong>Пароль</strong><small>Смена обрывает все входы этого ученика</small></span>
+        <span class="summary-arrow" aria-hidden="true">⌄</span>
+      </summary>
+      <form class="compact-form" method="post" action="{{ base }}/parent/accounts/password">
+        <input type="hidden" name="account_id" value="{{ login_row['id'] }}">
+        <input type="hidden" name="child_id" value="{{ child['id'] }}">
+        <label class="field">
+          <span class="field-label">Новый пароль <small>от 4 знаков</small></span>
+          <input name="password" type="password" autocomplete="new-password" maxlength="256" required>
+        </label>
+        <button class="button button-soft" type="submit">Сменить пароль</button>
+      </form>
+
+      {# Отзыв доступа с чужого или потерянного устройства без нового пароля:
+         детская сессия живёт 180 дней, и учить новый пароль из-за чужого
+         планшета — наказание не по адресу. #}
+      <form class="compact-form" method="post" action="{{ base }}/parent/accounts/end-sessions">
+        <input type="hidden" name="account_id" value="{{ login_row['id'] }}">
+        <input type="hidden" name="child_id" value="{{ child['id'] }}">
+        <button class="button button-soft" type="submit">Выйти на всех устройствах</button>
+      </form>
+    </details>
+  </div>
+  {% else %}
+  {# Ученики, заведённые до объединения: вход добавляется задним числом. #}
+  <div class="setup-grid">
+    <details class="setup-card" open>
+      <summary>
+        <span class="setup-number setup-pink">+</span>
+        <span><strong>Входа пока нет</strong><small>Ученик не может войти сам</small></span>
+        <span class="summary-arrow" aria-hidden="true">⌄</span>
+      </summary>
+      <form class="compact-form" method="post" action="{{ base }}/parent/accounts">
+        <input type="hidden" name="role" value="child">
+        <input type="hidden" name="child_id" value="{{ child['id'] }}">
+        <label class="field">
+          <span class="field-label">Логин</span>
+          <input name="login" autocomplete="off" maxlength="64" placeholder="Короткий и понятный" required>
+        </label>
+        <label class="field">
+          <span class="field-label">Пароль <small>от 4 знаков</small></span>
+          <input name="password" type="password" autocomplete="new-password" maxlength="256" required>
+        </label>
+        <button class="button button-primary" type="submit">Завести вход</button>
+      </form>
+    </details>
+  </div>
+  {% endif %}
+</section>
+
 <a class="back-link" href="{{ base }}/"><span aria-hidden="true">←</span> Ко всем ученикам</a>
 {% endif %}
 {% endblock %}

@@ -19,6 +19,8 @@ from app.profile.store import (
 from app.textbooks.store import add_chapter, add_textbook
 
 MOMENT = datetime(2026, 9, 1, 8, 0, tzinfo=UTC)
+# Учётные записи учеников заводятся вместе с ними — нужна отметка времени.
+NOW = datetime(2026, 8, 19, 12, 0, tzinfo=UTC)
 
 
 @pytest.mark.parametrize(
@@ -38,8 +40,8 @@ def test_school_year_is_counted_from_september(moment, year):
 
 def test_every_child_moves_up_a_grade(client, conn_factory):
     with conn_factory() as conn:
-        add_child(conn, "Младший", grade=1)
-        add_child(conn, "Старший", grade=5)
+        add_child(conn, "Младший", grade=1, login="uch61", password="пароль-ученика", now=NOW)
+        add_child(conn, "Старший", grade=5, login="uch62", password="пароль-ученика", now=NOW)
 
         start_school_year(conn, 2026, MOMENT, copy_subjects=False)
         grades = [row["grade"] for row in conn.execute("SELECT grade FROM child ORDER BY id")]
@@ -50,7 +52,7 @@ def test_every_child_moves_up_a_grade(client, conn_factory):
 def test_the_last_grade_does_not_grow(client, conn_factory):
     """Одиннадцатый класс последний, и `grade` ограничен схемой."""
     with conn_factory() as conn:
-        add_child(conn, "Выпускник", grade=11)
+        add_child(conn, "Выпускник", grade=11, login="uch71", password="пароль-ученика", now=NOW)
 
         start_school_year(conn, 2026, MOMENT, copy_subjects=False)
 
@@ -59,7 +61,7 @@ def test_the_last_grade_does_not_grow(client, conn_factory):
 
 def test_subjects_move_with_their_teachers_and_textbooks(client, conn_factory):
     with conn_factory() as conn:
-        child = add_child(conn, "Миша", grade=5)
+        child = add_child(conn, "Миша", grade=5, login="uch76", password="пароль-ученика", now=NOW)
         subject = add_subject(conn, child, "Математика", year=2025, teacher_id=None)
         book = add_textbook(conn, subject, "Математика 5 класс", edition="2-е издание")
         add_chapter(conn, book, "Дроби")
@@ -82,7 +84,7 @@ def test_subjects_move_with_their_teachers_and_textbooks(client, conn_factory):
 
 def test_subjects_stay_put_when_the_parent_says_so(client, conn_factory):
     with conn_factory() as conn:
-        child = add_child(conn, "Миша", grade=5)
+        child = add_child(conn, "Миша", grade=5, login="uch77", password="пароль-ученика", now=NOW)
         add_subject(conn, child, "Математика", year=2025)
 
         start_school_year(conn, 2026, MOMENT, copy_subjects=False)
@@ -93,7 +95,7 @@ def test_subjects_stay_put_when_the_parent_says_so(client, conn_factory):
 def test_the_same_year_cannot_be_started_twice(client, conn_factory):
     """Иначе двойное нажатие переводит пятиклассника в седьмой класс."""
     with conn_factory() as conn:
-        add_child(conn, "Миша", grade=5)
+        add_child(conn, "Миша", grade=5, login="uch78", password="пароль-ученика", now=NOW)
         start_school_year(conn, 2026, MOMENT, copy_subjects=False)
 
         with pytest.raises(Conflict):
@@ -105,8 +107,8 @@ def test_the_same_year_cannot_be_started_twice(client, conn_factory):
 def test_the_plan_changes_nothing_by_itself(client, conn_factory):
     """Родитель должен видеть список до нажатия — операция необратима."""
     with conn_factory() as conn:
-        add_child(conn, "Миша", grade=5)
-        add_subject(conn, add_child(conn, "Маша", grade=1), "Чтение", year=2025)
+        add_child(conn, "Миша", grade=5, login="uch79", password="пароль-ученика", now=NOW)
+        add_subject(conn, add_child(conn, "Маша", grade=1, login="uch81", password="пароль-ученика", now=NOW), "Чтение", year=2025)
 
         plan = school_year_plan(conn, 2026)
 

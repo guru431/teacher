@@ -93,7 +93,11 @@ def conn_factory(settings_env):
 
 @pytest.fixture
 def accounts(client, conn_factory):
-    """Ребёнок #1 с учёткой и родитель. client создаётся первым — он мигрирует базу."""
+    """Ребёнок #1 со своим входом и родитель. client первым — он мигрирует базу.
+
+    Вход ученика не заводится отдельной строкой: он часть самого ученика и
+    создаётся вместе с ним одной транзакцией.
+    """
     from datetime import UTC, datetime
 
     from app.accounts import create_account
@@ -101,9 +105,10 @@ def accounts(client, conn_factory):
 
     now = datetime(2026, 8, 19, 12, 0, tzinfo=UTC)
     with conn_factory() as conn:
-        child_id = add_child(conn, "Старший", grade=5)
+        # Родитель первым: его `account.id` = 1, и тесты, которые правят именно
+        # родительский вход, не зависят от порядка появления детей.
         create_account(conn, "mama", "секрет-родителя", role="parent", child_id=None, now=now)
-        create_account(conn, "syn", "пароль-сына", role="child", child_id=child_id, now=now)
+        add_child(conn, "Старший", grade=5, login="syn", password="пароль-сына", now=now)
 
 
 @pytest.fixture

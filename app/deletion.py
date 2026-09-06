@@ -163,14 +163,29 @@ def delete_record(conn: sqlite3.Connection, kind: str, record_id: int) -> None:
     """
     described = _kind(kind)
     with conn:
-        if kind == "account" and last_parent_account(conn, record_id):
-            raise LastParent(
-                "Это единственный родительский вход. Без него в настройки больше"
-                " не попасть — сначала заведите второй."
-            )
+        if kind == "account":
+            # Вход ученика — часть самого ученика, а не отдельная запись рядом с
+            # ним: заводятся они вместе, и удалить вход отдельно значило бы
+            # вернуть ровно то состояние, которого больше не бывает, — ученика,
+            # в которого нельзя войти. Уходит он вместе с учеником, каскадом.
+            if _is_child_account(conn, record_id):
+                raise Conflict(
+                    "Вход ученика удаляется вместе с самим учеником. Чтобы закрыть"
+                    " доступ, смените пароль или завершите все входы."
+                )
+            if last_parent_account(conn, record_id):
+                raise LastParent(
+                    "Это единственный родительский вход. Без него в настройки больше"
+                    " не попасть — сначала заведите второй."
+                )
         removed = conn.execute(f"DELETE FROM {described.table} WHERE id = ?", (record_id,))
         if removed.rowcount != 1:
             raise NotFound("Такой записи нет.")
+
+
+def _is_child_account(conn: sqlite3.Connection, account_id: int) -> bool:
+    row = conn.execute("SELECT role FROM account WHERE id = ?", (account_id,)).fetchone()
+    return row is not None and row["role"] == "child"
 
 
 def last_parent_account(conn: sqlite3.Connection, account_id: int) -> bool:

@@ -109,12 +109,23 @@ def test_child_account_requires_child_id(conn):
         create_account(conn, "syn", "пароль-сына", role="child", child_id=None, now=NOW)
 
 
-def test_child_account_links_to_child(conn):
-    child_id = add_child(conn, "Старший", grade=5)
-
-    create_account(conn, "syn", "пароль-сына", role="child", child_id=child_id, now=NOW)
+def test_child_gets_a_login_together_with_the_child(conn):
+    """Ученик и вход заводятся одной операцией — отдельного шага больше нет."""
+    child_id = add_child(conn, "Старший", grade=5, login="syn", password="пароль-сына", now=NOW)
 
     assert authenticate(conn, "syn", "пароль-сына")["child_id"] == child_id
+
+
+def test_a_failed_login_leaves_no_half_written_child(conn):
+    """Целиком или никак: занятый логин не должен оставлять ученика без входа."""
+    import sqlite3
+
+    add_child(conn, "Старший", grade=5, login="syn", password="пароль-сына", now=NOW)
+
+    with pytest.raises(sqlite3.IntegrityError):
+        add_child(conn, "Младший", grade=1, login="syn", password="другой-пароль", now=NOW)
+
+    assert [row["name"] for row in conn.execute("SELECT name FROM child")] == ["Старший"]
 
 
 def test_all_routes_require_login(client):
@@ -309,7 +320,7 @@ def test_ending_own_sessions_keeps_the_current_one(client, parent_login):
 def test_form_from_a_foreign_page_is_rejected(client, parent_login):
     """SameSite=Lax — единственный барьер, и он целиком на совести браузера."""
     parent_login()
-    form = {"name": "Чужой", "grade": "5"}
+    form = {"name": "Чужой", "grade": "5", "login": "chuzhoy", "password": "пароль"}
 
     from_outside = client.post(
         "/parent/children", data=form, headers={"origin": "https://evil.example"}
@@ -328,7 +339,7 @@ def test_form_from_our_own_page_still_works(client, parent_login):
 
     added = client.post(
         "/parent/children",
-        data={"name": "Свой", "grade": "5"},
+        data={"name": "Свой", "grade": "5", "login": "svoy", "password": "пароль"},
         headers={"origin": "http://testserver", "sec-fetch-site": "same-origin"},
         follow_redirects=False,
     )
