@@ -693,7 +693,13 @@ select { cursor: pointer; }
 .practice-item.is-wrong { border-color: var(--coral); }
 .badge-ok { padding: 4px 10px; color: #22715e; background: var(--mint-soft); border-radius: 9px; font-size: .76rem; font-weight: 700; }
 .badge-soft { padding: 4px 10px; color: var(--muted); background: var(--violet-soft); border-radius: 9px; font-size: .76rem; font-weight: 700; }
-.session-list { display: grid; margin: 0; padding: 0; gap: 12px; list-style: none; }
+/* `minmax(0, 1fr)`, а не `auto`: колонка grid по умолчанию растёт под
+   содержимое, и длинная строка задачи распирала список ЗА пределы секции —
+   карточки вылезали за её правый край. */
+.session-list {
+  display: grid; margin: 0; padding: 0; gap: 12px; grid-template-columns: minmax(0, 1fr);
+  list-style: none;
+}
 /* Строка разбора: собственный отступ и фон чуть тёплее полупрозрачной
    секции — иначе карточка на карточке не читается как отдельная. */
 .session-link {
@@ -702,7 +708,13 @@ select { cursor: pointer; }
   border: 1px solid var(--line); border-radius: 14px; text-decoration: none;
 }
 .session-link:hover { border-color: var(--violet); }
-.session-text { overflow: hidden; flex: 1; text-overflow: ellipsis; white-space: nowrap; }
+/* min-width: 0 обязателен: без него flex-элемент не сжимается меньше своего
+   текста, и `text-overflow: ellipsis` не срабатывает вовсе — строка просто
+   раздвигает карточку. */
+.session-text {
+  overflow: hidden; min-width: 0; flex: 1 1 auto; text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .session-meta { display: flex; flex: none; align-items: center; gap: 10px; color: var(--muted); }
 .session-meta small { white-space: nowrap; }
 

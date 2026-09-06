@@ -63,3 +63,31 @@ def test_docs_do_not_hardcode_the_number_of_tests():
     ]
 
     assert not offenders, "в документе зашито число тестов: " + ", ".join(offenders)
+
+
+def test_shrinking_text_always_declares_min_width():
+    """Обрезка длинной строки без `min-width: 0` не работает и ломает вёрстку.
+
+    Flex-элемент не сжимается меньше своего содержимого, пока ему явно не
+    разрешить: `text-overflow: ellipsis` не срабатывает, а карточка вылезает
+    за пределы секции — ровно это и случилось со списком разборов
+    (поймано на скриншоте 2026-09-07).
+    """
+    import re
+    from pathlib import Path
+
+    css = (Path(__file__).resolve().parent.parent / "app" / "web" / "static" / "app.css").read_text(
+        encoding="utf-8"
+    )
+    offenders = []
+    for rule in re.findall(r"([^{}]+)\{([^}]*)\}", css):
+        selector, body = rule[0].strip(), rule[1]
+        if "ellipsis" not in body or "flex" not in body:
+            continue
+        if "min-width" not in body:
+            offenders.append(selector.splitlines()[-1].strip())
+
+    assert not offenders, (
+        "у сжимающегося текста нет min-width — многоточие не сработает: "
+        + ", ".join(offenders)
+    )
