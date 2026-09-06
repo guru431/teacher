@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block title %}Тест{% endblock %}
+{% block content %}
+<section class="task-banner">
+  <p class="section-kicker">Проверь себя</p>
+  <p class="task-text">Правильных ответов: {{ right_ones }} из {{ total }}</p>
+</section>
+
+<section class="section-block">
+  <ol class="practice-list">
+    {% for item in items %}
+    <li class="practice-item{% if item['correct'] == 1 %} is-right{% elif item['correct'] == 0 %} is-wrong{% endif %}">
+      <p>{{ item['statement'] }}</p>
+      {% if item['correct'] is none %}
+      <form class="compact-form" method="post" action="{{ base }}/quiz/item/{{ item['id'] }}">
+        <input type="hidden" name="quiz_id" value="{{ quiz['id'] }}">
+        <label class="field field-small">
+          <span class="visually-hidden">Ответ</span>
+          <input name="given" maxlength="200" required placeholder="ответ">
+        </label>
+        <button class="button button-soft button-tiny" type="submit">Ответить</button>
+      </form>
+      {% elif item['correct'] == 1 %}
+      <span class="badge-ok">верно: {{ item['given'] }}</span>
+      {% else %}
+      <span class="badge-soft">было «{{ item['given'] }}», верный ответ: {{ item['answer'] }}</span>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ol>
+</section>
+
+<a class="back-link" href="{{ base }}/child/{{ child['id'] }}/homework"><span aria-hidden="true">←</span> К заданиям</a>
+{% endblock %}

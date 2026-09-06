@@ -1,0 +1,131 @@
+{% extends "base.html" %}
+{% block title %}Что задано{% endblock %}
+{% block content %}
+<section class="profile-hero">
+  <div class="profile-avatar tone-{{ child['id'] % 4 }}" aria-hidden="true">{{ child['name'][:1] }}</div>
+  <div class="profile-copy">
+    <p class="section-kicker">Домашние задания</p>
+    <h1>Что задано</h1>
+  </div>
+  {# Мотивация: серия дней и общая семейная цель. Соревнования между детьми
+     нет — задачи первоклассника и пятиклассника несопоставимы. #}
+  <div class="parent-stats" aria-label="Успехи">
+    {% if child['motivation_mode'] == 'game' %}
+    <div><strong>{{ standing.points }}</strong><span>очков</span></div>
+    <div><strong>{{ standing.level }}</strong><span>уровень</span></div>
+    {% else %}
+    <div><strong>{{ standing.solved }}</strong><span>решено самим</span></div>
+    {% endif %}
+    <div><strong>{{ standing.streak }}</strong><span>дней подряд</span></div>
+    <div><strong>{{ standing.family_done }}/{{ standing.family_goal }}</strong><span>семейная цель</span></div>
+  </div>
+</section>
+
+<section class="section-block" aria-labelledby="hw-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Список</p>
+      <h2 id="hw-title">Задания</h2>
+    </div>
+  </div>
+
+  {% if homework %}
+  <ul class="session-list">
+    {% for item in homework %}
+    <li>
+      <div class="session-link{% if item['status'] == 'done' %} is-done{% endif %}">
+        <span class="session-text">
+          <strong>{{ item['subject_name'] }} · до {{ item['due_date'] }}</strong>
+          <small>{{ item['text'] }}</small>
+        </span>
+        <span class="session-meta">
+          {% if item['status'] == 'done' %}<span class="badge-ok">сделано</span>{% endif %}
+          {% if item['status'] != 'done' %}
+          <form method="post" action="{{ base }}/homework/{{ item['id'] }}/discuss">
+            <input type="hidden" name="child_id" value="{{ child['id'] }}">
+            <button class="button button-primary button-tiny" type="submit">Разобрать</button>
+          </form>
+          {% endif %}
+          <form method="post" action="{{ base }}/homework/{{ item['id'] }}/status">
+            <input type="hidden" name="child_id" value="{{ child['id'] }}">
+            <input type="hidden" name="status" value="{% if item['status'] == 'done' %}open{% else %}done{% endif %}">
+            <button class="button button-soft button-tiny" type="submit">
+              {% if item['status'] == 'done' %}Вернуть{% else %}Готово{% endif %}
+            </button>
+          </form>
+        </span>
+      </div>
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="muted">Пока ничего не задано.</p>
+  {% endif %}
+
+  {% if subjects %}
+  <details class="setup-card">
+    <summary>
+      <span class="setup-number">+</span>
+      <span><strong>Записать задание</strong><small>Предмет, срок и что задали</small></span>
+      <span class="summary-arrow" aria-hidden="true">⌄</span>
+    </summary>
+    <form class="compact-form" method="post" action="{{ base }}/child/{{ child['id'] }}/homework">
+      <label class="field">
+        <span class="field-label">Предмет</span>
+        <select name="subject_id" required>
+          <option value="" selected disabled>Выберите предмет</option>
+          {% for subject in subjects %}<option value="{{ subject['id'] }}">{{ subject['name'] }}</option>{% endfor %}
+        </select>
+      </label>
+      <label class="field field-small">
+        <span class="field-label">Сдать до</span>
+        <input name="due_date" type="date" value="{{ today }}" required>
+      </label>
+      <label class="field field-wide">
+        <span class="field-label">Что задали</span>
+        <textarea name="text" rows="2" maxlength="2000" required placeholder="§ 12, упражнение 45"></textarea>
+      </label>
+      <button class="button button-primary" type="submit">Записать</button>
+    </form>
+  </details>
+  {% endif %}
+</section>
+
+<section class="section-block" aria-labelledby="quiz-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Проверь себя</p>
+      <h2 id="quiz-title">Тесты по текущей теме</h2>
+    </div>
+  </div>
+
+  {% if quizzes %}
+  <ul class="session-list">
+    {% for quiz in quizzes %}
+    <li>
+      <a class="session-link" href="{{ base }}/quiz/{{ quiz['id'] }}">
+        <span class="session-text">{{ quiz['subject_name'] or 'Тест' }} · {{ quiz['created_at'][:10] }}</span>
+        <span class="session-meta"><small>{{ quiz['right_ones'] }} из {{ quiz['total'] }}</small></span>
+      </a>
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+
+  {% if subjects %}
+  <form class="compact-form" method="post" action="{{ base }}/child/{{ child['id'] }}/quiz">
+    <label class="field">
+      <span class="field-label">Составить тест по предмету</span>
+      <select name="subject_id" required>
+        <option value="" selected disabled>Выберите предмет</option>
+        {% for subject in subjects %}<option value="{{ subject['id'] }}">{{ subject['name'] }}</option>{% endfor %}
+      </select>
+    </label>
+    <button class="button button-soft" type="submit">Составить тест</button>
+  </form>
+  <p class="muted">Вопросы — по главе, которую проходите сейчас, а не по всему учебнику.</p>
+  {% endif %}
+</section>
+
+<a class="back-link" href="{{ base }}/child/{{ child['id'] }}"><span aria-hidden="true">←</span> К карточке</a>
+{% endblock %}

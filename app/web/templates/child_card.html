@@ -15,6 +15,13 @@
   </div>
 </section>
 
+<nav class="week-switch" aria-label="Разделы ученика">
+  <a class="button button-soft button-tiny" href="{{ base }}/child/{{ child['id'] }}/ask">Разобрать задачу</a>
+  <a class="button button-soft button-tiny" href="{{ base }}/child/{{ child['id'] }}/homework">Что задано</a>
+  <a class="button button-soft button-tiny" href="{{ base }}/child/{{ child['id'] }}/schedule">Расписание</a>
+  <a class="button button-soft button-tiny" href="{{ base }}/child/{{ child['id'] }}/search">Поиск в учебниках</a>
+</nav>
+
 {# Поиск по учебникам этого ребёнка: «где это объясняется» закрывает FTS5,
    без эмбеддингов и без обращения к модели. #}
 <section class="section-block" aria-labelledby="search-title">

@@ -18,6 +18,17 @@ from app.clock import now
 from app.config import get_settings
 from app.profile.store import list_subjects, view_classes
 from app.tutor import dialog
+from app.tutor.homework import (
+    add_homework,
+    answer_quiz_item,
+    link_homework_to_task,
+    list_homework,
+    make_quiz,
+    quiz_items,
+    quiz_score,
+    set_homework_status,
+)
+from app.tutor.motivation import standing
 from app.tutor.store import (
     add_task,
     answer_practice,
@@ -230,6 +241,164 @@ def build_practice(
     session = session_of(conn, session_id, child_id)
     make_practice(conn, session["task_id"], now())
     return _back_to_session(session_id)
+
+
+@router.get("/child/{child_id}/homework")
+def homework_screen(
+    request: Request,
+    child_id: int,
+    account: dict = Depends(current_account),
+    conn: sqlite3.Connection = Depends(get_conn),
+):
+    """Что задано. Разбор открывается прямо из карточки задания."""
+    child = _child_or_404(conn, account, child_id)
+    return templates.TemplateResponse(
+        request,
+        "homework.html",
+        {
+            "child": child,
+            "homework": list_homework(conn, child_id),
+            "subjects": list_subjects(conn, child_id),
+            "today": now().date().isoformat(),
+            "quizzes": list(
+                conn.execute(
+                    "SELECT q.*, s.name AS subject_name,"
+                    " (SELECT COUNT(*) FROM quiz_item WHERE quiz_id = q.id) AS total,"
+                    " (SELECT COALESCE(SUM(correct), 0) FROM quiz_item WHERE quiz_id = q.id)"
+                    " AS right_ones"
+                    " FROM quiz q LEFT JOIN subject s ON s.id = q.subject_id"
+                    " WHERE q.child_id = ? ORDER BY q.id DESC LIMIT 5",
+                    (child_id,),
+                )
+            ),
+            "standing": standing(conn, child_id, now().date()),
+            "view_classes": view_classes(child),
+            "authenticated": True,
+            "is_parent": account["role"] == "parent",
+            "active_page": "homework",
+            **template_globals(),
+        },
+    )
+
+
+@router.post("/child/{child_id}/homework")
+def create_homework(
+    child_id: int,
+    subject_id: int = Form(...),
+    due_date: str = Form(...),
+    text: str = Form(...),
+    account: dict = Depends(current_account),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    """Задание заводит и ребёнок, и родитель — кто первым узнал."""
+    _child_or_404(conn, account, child_id)
+    add_homework(conn, child_id, subject_id, due_date, text, now())
+    return RedirectResponse(
+        f"{get_settings().base_path}/child/{child_id}/homework", status_code=303
+    )
+
+
+@router.post("/homework/{homework_id}/status")
+def switch_homework(
+    homework_id: int,
+    child_id: int = Form(...),
+    status: str = Form("done"),
+    account: dict = Depends(current_account),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    _child_or_404(conn, account, child_id)
+    set_homework_status(conn, homework_id, child_id, status)
+    return RedirectResponse(
+        f"{get_settings().base_path}/child/{child_id}/homework", status_code=303
+    )
+
+
+@router.post("/homework/{homework_id}/discuss")
+def discuss_homework(
+    homework_id: int,
+    child_id: int = Form(...),
+    account: dict = Depends(current_account),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    """Разобрать домашку с помощником: задание становится задачей разбора."""
+    _child_or_404(conn, account, child_id)
+    row = conn.execute(
+        "SELECT text, subject_id FROM homework WHERE id = ? AND child_id = ?",
+        (homework_id, child_id),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Такого задания нет.")
+
+    moment = now()
+    task_id = add_task(conn, child_id, row["text"], moment, subject_id=row["subject_id"])
+    link_homework_to_task(conn, homework_id, child_id, task_id)
+    session_id = start_session(conn, child_id, task_id, moment)
+    hint(conn, session_id, child_id, moment)
+    return _back_to_session(session_id)
+
+
+@router.post("/child/{child_id}/quiz")
+def create_quiz(
+    child_id: int,
+    subject_id: int = Form(...),
+    account: dict = Depends(current_account),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    _child_or_404(conn, account, child_id)
+    quiz_id = make_quiz(conn, child_id, subject_id, now())
+    return RedirectResponse(
+        f"{get_settings().base_path}/quiz/{quiz_id}", status_code=303
+    )
+
+
+@router.get("/quiz/{quiz_id}")
+def quiz_screen(
+    request: Request,
+    quiz_id: int,
+    account: dict = Depends(current_account),
+    conn: sqlite3.Connection = Depends(get_conn),
+):
+    row = conn.execute("SELECT * FROM quiz WHERE id = ?", (quiz_id,)).fetchone()
+    if row is None or (
+        account["role"] == "child" and account["child_id"] != row["child_id"]
+    ):
+        raise HTTPException(status_code=404, detail="Такого теста нет.")
+
+    child = conn.execute("SELECT * FROM child WHERE id = ?", (row["child_id"],)).fetchone()
+    right_ones, total = quiz_score(conn, quiz_id)
+    return templates.TemplateResponse(
+        request,
+        "quiz.html",
+        {
+            "child": child,
+            "quiz": row,
+            "items": quiz_items(conn, quiz_id),
+            "right_ones": right_ones,
+            "total": total,
+            "view_classes": view_classes(child),
+            "authenticated": True,
+            "is_parent": account["role"] == "parent",
+            "active_page": "homework",
+            **template_globals(),
+        },
+    )
+
+
+@router.post("/quiz/item/{item_id}")
+def answer_quiz(
+    item_id: int,
+    given: str = Form(...),
+    quiz_id: int = Form(...),
+    account: dict = Depends(current_account),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    row = conn.execute("SELECT child_id FROM quiz WHERE id = ?", (quiz_id,)).fetchone()
+    if row is None or (
+        account["role"] == "child" and account["child_id"] != row["child_id"]
+    ):
+        raise HTTPException(status_code=404, detail="Такого теста нет.")
+    answer_quiz_item(conn, item_id, row["child_id"], given)
+    return RedirectResponse(f"{get_settings().base_path}/quiz/{quiz_id}", status_code=303)
 
 
 @router.post("/practice/{item_id}")
