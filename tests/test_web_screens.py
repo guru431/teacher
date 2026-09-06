@@ -171,3 +171,24 @@ def test_parent_creates_pupil_with_a_working_login(client, parent_login):
     client.post("/logout")
     assert client.post("/login", data={"login": "doch", "password": "пароль-дочери"}).status_code == 200
     assert client.get("/child/1").status_code == 404, "чужая карточка не видна"
+
+
+def test_counts_are_written_in_readable_russian(client, child_login, monkeypatch):
+    """«1 реплик» на экране разборов резало глаз — число склоняется со словом."""
+    from app.llm import Reply
+    from app.web.deps import plural
+
+    assert plural(1, "реплика", "реплики", "реплик") == "1 реплика"
+    assert plural(2, "реплика", "реплики", "реплик") == "2 реплики"
+    assert plural(5, "реплика", "реплики", "реплик") == "5 реплик"
+    assert plural(11, "реплика", "реплики", "реплик") == "11 реплик", "одиннадцать — не «одна»"
+    assert plural(21, "реплика", "реплики", "реплик") == "21 реплика"
+    assert plural(112, "реплика", "реплики", "реплик") == "112 реплик"
+
+    monkeypatch.setattr(
+        "app.tutor.store.ask", lambda *a, **k: Reply("Что известно?", "m", 1, 1, 0.0)
+    )
+    child_login()
+    client.post("/child/1/ask", data={"text": "Задача"}, follow_redirects=False)
+
+    assert "1 реплика" in client.get("/child/1/ask").text

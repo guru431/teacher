@@ -39,6 +39,27 @@ def static_version() -> str:
     return format(newest, "x")[-10:]
 
 
-def template_globals() -> dict[str, str]:
+def plural(count: int, one: str, few: str, many: str) -> str:
+    """«1 реплика», «2 реплики», «5 реплик» — число со словом в нужной форме.
+
+    На экране разборов стояло «1 реплик»: подставлять единственную форму
+    незачем, а склонение в шаблоне не выразить условием без нечитаемой
+    лесенки `if`.
+    """
+    tail, hundred = count % 10, count % 100
+    if tail == 1 and hundred != 11:
+        word = one
+    elif 2 <= tail <= 4 and not 12 <= hundred <= 14:
+        word = few
+    else:
+        word = many
+    return f"{count} {word}"
+
+
+def template_globals() -> dict[str, object]:
     """Значения, доступные всем шаблонам. base — префикс Apache (/teacher)."""
-    return {"base": get_settings().base_path, "static_version": static_version()}
+    return {
+        "base": get_settings().base_path,
+        "static_version": static_version(),
+        "plural": plural,
+    }

@@ -83,7 +83,7 @@
           {% if row['outcome'] == 'solved' %}<span class="badge-ok">решено</span>
           {% elif row['outcome'] == 'gave_up' %}<span class="badge-soft">застрял</span>
           {% else %}<span class="badge-soft">в работе</span>{% endif %}
-          <small>{{ row['turns'] }} реплик{% if row['redacted'] %}, стражем убрано {{ row['redacted'] }}{% endif %}</small>
+          <small>{{ plural(row['turns'], 'реплика', 'реплики', 'реплик') }}{% if row['redacted'] %}, стражем убрано {{ row['redacted'] }}{% endif %}</small>
         </span>
       </a>
     </li>
