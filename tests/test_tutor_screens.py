@@ -179,10 +179,13 @@ def test_all_three_ways_live_in_one_form(client, child_login):
     # Форма приёма задачи ровно одна (вторая на странице — выход в шапке).
     assert page.count("/child/1/ask") == 1, "форма приёма задачи должна быть одна"
     assert "setup-card" not in page, "раскрывающихся карточек здесь быть не должно"
-    assert "Условие задачи" in page and "Сфотографировать" in page
-    assert "Записать голосом" in page and "Остановить" in page
-    assert 'name="photo"' in page and 'name="voice"' in page
-    assert page.count("visually-hidden") >= 2, "системные кнопки выбора файла не скрыты"
+    # Значки стоят внутри поля ввода, а не отдельными карточками рядом.
+    assert 'class="composer"' in page and "composer-tools" in page
+    assert page.count("tool-icon") >= 4, "нет значков в поле ввода"
+    assert "Прикрепить файлы" in page and "Сфотографировать" in page
+    assert "Записать голосом" in page and "Остановить запись" in page
+    assert page.count('name="files"') >= 3, "вложения принимает одно поле"
+    assert "multiple" in page, "вложений может быть несколько"
 
 
 def test_empty_ask_is_a_readable_error(client, child_login):

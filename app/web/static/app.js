@@ -1,55 +1,94 @@
-// Первый и единственный скрипт проекта. Нужен ровно для двух вещей, которые
-// разметкой не делаются: записать голос микрофоном и показать имя выбранного
-// файла. Всё остальное на страницах — обычные формы, и таким остаётся.
+// Единственный скрипт проекта. Нужен ровно для того, что разметкой не делается:
+// записать голос микрофоном, показать список прикреплённого и дать снять
+// лишнее. Всё остальное на страницах — обычные формы, и таким остаётся.
 //
 // Загружается отдельным файлом, а не inline: политика страниц
 // `default-src 'self'` разрешает скрипт со своего адреса и запрещает
 // встроенный — так внедрённый в разметку код остаётся неисполнимым.
 //
-// Прогрессивное улучшение: без скрипта (и без разрешения на микрофон) формы
-// работают как раньше — выбором файла.
+// Прогрессивное улучшение: без скрипта форма работает как обычная —
+// выбор файла, отправка, разбор.
 (function () {
   "use strict";
 
-  var recorderBox = document.querySelector("[data-recorder]");
-  if (!recorderBox) return;
+  var form = document.querySelector("[data-recorder]");
+  if (!form) return;
 
-  var photoInput = recorderBox.querySelector("[data-file-photo]");
-  var input = recorderBox.querySelector("[data-file-voice]");
-  var startButton = recorderBox.querySelector("[data-record-start]");
-  var stopButton = recorderBox.querySelector("[data-record-stop]");
-  var status = recorderBox.querySelector("[data-record-status]");
-  var fallback = recorderBox.querySelector("[data-record-fallback]");
+  var inputs = Array.prototype.slice.call(form.querySelectorAll("[data-files]"));
+  var list = form.querySelector("[data-attachments]");
+  var startButton = form.querySelector("[data-record-start]");
+  var stopButton = form.querySelector("[data-record-stop]");
+  var status = form.querySelector("[data-record-status]");
+  var fallback = form.querySelector("[data-record-fallback]");
 
   function say(text) {
-    status.textContent = text;
+    if (status) status.textContent = text || "";
   }
 
-  // Способ один за раз: выбранное фото отменяет запись и наоборот. Иначе на
-  // сервер уедут оба файла, и какой из них задача — непонятно.
-  function forget(other) {
-    if (other) other.value = "";
-  }
+  // --- список прикреплённого --------------------------------------------
+  // Файлы лежат в нескольких input (скрепка, камера, микрофон), и каждый
+  // хранит свой набор. Список собирается по всем — ребёнок должен видеть,
+  // что именно уедет, одним перечнем.
+  function refresh() {
+    if (!list) return;
+    list.textContent = "";
+    var total = 0;
 
-  if (photoInput) {
-    photoInput.addEventListener("change", function () {
-      if (!photoInput.files || !photoInput.files.length) return;
-      forget(input);
-      say("Фото выбрано: " + photoInput.files[0].name);
+    inputs.forEach(function (input) {
+      Array.prototype.forEach.call(input.files || [], function (file, index) {
+        total += 1;
+        var item = document.createElement("li");
+        item.textContent = file.name;
+
+        var drop = document.createElement("button");
+        drop.type = "button";
+        drop.className = "drop";
+        drop.textContent = "×";
+        drop.title = "Убрать " + file.name;
+        drop.addEventListener("click", function () {
+          remove(input, index);
+        });
+
+        item.appendChild(drop);
+        list.appendChild(item);
+      });
     });
+
+    list.hidden = total === 0;
   }
 
+  // Убрать один файл: FileList только для чтения, поэтому набор собирается
+  // заново без ненужного.
+  function remove(input, index) {
+    var carrier = new DataTransfer();
+    Array.prototype.forEach.call(input.files || [], function (file, position) {
+      if (position !== index) carrier.items.add(file);
+    });
+    input.files = carrier.files;
+    refresh();
+    say("");
+  }
+
+  inputs.forEach(function (input) {
+    input.addEventListener("change", refresh);
+  });
+  refresh();
+
+  // --- запись голоса микрофоном -----------------------------------------
   var canRecord = window.MediaRecorder
     && navigator.mediaDevices
     && navigator.mediaDevices.getUserMedia
     && window.DataTransfer;
 
-  if (!canRecord) {
+  if (!canRecord || !startButton) {
     // Старый браузер или незащищённое соединение: остаётся выбор файла.
     return;
   }
 
-  fallback.hidden = true;
+  var voiceInput = fallback ? fallback.querySelector("[data-files]") : null;
+  if (!voiceInput) return;
+
+  if (fallback) fallback.hidden = true;
   startButton.hidden = false;
 
   var recorder = null;
@@ -80,33 +119,37 @@
         stream.getTracks().forEach(function (track) { track.stop(); });
 
         var type = recorder.mimeType || "audio/webm";
-        var blob = new Blob(chunks, { type: type });
-        var file = new File([blob], "zapis" + extensionFor(type), { type: type });
+        var file = new File(
+          [new Blob(chunks, { type: type })],
+          "zapis" + extensionFor(type),
+          { type: type }
+        );
 
-        // Файл кладётся в тот же input, что и при обычном выборе: форма
-        // отправляется как была, обычным POST, и сервер не знает разницы.
+        // Запись становится обычным вложением: форма уходит тем же POST, и
+        // сервер не знает разницы между ней и выбранным файлом.
         var carrier = new DataTransfer();
+        Array.prototype.forEach.call(voiceInput.files || [], function (kept) {
+          carrier.items.add(kept);
+        });
         carrier.items.add(file);
-        input.files = carrier.files;
-        forget(photoInput);
+        voiceInput.files = carrier.files;
 
-        var seconds = Math.round((Date.now() - startedAt) / 1000);
-        say("Записано " + seconds + " с. Можно отправлять.");
+        say("Записано " + Math.round((Date.now() - startedAt) / 1000) + " с");
         startButton.hidden = false;
         stopButton.hidden = true;
-        recorderBox.classList.remove("is-recording");
+        form.classList.remove("is-recording");
+        refresh();
       });
 
       recorder.start();
-      say("Идёт запись… говори задачу.");
-      forget(photoInput);
+      say("Идёт запись… говори задачу");
       startButton.hidden = true;
       stopButton.hidden = false;
-      recorderBox.classList.add("is-recording");
+      form.classList.add("is-recording");
     }).catch(function () {
       // Отказ в доступе к микрофону — не поломка: возвращаем выбор файла.
-      say("Микрофон недоступен. Можно выбрать файл записи.");
-      fallback.hidden = false;
+      say("Микрофон недоступен — можно выбрать файл записи");
+      if (fallback) fallback.hidden = false;
       startButton.hidden = true;
     });
   });

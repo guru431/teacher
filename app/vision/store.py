@@ -40,6 +40,10 @@ MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_AUDIO_BYTES = 25 * 1024 * 1024
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".heic", ".webp"}
 AUDIO_SUFFIXES = {".ogg", ".oga", ".mp3", ".m4a", ".wav", ".webm", ".mp4", ".aac"}
+DOCUMENT_SUFFIXES = {".pdf", ".txt", ".md", ".csv"}
+# Столько текста берётся из документа: условие задачи — это абзац, а не
+# методичка на сорок страниц, и весь файл в контекст модели класть незачем.
+DOCUMENT_TEXT_MAX = 4000
 
 READ_TASK = (
     "На фотографии — школьное задание. Перепиши текст задачи дословно, как он"
@@ -92,16 +96,20 @@ def store_upload(
     `../`, а на шаре это уже выход за пределы каталога. Расширение проверяется
     по списку — оно определяет, чем файл распознавать.
     """
-    allowed = IMAGE_SUFFIXES if kind == "image" else AUDIO_SUFFIXES
+    allowed = {
+        "image": IMAGE_SUFFIXES, "audio": AUDIO_SUFFIXES, "document": DOCUMENT_SUFFIXES
+    }[kind]
     limit = MAX_IMAGE_BYTES if kind == "image" else MAX_AUDIO_BYTES
-    what = "фотографию" if kind == "image" else "запись голоса"
+    what = {
+        "image": "фотографию", "audio": "запись голоса", "document": "документ"
+    }[kind]
     suffix = _checked_suffix(filename, allowed, what)
     if not data:
         raise Invalid(f"Пустой файл — {what} не получена.")
     if len(data) > limit:
         raise Invalid(f"Файл больше {limit // (1024 * 1024)} МБ.")
 
-    target_dir = files_root / ("photos" if kind == "image" else "voice")
+    target_dir = files_root / {"image": "photos", "audio": "voice", "document": "docs"}[kind]
     target_dir.mkdir(parents=True, exist_ok=True)
     target = target_dir / f"{uuid.uuid4().hex}{suffix}"
     target.write_bytes(data)
@@ -179,9 +187,90 @@ def transcribe(path: Path) -> str:
     return text
 
 
+def kind_of(filename: str) -> str:
+    """К какому виду отнести присланный файл — по расширению.
+
+    Вид определяет, чем распознавать: снимок читает модель, запись —
+    Whisper, документ разбирается без модели вовсе.
+    """
+    suffix = Path(filename or "").suffix.lower()
+    if suffix in IMAGE_SUFFIXES:
+        return "image"
+    if suffix in AUDIO_SUFFIXES:
+        return "audio"
+    if suffix in DOCUMENT_SUFFIXES:
+        return "document"
+    raise Invalid(
+        f"Файл «{filename}» не подходит. Можно фотографию, запись голоса,"
+        " PDF или текстовый файл."
+    )
+
+
+def read_document(path: Path) -> str:
+    """Текст из PDF или текстового файла. Без модели: она тут не нужна.
+
+    PDF без текстового слоя — скан; распознавать его постранично моделью
+    дорого и в этой подсистеме не делается, поэтому такой файл честно
+    отвергается, а не превращается в пустое вложение.
+    """
+    if path.suffix.lower() == ".pdf":
+        from app.textbooks.pdf import read_pages
+
+        try:
+            text = "\n".join(read_pages(path)).strip()
+        except Exception as error:
+            # Присланный файл может быть чем угодно, включая обрезанный на
+            # половине PDF: разборщик роняет своё исключение, а ребёнку это
+            # выглядело бы пятисоткой вместо «файл не читается».
+            log.warning("не разобрался файл %s (%s)", path.suffix, type(error).__name__)
+            raise Invalid(
+                f"Файл «{path.name}» не читается — попробуйте другой или"
+                " сфотографируйте нужную страницу."
+            ) from None
+        if len(text) < 20:
+            raise Invalid(
+                f"В файле «{path.name}» нет текста — похоже, это скан."
+                " Сфотографируйте нужную страницу, её я прочитаю."
+            )
+    else:
+        # Кодировка присланного файла неизвестна: «сломанные» байты заменяются,
+        # а не роняют разбор целиком.
+        text = path.read_text(encoding="utf-8", errors="replace").strip()
+        if not text:
+            raise Invalid(f"Файл «{path.name}» пустой.")
+    return text[:DOCUMENT_TEXT_MAX]
+
+
 def drop_original(path: Path) -> None:
     """Оригинал удаляется сразу после распознавания — так обещано родителю."""
     path.unlink(missing_ok=True)
+
+
+def attachments_of(conn: sqlite3.Connection, task_id: int) -> list[sqlite3.Row]:
+    return list(
+        conn.execute(
+            "SELECT * FROM attachment WHERE task_id = ? ORDER BY id", (task_id,)
+        )
+    )
+
+
+def add_attachment(
+    conn: sqlite3.Connection,
+    task_id: int,
+    *,
+    kind: str,
+    filename: str,
+    text: str,
+    path: str | None,
+    moment: datetime,
+) -> int:
+    cursor = conn.execute(
+        "INSERT INTO attachment (task_id, kind, filename, path, text, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        (task_id, kind, filename[:200], path, text, moment.isoformat()),
+    )
+    conn.commit()
+    return int(cursor.lastrowid)
 
 
 def stored_media(conn: sqlite3.Connection, child_id: int) -> list[sqlite3.Row]:
@@ -213,7 +302,20 @@ def purge_media(conn: sqlite3.Connection, today: date) -> int:
     for row in rows:
         Path(row["image_path"]).unlink(missing_ok=True)
         conn.execute("UPDATE task SET image_path = NULL WHERE id = ?", (row["id"],))
+
+    # Вложения живут по тому же сроку: текст остаётся, файл уходит.
+    kept = list(
+        conn.execute(
+            "SELECT a.id, a.path FROM attachment a JOIN task t ON t.id = a.task_id"
+            " WHERE a.path IS NOT NULL AND t.original_kept = 0 AND a.created_at < ?",
+            (edge,),
+        )
+    )
+    for row in kept:
+        Path(row["path"]).unlink(missing_ok=True)
+        conn.execute("UPDATE attachment SET path = NULL WHERE id = ?", (row["id"],))
     conn.commit()
+    rows = rows + kept
     if rows:
         compact(conn)
     return len(rows)
@@ -236,14 +338,23 @@ def forget_child_media(conn: sqlite3.Connection, child_id: int) -> int:
     """Удалить все снимки ребёнка сейчас, не дожидаясь срока."""
     rows = list(
         conn.execute(
-            "SELECT id, image_path FROM task WHERE child_id = ? AND image_path IS NOT NULL",
-            (child_id,),
+            "SELECT id, image_path AS path FROM task"
+            " WHERE child_id = ? AND image_path IS NOT NULL"
+            " UNION ALL"
+            " SELECT a.id, a.path FROM attachment a JOIN task t ON t.id = a.task_id"
+            " WHERE t.child_id = ? AND a.path IS NOT NULL",
+            (child_id, child_id),
         )
     )
     for row in rows:
-        Path(row["image_path"]).unlink(missing_ok=True)
+        Path(row["path"]).unlink(missing_ok=True)
     conn.execute(
         "UPDATE task SET image_path = NULL, original_kept = 0 WHERE child_id = ?",
+        (child_id,),
+    )
+    conn.execute(
+        "UPDATE attachment SET path = NULL WHERE task_id IN"
+        " (SELECT id FROM task WHERE child_id = ?)",
         (child_id,),
     )
     conn.commit()
@@ -266,6 +377,10 @@ def export_child_data(conn: sqlite3.Connection, child_id: int) -> dict:
             " WHERE s.child_id = ?"
         ),
         "задачи": rows("SELECT * FROM task WHERE child_id = ?"),
+        "вложения": rows(
+            "SELECT a.* FROM attachment a JOIN task t ON t.id = a.task_id"
+            " WHERE t.child_id = ?"
+        ),
         "разборы": rows("SELECT * FROM session WHERE child_id = ?"),
         "реплики": rows(
             "SELECT m.* FROM message m JOIN session s ON s.id = m.session_id"

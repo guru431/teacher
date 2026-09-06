@@ -586,6 +586,44 @@ select { cursor: pointer; }
   .parent-stats strong { font-size: 1.35rem; }
 }
 
+/* Поле ввода со значками внутри — как в мессенджере: рамка одна, значки стоят
+   в ней, и ребёнку не приходится сначала выбирать способ, а потом искать поле. */
+.composer {
+  background: white; border: 2px solid var(--line); border-radius: 18px;
+  transition: border-color .16s ease, box-shadow .16s ease;
+}
+.composer:focus-within { border-color: var(--violet); box-shadow: 0 0 0 4px rgb(98 77 204 / 12%); }
+.composer textarea {
+  display: block; width: 100%; padding: 16px 18px 8px; background: transparent;
+  border: 0; border-radius: 18px 18px 0 0; outline: none; resize: vertical;
+}
+.composer-tools { display: flex; padding: 6px 10px 10px; align-items: center; flex-wrap: wrap; gap: 6px; }
+.tool {
+  display: inline-flex; width: 42px; height: 42px; padding: 0; align-items: center;
+  justify-content: center; background: transparent; border: 0; border-radius: 12px;
+  cursor: pointer;
+}
+.tool:hover { background: var(--violet-soft); }
+.tool input:focus-visible + .tool-icon { outline: 3px solid rgb(98 77 204 / 45%); outline-offset: 3px; border-radius: 8px; }
+.tool-icon { font-size: 1.25rem; line-height: 1; }
+.tool-stop .tool-icon { color: var(--coral); }
+.is-recording .tool-stop { background: var(--coral-soft); }
+.tool-status { min-width: 0; flex: 1 1 120px; padding: 0 6px; color: var(--muted); font-size: .82rem; }
+.is-recording .tool-status { color: var(--coral); font-weight: 700; }
+.composer-send { margin-left: auto; }
+.composer-subject { margin-top: 14px; }
+.composer-form { display: block; }
+/* Прикреплённое: видно, что именно уедет, и каждое можно снять */
+.attachments { display: flex; margin: 12px 0 0; padding: 0; flex-wrap: wrap; gap: 8px; list-style: none; }
+.attachments li {
+  display: inline-flex; padding: 7px 12px; align-items: center; gap: 8px;
+  background: var(--violet-soft); border-radius: 11px; font-size: .84rem; font-weight: 700;
+}
+.attachments .drop {
+  padding: 0 2px; color: var(--violet-dark); background: transparent; border: 0;
+  font-size: 1rem; line-height: 1; cursor: pointer;
+}
+
 /* Способы ввода: печатать, снять, продиктовать — одним рядом в одной форме */
 .input-ways { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
 .way { display: inline-flex; margin: 0; cursor: pointer; }

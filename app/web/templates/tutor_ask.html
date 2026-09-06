@@ -18,48 +18,59 @@
     </div>
   </div>
 
-  {# Одна форма на все три способа. Раньше это были три раскрывающиеся карточки
-     с одинаковыми полями, и ребёнку приходилось сначала выбрать способ, а
-     только потом видеть, куда писать. Способ — не выбор, а то, чем удобнее в
-     эту минуту: печатать, сфотографировать или продиктовать. #}
-  <form class="compact-form ask-form" method="post" enctype="multipart/form-data"
+  {# Поле ввода как в мессенджере: условие печатается внутри рамки, а значки
+     «скрепка», «камера» и «микрофон» стоят в самом поле. Раньше это были три
+     раскрывающиеся карточки с повторяющимися полями — ребёнок выбирал способ
+     раньше, чем видел, куда писать. #}
+  <form class="composer-form" method="post" enctype="multipart/form-data"
         action="{{ base }}/child/{{ child['id'] }}/ask" data-recorder>
-    <label class="field field-wide">
-      <span class="field-label">Условие задачи</span>
-      <textarea name="text" rows="3" maxlength="2000"
-                placeholder="Напиши задачу — или сфотографируй её, или продиктуй"></textarea>
-    </label>
+    <div class="composer">
+      <label class="visually-hidden" for="task-text">Условие задачи</label>
+      <textarea id="task-text" name="text" rows="3" maxlength="2000"
+                placeholder="Напиши задачу, сфотографируй её или продиктуй"></textarea>
 
-    <div class="field field-wide">
-      <span class="field-label">Можно не печатать</span>
-      <div class="input-ways">
+      <div class="composer-tools">
         {# Настоящие input скрыты: их системную кнопку браузер рисует на своём
            языке («Choose File») и перевести её нечем. #}
-        <label class="way">
-          <input type="file" name="photo" accept="image/*" capture="environment" class="visually-hidden"
-                 data-file-photo>
-          <span class="way-button"><span aria-hidden="true">▣</span> Сфотографировать</span>
+        <label class="tool" title="Прикрепить файлы">
+          <input type="file" name="files" multiple class="visually-hidden" data-files>
+          <span class="tool-icon" aria-hidden="true">📎</span>
+          <span class="visually-hidden">Прикрепить файлы</span>
         </label>
 
-        <button class="way-button way-record" type="button" data-record-start hidden>
-          <span aria-hidden="true">●</span> Записать голосом
-        </button>
-        <button class="way-button way-stop" type="button" data-record-stop hidden>
-          <span aria-hidden="true">■</span> Остановить
-        </button>
-
-        <label class="way" data-record-fallback>
-          <input type="file" name="voice" accept="audio/*" capture="user" class="visually-hidden"
-                 data-file-voice>
-          <span class="way-button"><span aria-hidden="true">◍</span> Выбрать запись</span>
+        <label class="tool" title="Сфотографировать">
+          <input type="file" name="files" accept="image/*" capture="environment"
+                 class="visually-hidden" data-files>
+          <span class="tool-icon" aria-hidden="true">📷</span>
+          <span class="visually-hidden">Сфотографировать задачу</span>
         </label>
 
-        <span class="way-status" data-record-status aria-live="polite">Фото и голос читает домашний компьютер</span>
+        <button class="tool" type="button" title="Записать голосом" data-record-start hidden>
+          <span class="tool-icon" aria-hidden="true">🎤</span>
+          <span class="visually-hidden">Записать голосом</span>
+        </button>
+        <button class="tool tool-stop" type="button" title="Остановить запись" data-record-stop hidden>
+          <span class="tool-icon" aria-hidden="true">■</span>
+          <span class="visually-hidden">Остановить запись</span>
+        </button>
+        <label class="tool" title="Выбрать запись" data-record-fallback>
+          <input type="file" name="files" accept="audio/*" capture="user"
+                 class="visually-hidden" data-files>
+          <span class="tool-icon" aria-hidden="true">🎤</span>
+          <span class="visually-hidden">Выбрать запись голоса</span>
+        </label>
+
+        <span class="tool-status" data-record-status aria-live="polite"></span>
+
+        <button class="button button-primary composer-send" type="submit">Разобрать</button>
       </div>
     </div>
 
+    {# Список прикреплённого: без него непонятно, что уедет на сервер. #}
+    <ul class="attachments" data-attachments hidden></ul>
+
     {% if subjects %}
-    <label class="field">
+    <label class="field field-wide composer-subject">
       <span class="field-label">Предмет <small>чтобы взять правило из нужного учебника</small></span>
       <select name="subject_id">
         <option value="">Не выбран</option>
@@ -67,13 +78,11 @@
       </select>
     </label>
     {% endif %}
-
-    <button class="button button-primary" type="submit">Разобрать задачу</button>
   </form>
 
   <p class="card-note">
-    Помощник думает несколько секунд — он считает на домашнем компьютере.
-    Снимок и запись туда же и уходят: в интернет они не попадают, оригиналы удаляются
+    Можно приложить сразу несколько файлов: фотографии, записи, PDF или текст.
+    Всё читает домашний компьютер — в интернет ничего не уходит, оригиналы удаляются
     сразу после распознавания.
   </p>
 </section>

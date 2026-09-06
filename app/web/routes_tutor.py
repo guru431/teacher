@@ -8,6 +8,7 @@
 """
 
 import sqlite3
+from dataclasses import dataclass
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
@@ -31,8 +32,11 @@ from app.tutor.homework import (
 )
 from app.tutor.motivation import standing
 from app.vision.store import (
-    IMAGE_SUFFIXES,
+    add_attachment,
+    attachments_of,
     drop_original,
+    kind_of,
+    read_document,
     read_task_from_photo,
     retention_of,
     store_upload,
@@ -102,33 +106,36 @@ async def create_task(
     child_id: int,
     text: str = Form(""),
     subject_id: int | None = Form(None),
-    photo: UploadFile | None = File(None),
-    voice: UploadFile | None = File(None),
+    files: list[UploadFile] = File(default=[]),
     account: dict = Depends(current_account),
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
-    """Задача ребёнка — текстом, фотографией или голосом, одной формой.
+    """Задача ребёнка: текст и любые вложения — одной формой.
 
-    Три отдельные формы («напечатать», «сфотографировать», «продиктовать») были
-    тремя раскрывающимися карточками с одинаковыми полями: ребёнок сначала
-    выбирал способ, и только потом видел, куда писать. Способ — не выбор, а
-    то, чем удобнее в эту минуту; условие задачи одно и то же.
+    Способ ввода не выбор, а то, чем удобнее в эту минуту, поэтому поле одно,
+    а фотография, запись голоса и документ прикладываются к нему как вложения.
+    Вложений может быть несколько и разных: страница учебника, снимок тетради
+    и присланный в чате PDF — всё про одну задачу.
 
     Ответ сюда не вводится: его знает не ребёнок, а учебник.
     """
     _child_or_404(conn, account, child_id)
     moment = now()
-    source, image_path = "text", None
+    sent = [item for item in files if item is not None and item.filename]
 
-    # Поля разные, потому что одинаковое имя у двух input'ов даёт одно
-    # значение на сервере: пустое поле перекрывало бы заполненное.
-    sent = next((f for f in (photo, voice) if f is not None and f.filename), None)
-    if sent is not None:
-        text, source, image_path = await _read_upload(conn, sent)
-    elif not text.strip():
+    if not sent and not text.strip():
         raise Invalid(
-            "Расскажи задачу: напиши её, сфотографируй или продиктуй голосом."
+            "Расскажи задачу: напиши её, сфотографируй, продиктуй или приложи файл."
         )
+
+    # Вложения читаются ДО создания задачи: если файл не распознался, задача не
+    # заводится вовсе, а ребёнок видит, что именно не вышло.
+    pieces = [await _read_upload(conn, item) for item in sent]
+    # Текст из поля и из каждого вложения — одно условие: страница учебника,
+    # снимок тетради и присланный файл рассказывают про одну и ту же задачу.
+    condition = "\n\n".join([text.strip()] + [piece.text for piece in pieces]).strip()
+    source = "text" if text.strip() or not pieces else pieces[0].kind_as_source
+
     # Текущая глава отмеченного учебника — контекст для правила: ребёнок
     # работает в той главе, которую проходят сейчас.
     chapter = conn.execute(
@@ -140,55 +147,75 @@ async def create_task(
     task_id = add_task(
         conn,
         child_id,
-        text,
+        condition,
         moment,
         subject_id=subject_id,
         chapter_id=chapter["id"] if chapter else None,
         source=source,
-        image_path=image_path,
     )
-    if image_path:
+    if any(piece.path for piece in pieces):
         conn.execute("UPDATE task SET original_kept = 1 WHERE id = ?", (task_id,))
         conn.commit()
+    for piece in pieces:
+        add_attachment(
+            conn,
+            task_id,
+            kind=piece.kind,
+            filename=piece.filename,
+            text=piece.text,
+            path=piece.path,
+            moment=moment,
+        )
 
     session_id = start_session(conn, child_id, task_id, moment)
     hint(conn, session_id, child_id, moment)
     return _back_to_session(session_id)
 
 
-async def _read_upload(
-    conn: sqlite3.Connection, file: UploadFile
-) -> tuple[str, str, str | None]:
-    """Присланный файл → (текст задачи, откуда он, путь к оригиналу).
+@dataclass(frozen=True)
+class _Piece:
+    """Распознанное вложение: что прочитали и остался ли оригинал."""
 
-    Фотография и запись отличаются расширением, и по нему же выбирается, чем
-    распознавать. Оба распознавателя локальные: снимок читает модель на
-    storage-host, запись — Whisper там же, наружу не уходит ничего.
+    kind: str
+    filename: str
+    text: str
+    path: str | None
 
-    Оригинал снимка удаляется сразу, если родитель не попросил обратного;
-    запись голоса удаляется всегда — так обещано в docs/data-lifecycle.md.
+    @property
+    def kind_as_source(self) -> str:
+        return {"image": "photo", "audio": "voice"}.get(self.kind, "text")
+
+
+async def _read_upload(conn: sqlite3.Connection, file: UploadFile) -> _Piece:
+    """Прочитать вложение тем, чем положено его виду.
+
+    Снимок читает модель на storage-host, запись — Whisper там же, документ
+    разбирается без модели вовсе. Наружу не уходит ничего.
+
+    Оригинал снимка и документа удаляется сразу, если родитель не попросил
+    обратного; запись голоса удаляется всегда — так обещано в
+    docs/data-lifecycle.md.
     """
-    name = (file.filename or "").lower()
-    kind = "image" if Path(name).suffix in IMAGE_SUFFIXES else "audio"
-    settings = get_settings()
-    saved = store_upload(await file.read(), file.filename or "", settings.files_root, kind=kind)
+    name = file.filename or ""
+    kind = kind_of(name)
+    saved = store_upload(await file.read(), name, get_settings().files_root, kind=kind)
 
     if kind == "audio":
         try:
-            return transcribe(saved), "voice", None
+            return _Piece("audio", name, transcribe(saved), None)
         finally:
             drop_original(saved)
 
     try:
-        text = read_task_from_photo(conn, saved)
+        text = read_task_from_photo(conn, saved) if kind == "image" else read_document(saved)
     except Exception:
         drop_original(saved)
         raise
 
     if retention_of(conn).keep_originals:
-        return text, "photo", str(saved)
+        return _Piece(kind, name, text, str(saved))
     drop_original(saved)
-    return text, "photo", None
+    return _Piece(kind, name, text, None)
 
 
 @router.get("/session/{session_id}")

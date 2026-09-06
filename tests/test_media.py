@@ -45,7 +45,7 @@ def test_photo_becomes_a_task_and_the_original_is_gone(client, child_login, seen
 
     created = client.post(
         "/child/1/ask",
-        files={"photo": ("task.jpg", JPEG, "image/jpeg")},
+        files={"files": ("task.jpg", JPEG, "image/jpeg")},
         follow_redirects=False,
     )
 
@@ -62,7 +62,7 @@ def test_original_is_kept_only_when_the_parent_asked(client, child_login, conn_f
 
     client.post(
         "/child/1/ask",
-        files={"photo": ("task.jpg", JPEG, "image/jpeg")},
+        files={"files": ("task.jpg", JPEG, "image/jpeg")},
         follow_redirects=False,
     )
 
@@ -79,7 +79,7 @@ def test_unreadable_photo_leaves_nothing_behind(client, child_login, conn_factor
     child_login()
 
     answer = client.post(
-        "/child/1/ask", files={"photo": ("task.jpg", JPEG, "image/jpeg")}
+        "/child/1/ask", files={"files": ("task.jpg", JPEG, "image/jpeg")}
     )
 
     assert answer.status_code == 400
@@ -96,7 +96,7 @@ def test_voice_recording_is_never_kept(client, child_login, seen_photo, monkeypa
 
     created = client.post(
         "/child/1/ask",
-        files={"voice": ("note.ogg", b"OggS" + b"0" * 100, "audio/ogg")},
+        files={"files": ("note.ogg", b"OggS" + b"0" * 100, "audio/ogg")},
         follow_redirects=False,
     )
 
@@ -108,11 +108,11 @@ def test_wrong_file_type_is_a_readable_error(client, child_login, seen_photo):
     child_login()
 
     answer = client.post(
-        "/child/1/ask", files={"photo": ("virus.exe", b"MZ", "application/octet-stream")}
+        "/child/1/ask", files={"files": ("virus.exe", b"MZ", "application/octet-stream")}
     )
 
     assert answer.status_code == 400
-    assert "запись голоса" in answer.text or "фотографию" in answer.text
+    assert "не подходит" in answer.text
 
 
 def test_upload_name_from_the_browser_cannot_escape_the_folder(settings_env):
@@ -224,7 +224,7 @@ def test_real_photo_recognition(client, child_login, conn_factory):
     child_login()
     created = client.post(
         "/child/1/ask",
-        files={"photo": ("task.png", sample.read_bytes(), "image/png")},
+        files={"files": ("task.png", sample.read_bytes(), "image/png")},
         follow_redirects=False,
     )
 
@@ -268,3 +268,68 @@ def test_voice_request_carries_the_required_model_field(monkeypatch, tmp_path):
     assert b'name="model"' in sent["body"]
     assert store.WHISPER_MODEL.encode() in sent["body"]
     assert b'name="language"' in sent["body"]
+
+
+def test_several_attachments_of_different_kinds_make_one_task(
+    client, child_login, seen_photo, monkeypatch, tmp_path
+):
+    """Фото, документ и текст — про одну задачу, а не про три.
+
+    Раньше вложение было одно (`task.image_path`), и приходилось выбирать, что
+    из принесённого «настоящее»: страница учебника, снимок тетради или
+    присланный файл.
+    """
+    monkeypatch.setattr(
+        "app.web.routes_tutor.transcribe", lambda path: "и ещё продиктовал условие"
+    )
+    child_login()
+
+    created = client.post(
+        "/child/1/ask",
+        data={"text": "Не понял вот это"},
+        files=[
+            ("files", ("task.jpg", JPEG, "image/jpeg")),
+            ("files", ("note.txt", "Дано: 24 яблока".encode(), "text/plain")),
+            ("files", ("zapis.ogg", b"OggS" + b"0" * 50, "audio/ogg")),
+        ],
+        follow_redirects=False,
+    )
+
+    assert created.status_code == 303
+    page = client.get(created.headers["location"]).text
+    assert "Не понял вот это" in page
+    assert "В корзине 24 яблока" in page, "текст с фотографии"
+    assert "Дано: 24 яблока" in page, "текст документа"
+    assert "продиктовал условие" in page, "расшифровка записи"
+
+
+def test_attachments_are_listed_and_survive_deleted_originals(
+    client, child_login, conn_factory, seen_photo
+):
+    """Файл удаляется, распознанный текст остаётся — разбор идёт по тексту."""
+    child_login()
+    client.post(
+        "/child/1/ask",
+        files=[("files", ("task.jpg", JPEG, "image/jpeg"))],
+        follow_redirects=False,
+    )
+
+    with conn_factory() as conn:
+        rows = list(conn.execute("SELECT kind, filename, path, text FROM attachment"))
+
+    assert [row["kind"] for row in rows] == ["image"]
+    assert rows[0]["filename"] == "task.jpg"
+    assert rows[0]["path"] is None, "оригинал удалён"
+    assert "24 яблока" in rows[0]["text"]
+
+
+def test_document_without_text_is_refused_with_a_reason(client, child_login, seen_photo):
+    """Скан в PDF — не текст: честный отказ вместо пустого вложения."""
+    child_login()
+
+    answer = client.post(
+        "/child/1/ask", files=[("files", ("scan.pdf", b"%PDF-1.4 no text here", "application/pdf"))]
+    )
+
+    assert answer.status_code == 400
+    assert "не читается" in answer.text or "скан" in answer.text
