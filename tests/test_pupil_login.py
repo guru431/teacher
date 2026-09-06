@@ -89,11 +89,21 @@ def test_parent_login_is_still_deletable(client, parent_login, conn_factory):
         assert conn.execute("SELECT COUNT(*) FROM account WHERE login = 'papa'").fetchone()[0] == 0
 
 
-def test_settings_no_longer_offer_a_separate_child_login(client, parent_login):
-    """Форма в настройках заводит только родительский вход — детский живёт в карточке."""
+def test_family_screen_offers_only_adult_logins(client, parent_login):
+    """В общем разделе — только взрослые входы: детский заводится внутри ученика."""
     parent_login()
 
     page = client.get("/parent/children")
 
-    assert "Родительский вход" in page.text
+    assert "Родительские входы" in page.text
     assert "Логин ученика" in page.text, "логин задаётся при добавлении ученика"
+    assert '<select name="child_id"' not in page.text
+
+
+def test_pupil_screen_holds_the_login_controls(client, parent_login):
+    parent_login()
+
+    page = client.get("/parent/child/1")
+
+    assert "syn" in page.text
+    assert "Выйти на всех устройствах" in page.text

@@ -10,8 +10,27 @@
   </div>
   <div class="profile-message">
     <span aria-hidden="true">✦</span>
-    <p><strong>Всё нужное под рукой</strong><br>Предметы, учителя и главы, которые проходят сейчас.</p>
+    <p><strong>Не получается задача?</strong><br>Разберём вместе — ответ ты найдёшь сам.</p>
+    <a class="button button-primary" href="{{ base }}/child/{{ child['id'] }}/ask">Спросить помощника</a>
   </div>
+</section>
+
+{# Поиск по учебникам этого ребёнка: «где это объясняется» закрывает FTS5,
+   без эмбеддингов и без обращения к модели. #}
+<section class="section-block" aria-labelledby="search-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Учебники</p>
+      <h2 id="search-title">Найти правило</h2>
+    </div>
+  </div>
+  <form class="compact-form" method="get" action="{{ base }}/child/{{ child['id'] }}/search">
+    <label class="field">
+      <span class="field-label">Что ищем</span>
+      <input name="q" maxlength="100" placeholder="например, площадь прямоугольника" required>
+    </label>
+    <button class="button button-soft" type="submit">Искать в учебниках</button>
+  </form>
 </section>
 
 {# «Что сегодня и что завтра» — первое, зачем открывают карточку утром.

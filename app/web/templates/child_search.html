@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% block title %}Поиск в учебниках{% endblock %}
+{% block content %}
+<section class="section-block" aria-labelledby="search-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Учебники {{ child['name'] }}</p>
+      <h2 id="search-title">Где это объясняется</h2>
+    </div>
+  </div>
+
+  <form class="compact-form" method="get" action="{{ base }}/child/{{ child['id'] }}/search">
+    <label class="field">
+      <span class="field-label">Что ищем</span>
+      <input name="q" maxlength="100" value="{{ query }}" required>
+    </label>
+    <button class="button button-soft" type="submit">Искать</button>
+  </form>
+
+  {% if query and not found %}
+  <div class="empty-state">
+    <span class="empty-icon" aria-hidden="true">▤</span>
+    <h3>Ничего не нашлось</h3>
+    <p>Поиск идёт по тексту глав. Если учебник только назван, а файла и оглавления у него нет, искать пока не в чем.</p>
+  </div>
+  {% elif found %}
+  <ul class="session-list">
+    {% for row in found %}
+    <li>
+      <div class="session-link">
+        <span class="session-text">
+          <strong>{% if row['number'] %}{{ row['number'] }} · {% endif %}{{ row['title'] }}</strong>
+          <small>{{ row['subject_name'] }} · {{ row['textbook_title'] }}</small>
+          {% if row['excerpt'] %}<small class="muted">{{ row['excerpt'] }}</small>{% endif %}
+        </span>
+      </div>
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</section>
+
+<a class="back-link" href="{{ base }}/child/{{ child['id'] }}"><span aria-hidden="true">←</span> К карточке</a>
+{% endblock %}

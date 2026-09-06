@@ -88,12 +88,14 @@ def test_parent_page_uses_names_instead_of_numeric_ids(client, parent_login):
         data={"child_id": "1", "name": "Математика", "year": "2026", "teacher_id": "1"},
     )
 
-    page = client.get("/parent/children")
+    # Ребёнок больше не выбирается списком: предмет заводится внутри ученика,
+    # и его номер приходит скрытым полем.
+    page = client.get("/parent/child/1")
 
-    assert '<select name="child_id"' in page.text
-    assert "Старший, 5 класс" in page.text
+    assert '<select name="child_id"' not in page.text
+    assert 'name="child_id" value="1"' in page.text
     assert "Иванова Мария Петровна" in page.text
-    assert "Старший · Математика" in page.text
+    assert "Математика" in page.text
 
 
 def test_textbook_edition_and_year_are_saved_through_web(

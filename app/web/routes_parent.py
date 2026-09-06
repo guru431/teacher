@@ -1,8 +1,9 @@
 import sqlite3
+import tempfile
 from datetime import timedelta
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, Form, Request
+from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from fastapi.responses import RedirectResponse
 from fastapi.templating import Jinja2Templates
 
@@ -10,7 +11,7 @@ from app.accounts import create_account, end_all_sessions, set_login, set_passwo
 from app.clock import now
 from app.config import get_settings
 from app.deletion import delete_record, describe_deletion, last_parent_account
-from app.errors import Invalid
+from app.errors import Invalid, NotFound
 from app.health import BACKUP_MAX_AGE_HOURS, backup_state, readiness_problems
 from app.profile.store import (
     add_child,
@@ -42,16 +43,31 @@ from app.schedule.store import (
 from app.textbooks.store import (
     add_chapter,
     add_textbook,
+    attach_file,
     clear_current_chapter,
+    import_outline,
+    list_chapters,
+    list_textbooks,
+    parse_file,
     set_current_chapter,
     update_chapter,
     update_textbook,
 )
+from app.tutor.store import recent_sessions
 from app.web.auth import issue_session, require_parent
 from app.web.deps import MIGRATIONS, get_conn, template_globals
 
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 router = APIRouter(prefix="/parent", dependencies=[Depends(require_parent)])
+
+
+def _back_to_pupil(child_id: int | None) -> RedirectResponse:
+    """Настройка ученика правится на его же экране — туда и возврат."""
+    if child_id is None:
+        return _back_to_parent_page()
+    return RedirectResponse(
+        f"{get_settings().base_path}/parent/child/{child_id}", status_code=303
+    )
 
 
 def _back_to_parent_page() -> RedirectResponse:
@@ -80,55 +96,83 @@ def _back_to_child(child_id: int | None) -> RedirectResponse:
 
 @router.get("/children")
 def parent_screen(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
-    children = list_children(conn)
-    accounts = list(
-        conn.execute(
-            "SELECT a.id, a.login, a.role, a.child_id, a.created_at,"
-            " c.name AS child_name"
-            " FROM account a LEFT JOIN child c ON c.id = a.child_id"
-            " ORDER BY a.id"
-        )
-    )
-    teachers = list(
-        conn.execute("SELECT id, full_name, short_name FROM teacher ORDER BY full_name")
-    )
-    subjects = list(
-        conn.execute(
-            "SELECT s.id, s.name, s.year, s.teacher_id, c.name AS child_name"
-            " FROM subject s JOIN child c ON c.id = s.child_id"
-            " ORDER BY c.id, s.name"
-        )
-    )
-    textbooks = list(
-        conn.execute(
-            "SELECT b.id, b.title, b.authors, b.edition, b.year,"
-            " s.name AS subject_name, c.name AS child_name"
-            " FROM textbook b"
-            " JOIN subject s ON s.id = b.subject_id"
-            " JOIN child c ON c.id = s.child_id"
-            " ORDER BY c.id, s.name, b.title"
-        )
-    )
-    chapters = list(
-        conn.execute(
-            "SELECT ch.id, ch.title, ch.number, ch.textbook_id, ch.is_current,"
-            " b.title AS textbook_title"
-            " FROM chapter ch JOIN textbook b ON b.id = ch.textbook_id"
-            " ORDER BY b.id, ch.id"
-        )
-    )
+    """Семья целиком: кто есть и куда идти. Ничего учебного здесь больше нет.
+
+    Предметы, учебники и главы уехали в раздел своего ученика. Общий список
+    «все предметы всех детей» был бессмыслицей: у первоклассника и
+    пятиклассника не пересекается ничего, а выбирать ребёнка в выпадающем
+    списке при каждом добавлении главы — работа, которую интерфейс придумал
+    сам себе.
+    """
+    children = []
+    for child in list_children(conn):
+        counts = conn.execute(
+            "SELECT (SELECT COUNT(*) FROM subject WHERE child_id = c.id) AS subjects,"
+            " (SELECT COUNT(*) FROM textbook b JOIN subject s ON s.id = b.subject_id"
+            "  WHERE s.child_id = c.id) AS textbooks,"
+            " (SELECT COUNT(*) FROM schedule_slot sl JOIN schedule_period p"
+            "  ON p.id = sl.period_id WHERE p.child_id = c.id) AS lessons,"
+            " (SELECT login FROM account WHERE child_id = c.id) AS login"
+            " FROM child c WHERE c.id = ?",
+            (child["id"],),
+        ).fetchone()
+        children.append({"row": child, "counts": counts})
+
     return templates.TemplateResponse(
         request,
         "parent_children.html",
         {
             "children": children,
-            "accounts": accounts,
-            "teachers": teachers,
-            "subjects": subjects,
-            "textbooks": textbooks,
-            "chapters": chapters,
+            "parents": list(
+                conn.execute(
+                    "SELECT id, login, created_at FROM account WHERE role = 'parent'"
+                    " ORDER BY id"
+                )
+            ),
             # Год подставляется из часов, а не зашит в шаблон: «2026» неверно с
             # января и двусмысленно в мае (2026/27 или 2025/26?).
+            "school_year": school_year_of(now()),
+            "authenticated": True,
+            "is_parent": True,
+            "active_page": "parent",
+            **template_globals(),
+        },
+    )
+
+
+@router.get("/child/{child_id}")
+def pupil_setup(
+    request: Request, child_id: int, conn: sqlite3.Connection = Depends(get_conn)
+):
+    """Всё про одного ученика: предметы, их учебники, их главы, вход, вид экрана.
+
+    Дерево, а не шесть плоских списков: учебник принадлежит предмету, глава —
+    учебнику, и на экране это должно быть видно без выпадающих списков.
+    """
+    child = conn.execute("SELECT * FROM child WHERE id = ?", (child_id,)).fetchone()
+    if child is None:
+        raise NotFound("Такого ученика нет.")
+
+    subjects = []
+    for subject in list_subjects(conn, child_id):
+        books = []
+        for book in list_textbooks(conn, subject["id"]):
+            books.append({"row": book, "chapters": list_chapters(conn, book["id"])})
+        subjects.append({"row": subject, "textbooks": books})
+
+    return templates.TemplateResponse(
+        request,
+        "parent_pupil.html",
+        {
+            "child": child,
+            "subjects": subjects,
+            "teachers": list(
+                conn.execute("SELECT id, full_name FROM teacher ORDER BY full_name")
+            ),
+            "login_row": conn.execute(
+                "SELECT id, login FROM account WHERE child_id = ?", (child_id,)
+            ).fetchone(),
+            "periods": list_periods(conn, child_id),
             "school_year": school_year_of(now()),
             "authenticated": True,
             "is_parent": True,
@@ -167,10 +211,15 @@ def create_subject(
     name: str = Form(...),
     year: int = Form(...),
     teacher_id: int | None = Form(None),
+    teacher_name: str | None = Form(None),
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
+    """Учитель может прийти именем: заводить его отдельной формой ради одной
+    строки — лишний шаг, а справочник всё равно нужен для замен в расписании."""
+    if teacher_id is None and teacher_name and teacher_name.strip():
+        teacher_id = add_teacher(conn, teacher_name)
     add_subject(conn, child_id, name, year, teacher_id)
-    return _back_to_parent_page()
+    return _back_to_pupil(child_id)
 
 
 @router.post("/textbooks")
@@ -180,10 +229,11 @@ def create_textbook(
     authors: str | None = Form(None),
     edition: str | None = Form(None),
     year: int | None = Form(None),
+    child_id: int | None = Form(None),
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
     add_textbook(conn, subject_id, title, authors, edition, year)
-    return _back_to_parent_page()
+    return _back_to_pupil(child_id)
 
 
 @router.post("/chapters")
@@ -191,10 +241,11 @@ def create_chapter(
     textbook_id: int = Form(...),
     title: str = Form(...),
     number: str | None = Form(None),
+    child_id: int | None = Form(None),
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
     add_chapter(conn, textbook_id, title, number)
-    return _back_to_parent_page()
+    return _back_to_pupil(child_id)
 
 
 # Правка записей. Родительский раздел раньше умел только добавлять: опечатка в
@@ -209,7 +260,7 @@ def edit_child(
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
     update_child(conn, child_id, name, grade)
-    return _back_to_parent_page()
+    return _back_to_pupil(child_id)
 
 
 @router.post("/teachers/edit")
@@ -229,10 +280,11 @@ def edit_subject(
     name: str = Form(...),
     year: int = Form(...),
     teacher_id: int | None = Form(None),
+    child_id: int | None = Form(None),
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
     update_subject(conn, subject_id, name, year, teacher_id)
-    return _back_to_parent_page()
+    return _back_to_pupil(child_id)
 
 
 @router.post("/textbooks/edit")
@@ -242,10 +294,11 @@ def edit_textbook(
     authors: str | None = Form(None),
     edition: str | None = Form(None),
     year: int | None = Form(None),
+    child_id: int | None = Form(None),
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
     update_textbook(conn, textbook_id, title, authors, edition, year)
-    return _back_to_parent_page()
+    return _back_to_pupil(child_id)
 
 
 @router.post("/chapters/edit")
@@ -253,10 +306,11 @@ def edit_chapter(
     chapter_id: int = Form(...),
     title: str = Form(...),
     number: str | None = Form(None),
+    child_id: int | None = Form(None),
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
     update_chapter(conn, chapter_id, title, number)
-    return _back_to_parent_page()
+    return _back_to_pupil(child_id)
 
 
 @router.post("/accounts/login")
@@ -415,7 +469,7 @@ def change_child_view(
         high_contrast=high_contrast,
         reduce_motion=reduce_motion,
     )
-    return _back_to_parent_page()
+    return _back_to_pupil(child_id)
 
 
 @router.get("/school-year")
@@ -446,6 +500,67 @@ def begin_school_year(
 ) -> RedirectResponse:
     start_school_year(conn, school_year_of(now()), now(), copy_subjects=copy_subjects)
     return _back_to_parent_page()
+
+
+@router.get("/progress/{child_id}")
+def progress_screen(
+    request: Request, child_id: int, conn: sqlite3.Connection = Depends(get_conn)
+):
+    """Что спрашивали, где буксуют и сколько раз страж ловил утечку ответа.
+
+    Доля утечек — не украшение отчёта: обещание «помощник не выдаёт ответ» это
+    не теорема, а измеряемое свойство, и родитель должен видеть цифру, а не
+    верить на слово.
+    """
+    child = conn.execute("SELECT * FROM child WHERE id = ?", (child_id,)).fetchone()
+    if child is None:
+        raise NotFound("Такого ученика нет.")
+
+    totals = conn.execute(
+        "SELECT COUNT(*) AS sessions,"
+        " SUM(outcome = 'solved') AS solved,"
+        " SUM(outcome = 'gave_up') AS stuck,"
+        " SUM(confusions) AS confusions"
+        " FROM session WHERE child_id = ?",
+        (child_id,),
+    ).fetchone()
+    guard_stats = conn.execute(
+        "SELECT COUNT(*) AS replies,"
+        " SUM(guard_verdict = 'redacted') AS redacted,"
+        " SUM(guard_verdict = 'error') AS errors"
+        " FROM message m JOIN session s ON s.id = m.session_id"
+        " WHERE s.child_id = ? AND m.role = 'helper'",
+        (child_id,),
+    ).fetchone()
+
+    return templates.TemplateResponse(
+        request,
+        "parent_progress.html",
+        {
+            "child": child,
+            "totals": totals,
+            "guard": guard_stats,
+            "sessions": recent_sessions(conn, child_id, limit=25),
+            "shaky": list(
+                conn.execute(
+                    "SELECT m.level, m.streak, m.due_date, t.name AS topic_name,"
+                    " s.name AS subject_name"
+                    " FROM mastery m JOIN topic t ON t.id = m.topic_id"
+                    " JOIN subject s ON s.id = t.subject_id"
+                    " WHERE m.child_id = ? ORDER BY m.level, m.due_date",
+                    (child_id,),
+                )
+            ),
+            "usage": conn.execute(
+                "SELECT COUNT(*) AS calls, COALESCE(SUM(tokens_in + tokens_out), 0) AS tokens,"
+                " COALESCE(SUM(cost_estimate), 0) AS cost FROM llm_usage"
+            ).fetchone(),
+            "authenticated": True,
+            "is_parent": True,
+            "active_page": "parent",
+            **template_globals(),
+        },
+    )
 
 
 @router.get("/system")
@@ -488,6 +603,65 @@ def system_screen(request: Request, conn: sqlite3.Connection = Depends(get_conn)
             **template_globals(),
         },
     )
+
+
+@router.post("/textbooks/{textbook_id}/file")
+async def upload_textbook_file(
+    textbook_id: int,
+    child_id: int | None = Form(None),
+    file: UploadFile = File(...),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    """Приложить PDF учебника и сразу разобрать его на главы.
+
+    Файл сначала стекает во временный на локальном диске, и лишь потом
+    копируется на шару: writes по CIFS кусками по 64 КБ — это худшее, что
+    можно сделать с сетевым хранилищем, а разбору всё равно нужен локальный
+    файл целиком.
+    """
+    if not (file.filename or "").lower().endswith(".pdf"):
+        raise Invalid("Нужен файл PDF.")
+
+    settings = get_settings()
+    with tempfile.NamedTemporaryFile(
+        suffix=".pdf", dir=settings.db_path.parent, delete=False
+    ) as staged:
+        staged_path = Path(staged.name)
+        while chunk := await file.read(1 << 20):
+            staged.write(chunk)
+
+    try:
+        attach_file(conn, textbook_id, staged_path, settings.files_root, now())
+        parse_file(conn, textbook_id)
+    finally:
+        staged_path.unlink(missing_ok=True)
+    return _back_to_child(child_id)
+
+
+@router.post("/textbooks/{textbook_id}/outline")
+def add_outline(
+    textbook_id: int,
+    outline: str = Form(...),
+    child_id: int | None = Form(None),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    """Оглавление списком: строка на главу, «12. Название» или просто название.
+
+    Нужно потому, что PDF школьных учебников в открытом доступе нет, а
+    оглавление есть всегда — хоть с задней обложки, хоть из интернета.
+    """
+    parsed: list[tuple[str | None, str]] = []
+    for line in outline.splitlines():
+        line = line.strip(" .\t")
+        if not line:
+            continue
+        head, _, tail = line.partition(" ")
+        if tail and head.rstrip(".").replace("§", "").isdigit():
+            parsed.append((head.rstrip("."), tail.strip()))
+        else:
+            parsed.append((None, line))
+    import_outline(conn, textbook_id, parsed)
+    return _back_to_child(child_id)
 
 
 def _back_to_schedule() -> RedirectResponse:

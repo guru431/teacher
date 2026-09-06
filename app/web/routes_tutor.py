@@ -1,0 +1,244 @@
+"""Разбор задачи — то, ради чего сервис затевался.
+
+Ребёнок приносит задачу, помощник ведёт его лестницей подсказок и ни на одной
+ступени не называет ответ. Экран без единой строки JavaScript: каждая кнопка —
+обычная форма, ответ — 303 на тот же разбор. Поток ответа по мере генерации
+(SSE) сюда не завозится намеренно: подсказка короткая, а ради неё пришлось бы
+заводить скрипты на странице, которых нет во всём проекте.
+"""
+
+import sqlite3
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, Form, HTTPException, Request
+from fastapi.responses import RedirectResponse
+from fastapi.templating import Jinja2Templates
+
+from app.clock import now
+from app.config import get_settings
+from app.profile.store import list_subjects, view_classes
+from app.tutor import dialog
+from app.tutor.store import (
+    add_task,
+    answer_practice,
+    check_answer,
+    finish,
+    hint,
+    history,
+    make_practice,
+    mark_confused,
+    recent_sessions,
+    session_of,
+    start_session,
+)
+from app.web.auth import current_account
+from app.web.deps import get_conn, template_globals
+
+templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
+router = APIRouter()
+
+
+def _child_or_404(conn: sqlite3.Connection, account: dict, child_id: int) -> sqlite3.Row:
+    if account["role"] == "child" and account["child_id"] != child_id:
+        raise HTTPException(status_code=404, detail="Такой карточки нет.")
+    child = conn.execute("SELECT * FROM child WHERE id = ?", (child_id,)).fetchone()
+    if child is None:
+        raise HTTPException(status_code=404, detail="Такой карточки нет.")
+    return child
+
+
+def _back_to_session(session_id: int) -> RedirectResponse:
+    return RedirectResponse(
+        f"{get_settings().base_path}/session/{session_id}", status_code=303
+    )
+
+
+@router.get("/child/{child_id}/ask")
+def ask_screen(
+    request: Request,
+    child_id: int,
+    account: dict = Depends(current_account),
+    conn: sqlite3.Connection = Depends(get_conn),
+):
+    child = _child_or_404(conn, account, child_id)
+    return templates.TemplateResponse(
+        request,
+        "tutor_ask.html",
+        {
+            "child": child,
+            "subjects": list_subjects(conn, child_id),
+            "sessions": recent_sessions(conn, child_id, limit=8),
+            "view_classes": view_classes(child),
+            "authenticated": True,
+            "is_parent": account["role"] == "parent",
+            "active_page": "ask",
+            **template_globals(),
+        },
+    )
+
+
+@router.post("/child/{child_id}/ask")
+def create_task(
+    child_id: int,
+    text: str = Form(...),
+    subject_id: int | None = Form(None),
+    account: dict = Depends(current_account),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    """Задача ребёнка. Ответ сюда не вводится: его знает не ребёнок, а учебник."""
+    _child_or_404(conn, account, child_id)
+    moment = now()
+    # Текущая глава отмеченного учебника — контекст для правила: ребёнок
+    # работает в той главе, которую проходят сейчас.
+    chapter = conn.execute(
+        "SELECT ch.id FROM chapter ch JOIN textbook b ON b.id = ch.textbook_id"
+        " WHERE ch.is_current = 1 AND b.subject_id = ? LIMIT 1",
+        (subject_id,),
+    ).fetchone() if subject_id else None
+
+    task_id = add_task(
+        conn,
+        child_id,
+        text,
+        moment,
+        subject_id=subject_id,
+        chapter_id=chapter["id"] if chapter else None,
+    )
+    session_id = start_session(conn, child_id, task_id, moment)
+    hint(conn, session_id, child_id, moment)
+    return _back_to_session(session_id)
+
+
+@router.get("/session/{session_id}")
+def session_screen(
+    request: Request,
+    session_id: int,
+    account: dict = Depends(current_account),
+    conn: sqlite3.Connection = Depends(get_conn),
+):
+    child_id = account["child_id"] if account["role"] == "child" else None
+    row = conn.execute("SELECT child_id FROM session WHERE id = ?", (session_id,)).fetchone()
+    if row is None or (child_id is not None and row["child_id"] != child_id):
+        raise HTTPException(status_code=404, detail="Такого разбора нет.")
+
+    session = session_of(conn, session_id, row["child_id"])
+    child = conn.execute("SELECT * FROM child WHERE id = ?", (row["child_id"],)).fetchone()
+    return templates.TemplateResponse(
+        request,
+        "tutor_session.html",
+        {
+            "child": child,
+            "session": session,
+            "messages": history(conn, session_id),
+            "stage_title": dialog.STAGE_TITLES[session["stage"]],
+            "last_stage": dialog.LAST_STAGE,
+            "practice": list(
+                conn.execute(
+                    "SELECT * FROM practice_item WHERE task_id = ? ORDER BY difficulty",
+                    (session["task_id"],),
+                )
+            ),
+            "view_classes": view_classes(child),
+            "authenticated": True,
+            "is_parent": account["role"] == "parent",
+            "active_page": "ask",
+            **template_globals(),
+        },
+    )
+
+
+def _session_owner(conn: sqlite3.Connection, session_id: int, account: dict) -> int:
+    row = conn.execute("SELECT child_id FROM session WHERE id = ?", (session_id,)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Такого разбора нет.")
+    if account["role"] == "child" and account["child_id"] != row["child_id"]:
+        raise HTTPException(status_code=404, detail="Такого разбора нет.")
+    return int(row["child_id"])
+
+
+@router.post("/session/{session_id}/hint")
+def next_hint(
+    session_id: int,
+    advance: bool = Form(False),
+    account: dict = Depends(current_account),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    hint(conn, session_id, _session_owner(conn, session_id, account), now(), advance=advance)
+    return _back_to_session(session_id)
+
+
+@router.post("/session/{session_id}/say")
+def say(
+    session_id: int,
+    note: str = Form(...),
+    account: dict = Depends(current_account),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    """Реплика ребёнка: «я не понял про знаменатель», «получилось 15?»."""
+    hint(conn, session_id, _session_owner(conn, session_id, account), now(), child_note=note)
+    return _back_to_session(session_id)
+
+
+@router.post("/session/{session_id}/answer")
+def submit_answer(
+    session_id: int,
+    given: str = Form(...),
+    account: dict = Depends(current_account),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    check_answer(conn, session_id, _session_owner(conn, session_id, account), given, now())
+    return _back_to_session(session_id)
+
+
+@router.post("/session/{session_id}/confused")
+def confused(
+    session_id: int,
+    account: dict = Depends(current_account),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    """«Непонятно» — счётчик для родителя и повод объяснить иначе."""
+    child_id = _session_owner(conn, session_id, account)
+    mark_confused(conn, session_id, child_id)
+    hint(
+        conn,
+        session_id,
+        child_id,
+        now(),
+        child_note="Мне непонятно. Объясни, пожалуйста, по-другому и проще.",
+    )
+    return _back_to_session(session_id)
+
+
+@router.post("/session/{session_id}/finish")
+def finish_session(
+    session_id: int,
+    outcome: str = Form("solved"),
+    account: dict = Depends(current_account),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    finish(conn, session_id, _session_owner(conn, session_id, account), outcome, now())
+    return _back_to_session(session_id)
+
+
+@router.post("/session/{session_id}/practice")
+def build_practice(
+    session_id: int,
+    account: dict = Depends(current_account),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    child_id = _session_owner(conn, session_id, account)
+    session = session_of(conn, session_id, child_id)
+    make_practice(conn, session["task_id"], now())
+    return _back_to_session(session_id)
+
+
+@router.post("/practice/{item_id}")
+def answer_one(
+    item_id: int,
+    given: str = Form(...),
+    session_id: int = Form(...),
+    account: dict = Depends(current_account),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    answer_practice(conn, item_id, _session_owner(conn, session_id, account), given)
+    return _back_to_session(session_id)

@@ -1,4 +1,8 @@
+import re
+import shutil
 import sqlite3
+from datetime import datetime
+from pathlib import Path
 
 from app.errors import Invalid, NotFound
 from app.validation import (
@@ -165,3 +169,155 @@ def get_current_chapter(
     return conn.execute(
         "SELECT * FROM chapter WHERE textbook_id = ? AND is_current = 1", (textbook_id,)
     ).fetchone()
+
+
+def import_outline(
+    conn: sqlite3.Connection, textbook_id: int, outline: list[tuple[str | None, str]]
+) -> int:
+    """Оглавление списком «номер, название». Возвращает число заведённых глав.
+
+    Отдельно от разбора PDF: у школьных учебников оглавление лежит в открытом
+    доступе, а сам файл — нет. Структура глав нужна и без текста: по ней
+    родитель отмечает, что проходят сейчас, а помощник понимает, какая тема
+    у ребёнка на этой неделе.
+
+    Повторный ввоз ничего не дублирует — главы сверяются по названию.
+    """
+    have = {row["title"] for row in list_chapters(conn, textbook_id)}
+    added = 0
+    with conn:
+        for number, title in outline:
+            clean = clean_text(title, field="Название главы", max_length=TITLE_MAX)
+            if clean in have:
+                continue
+            conn.execute(
+                "INSERT INTO chapter (textbook_id, number, title) VALUES (?, ?, ?)",
+                (
+                    textbook_id,
+                    clean_optional_text(number, field="Номер", max_length=CHAPTER_NUMBER_MAX),
+                    clean,
+                ),
+            )
+            added += 1
+    return added
+
+
+def attach_file(
+    conn: sqlite3.Connection,
+    textbook_id: int,
+    source: Path,
+    files_root: Path,
+    moment: datetime,
+) -> Path:
+    """Положить файл учебника на шару и запомнить путь.
+
+    Имя файла собирается из идентификатора, а не из присланного: имя из формы
+    приходит от браузера и может содержать что угодно, включая `../`. Сам файл
+    лежит на шаре (`TEACHER_FILES_ROOT`), а не в базе: PDF учебника — десятки
+    мегабайт, и SQLite для этого не место.
+    """
+    if not conn.execute("SELECT 1 FROM textbook WHERE id = ?", (textbook_id,)).fetchone():
+        raise NotFound("Такого учебника нет.")
+
+    target_dir = files_root / "textbooks"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / f"{textbook_id}-{moment.strftime('%Y%m%d-%H%M%S')}.pdf"
+    shutil.copyfile(source, target)
+
+    conn.execute(
+        "UPDATE textbook SET file_path = ?, parse_status = 'pending' WHERE id = ?",
+        (str(target), textbook_id),
+    )
+    conn.commit()
+    return target
+
+
+def parse_file(conn: sqlite3.Connection, textbook_id: int) -> int:
+    """Разобрать приложенный PDF на главы с текстом. Возвращает число глав.
+
+    Статус разбора хранится в `textbook.parse_status`, чтобы родитель на экране
+    видел разницу между «файла нет», «разбираем», «готово» и «не вышло»: скан
+    без текстового слоя выглядит для загрузки точно так же, как обычный PDF, и
+    без явного статуса выглядел бы как молча пустой учебник.
+    """
+    from app.textbooks.pdf import NoTextLayer, read_pages, split_into_chapters
+
+    book = conn.execute(
+        "SELECT file_path FROM textbook WHERE id = ?", (textbook_id,)
+    ).fetchone()
+    if book is None:
+        raise NotFound("Такого учебника нет.")
+    if not book["file_path"]:
+        raise Invalid("К учебнику не приложен файл.")
+
+    try:
+        pages = read_pages(Path(book["file_path"]))
+        pieces = split_into_chapters(pages)
+    except NoTextLayer:
+        conn.execute(
+            "UPDATE textbook SET parse_status = 'failed' WHERE id = ?", (textbook_id,)
+        )
+        conn.commit()
+        raise Invalid(
+            "В этом файле нет текстового слоя — это скан страниц. Разобрать его"
+            " можно будет распознаванием, когда оно появится."
+        ) from None
+
+    have = {row["title"]: row["id"] for row in list_chapters(conn, textbook_id)}
+    with conn:
+        for piece in pieces:
+            if piece.title in have:
+                # Глава уже заведена руками — дополняем её текстом, а не плодим двойник.
+                conn.execute(
+                    "UPDATE chapter SET text = ?, page_from = ?, page_to = ? WHERE id = ?",
+                    (piece.text, piece.page_from, piece.page_to, have[piece.title]),
+                )
+                continue
+            conn.execute(
+                "INSERT INTO chapter (textbook_id, number, title, text, page_from, page_to)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    textbook_id,
+                    piece.number,
+                    piece.title[:TITLE_MAX],
+                    piece.text,
+                    piece.page_from,
+                    piece.page_to,
+                ),
+            )
+        conn.execute(
+            "UPDATE textbook SET parse_status = 'done', page_count = ? WHERE id = ?",
+            (len(pages), textbook_id),
+        )
+    return len(pieces)
+
+
+def search_chapters(
+    conn: sqlite3.Connection, child_id: int, query: str, limit: int = 10
+) -> list[sqlite3.Row]:
+    """Поиск по учебникам этого ребёнка. Чужие книги не ищутся вовсе.
+
+    Запрос очищается до слов: FTS5 понимает свой синтаксис, и `"` или `*` из
+    детского ввода превращают поиск в синтаксическую ошибку. Слова
+    склеиваются через OR — школьник ищет «периметр прямоугольника», а глава
+    называется «Площадь прямоугольника».
+    """
+    words = [word for word in re.split(r"[^\w-]+", query, flags=re.UNICODE) if len(word) > 2]
+    if not words:
+        return []
+    expression = " OR ".join(f'"{word}"' for word in words)
+
+    return list(
+        conn.execute(
+            "SELECT ch.id, ch.title, ch.number, ch.textbook_id, b.title AS textbook_title,"
+            " s.name AS subject_name,"
+            " snippet(chapter_fts, 1, '[', ']', '…', 18) AS excerpt"
+            " FROM chapter_fts"
+            " JOIN chapter ch ON ch.id = chapter_fts.rowid"
+            " JOIN textbook b ON b.id = ch.textbook_id"
+            " JOIN subject s ON s.id = b.subject_id"
+            " WHERE chapter_fts MATCH ? AND s.child_id = ?"
+            " ORDER BY rank LIMIT ?",
+            (expression, child_id, limit),
+        )
+    )

@@ -11,7 +11,12 @@ from app.config import get_settings
 from app.errors import Invalid
 from app.profile.store import list_children, list_subjects, view_classes
 from app.schedule.store import WEEKDAY_NAMES, day_schedule, monday_of, week_schedule
-from app.textbooks.store import get_current_chapter, list_chapters, list_textbooks
+from app.textbooks.store import (
+    get_current_chapter,
+    list_chapters,
+    list_textbooks,
+    search_chapters,
+)
 from app.web.auth import current_account
 from app.web.deps import get_conn, template_globals
 
@@ -58,6 +63,36 @@ def _visible_child(
     if child is None:
         raise HTTPException(status_code=404, detail="Такой карточки нет.")
     return child
+
+
+@router.get("/child/{child_id}/search")
+def search_screen(
+    request: Request,
+    child_id: int,
+    q: str = "",
+    account: dict = Depends(current_account),
+    conn: sqlite3.Connection = Depends(get_conn),
+):
+    """«Где это объясняется» — полнотекстовый поиск по своим учебникам.
+
+    Ищет только по книгам этого ребёнка: чужие учебники не его дело, а
+    пятикласснику незачем видеть букварь младшего.
+    """
+    child = _visible_child(conn, account, child_id)
+    return templates.TemplateResponse(
+        request,
+        "child_search.html",
+        {
+            "child": child,
+            "query": q,
+            "found": search_chapters(conn, child_id, q) if q.strip() else [],
+            "view_classes": view_classes(child),
+            "authenticated": True,
+            "is_parent": account["role"] == "parent",
+            "active_page": "child",
+            **template_globals(),
+        },
+    )
 
 
 @router.get("/child/{child_id}/schedule")

@@ -1,0 +1,239 @@
+"""Разбор задачи: лестница подсказок и страж, не дающий ответу утечь."""
+
+from datetime import UTC, date, datetime
+
+import pytest
+
+from app.errors import NotFound
+from app.llm import LLMUnavailable, Reply
+from app.tutor import dialog, guard
+from app.tutor.store import (
+    add_task,
+    answer_practice,
+    check_answer,
+    due_topics,
+    hint,
+    history,
+    make_practice,
+    start_session,
+    update_mastery,
+)
+
+NOW = datetime(2026, 9, 6, 18, 0, tzinfo=UTC)
+TODAY = date(2026, 9, 6)
+
+
+@pytest.fixture
+def spy(monkeypatch):
+    """Подменяет модель: быстрый набор не ходит в сеть.
+
+    Заодно запоминает, что именно уехало в контекст, — на этом держится
+    главная проверка: эталонный ответ модели не показывают вовсе.
+    """
+    calls = []
+
+    def fake_ask(conn, role, messages, **kwargs):
+        calls.append({"role": role, "messages": messages})
+        return Reply(
+            text=calls[-1].get("reply", "Что известно в задаче? Назови это своими словами."),
+            model="gemma4:12b",
+            tokens_in=10,
+            tokens_out=20,
+            cost=0.0,
+        )
+
+    monkeypatch.setattr("app.tutor.store.ask", fake_ask)
+    return calls
+
+
+@pytest.fixture
+def lesson(client, conn_factory, accounts):
+    """Задача с известным эталоном и начатый разбор у ребёнка #1."""
+    with conn_factory() as conn:
+        task_id = add_task(conn, 1, "Найди 3/4 от 20 яблок", NOW, answer="15")
+        session_id = start_session(conn, 1, task_id, NOW)
+        yield {"conn": conn, "task": task_id, "session": session_id}
+
+
+def test_answer_never_reaches_the_model(lesson, spy):
+    """Главная защита: эталон не кладётся в контекст, значит и утечь ему неоткуда."""
+    hint(lesson["conn"], lesson["session"], 1, NOW)
+
+    sent = " ".join(
+        message["content"] for call in spy for message in call["messages"]
+    )
+    assert "15" not in sent, "эталонный ответ уехал в модель"
+    assert "3/4 от 20" in sent, "а условие задачи, наоборот, нужно"
+
+
+def test_hint_advances_the_ladder_only_when_asked(lesson, spy):
+    conn, session = lesson["conn"], lesson["session"]
+
+    hint(conn, session, 1, NOW)
+    hint(conn, session, 1, NOW)
+    assert conn.execute("SELECT stage FROM session WHERE id = ?", (session,)).fetchone()[0] == 1
+
+    hint(conn, session, 1, NOW, advance=True)
+    assert conn.execute("SELECT stage FROM session WHERE id = ?", (session,)).fetchone()[0] == 2
+
+
+def test_ladder_stops_at_the_last_stage(lesson, spy):
+    conn, session = lesson["conn"], lesson["session"]
+    for _ in range(9):
+        hint(conn, session, 1, NOW, advance=True)
+
+    assert conn.execute("SELECT stage FROM session WHERE id = ?", (session,)).fetchone()[0] == dialog.LAST_STAGE
+
+
+def test_reply_with_the_answer_is_replaced(lesson, monkeypatch):
+    """Второй замок: модель угадала ответ сама — на экран он не попадёт."""
+    monkeypatch.setattr(
+        "app.tutor.store.ask",
+        lambda *a, **k: Reply("Считаем: получается 15 яблок.", "gemma4:12b", 5, 5, 0.0),
+    )
+
+    turn = hint(lesson["conn"], lesson["session"], 1, NOW)
+
+    assert turn.verdict == "redacted"
+    assert "15" not in turn.text
+    stored = history(lesson["conn"], lesson["session"])[-1]
+    assert stored["guard_verdict"] == "redacted", "вердикт виден родителю"
+
+
+def test_model_failure_is_not_a_crash(lesson, monkeypatch):
+    """Ollama лежит — разбор остаётся на экране, ребёнок видит человеческий текст."""
+    def broken(*args, **kwargs):
+        raise LLMUnavailable("помощник сейчас не отвечает")
+
+    monkeypatch.setattr("app.tutor.store.ask", broken)
+
+    turn = hint(lesson["conn"], lesson["session"], 1, NOW)
+
+    assert turn.verdict == "error"
+    assert "не отвечает" in turn.text
+
+
+def test_child_cannot_open_someone_elses_session(lesson, conn_factory):
+    with pytest.raises(NotFound):
+        hint(lesson["conn"], lesson["session"], 999, NOW)
+
+
+def test_answer_is_checked_locally_without_the_model(lesson):
+    conn, session = lesson["conn"], lesson["session"]
+
+    assert check_answer(conn, session, 1, "15", NOW) is True
+    assert conn.execute("SELECT outcome FROM session WHERE id = ?", (session,)).fetchone()[0] == "solved"
+
+
+def test_wrong_answer_does_not_end_the_session(lesson):
+    conn, session = lesson["conn"], lesson["session"]
+
+    assert check_answer(conn, session, 1, "12", NOW) is False
+    assert conn.execute("SELECT ended_at FROM session WHERE id = ?", (session,)).fetchone()[0] is None
+
+
+def test_decimal_comma_and_dot_are_the_same_answer(client, conn_factory, accounts):
+    with conn_factory() as conn:
+        task_id = add_task(conn, 1, "Сколько будет 3 : 2?", NOW, answer="1.5")
+        session_id = start_session(conn, 1, task_id, NOW)
+
+        assert check_answer(conn, session_id, 1, "1,5", NOW) is True
+
+
+def test_practice_is_parsed_from_json_with_chatter_around_it(lesson, monkeypatch):
+    """Модель охотно добавляет «Вот задания:» и ```json — разбор это переживает."""
+    monkeypatch.setattr(
+        "app.tutor.store.ask",
+        lambda *a, **k: Reply(
+            'Вот задания:\n```json\n[{"statement": "Найди 2/5 от 30", "answer": "12",'
+            ' "difficulty": 1}]\n```\nУдачи!',
+            "gemma4:12b", 5, 5, 0.0,
+        ),
+    )
+
+    items = make_practice(lesson["conn"], lesson["task"], NOW)
+
+    assert [item["statement"] for item in items] == ["Найди 2/5 от 30"]
+    assert items[0]["answer"] == "12"
+
+
+def test_practice_answers_are_checked(lesson, monkeypatch):
+    monkeypatch.setattr(
+        "app.tutor.store.ask",
+        lambda *a, **k: Reply('[{"statement": "2/5 от 30", "answer": "12"}]', "m", 1, 1, 0.0),
+    )
+    [item] = make_practice(lesson["conn"], lesson["task"], NOW)
+
+    assert answer_practice(lesson["conn"], item["id"], 1, "12") is True
+    assert answer_practice(lesson["conn"], item["id"], 1, "9") is False
+
+
+def test_practice_is_not_regenerated_twice(lesson, monkeypatch):
+    """Второй заход не тратит модель заново: задания уже составлены."""
+    calls = []
+
+    def counting(*args, **kwargs):
+        calls.append(1)
+        return Reply('[{"statement": "2/5 от 30", "answer": "12"}]', "m", 1, 1, 0.0)
+
+    monkeypatch.setattr("app.tutor.store.ask", counting)
+    make_practice(lesson["conn"], lesson["task"], NOW)
+    make_practice(lesson["conn"], lesson["task"], NOW)
+
+    assert len(calls) == 1
+
+
+def test_mistake_moves_the_topic_closer_but_does_not_reset_it(client, conn_factory, accounts):
+    """Ошибка не обнуляет прогресс — иначе один промах стирает месяц работы."""
+    from app.profile.store import add_subject
+
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Математика", 2026)
+        topic = conn.execute(
+            "INSERT INTO topic (subject_id, name) VALUES (?, 'Дроби') RETURNING id", (subject,)
+        ).fetchone()[0]
+        conn.commit()
+
+        for _ in range(3):
+            update_mastery(conn, 1, topic, correct=True, today=TODAY)
+        assert conn.execute("SELECT level FROM mastery").fetchone()[0] == "known"
+
+        update_mastery(conn, 1, topic, correct=False, today=TODAY)
+        row = conn.execute("SELECT level, streak FROM mastery").fetchone()
+
+    assert row["streak"] == 2, "серия откатилась на шаг, а не в ноль"
+    assert row["level"] == "shaky"
+
+
+def test_due_topics_are_the_ones_to_repeat_today(client, conn_factory, accounts):
+    from app.profile.store import add_subject
+
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Математика", 2026)
+        topic = conn.execute(
+            "INSERT INTO topic (subject_id, name) VALUES (?, 'Дроби') RETURNING id", (subject,)
+        ).fetchone()[0]
+        conn.commit()
+        update_mastery(conn, 1, topic, correct=False, today=date(2026, 9, 1))
+
+        assert [row["topic_name"] for row in due_topics(conn, 1, TODAY)] == ["Дроби"]
+        assert due_topics(conn, 1, date(2026, 8, 30)) == []
+
+
+# --- страж отдельно, без базы ---
+
+@pytest.mark.parametrize(
+    ("reply", "answer", "leaks"),
+    [
+        ("Получается 15 яблок", "15", True),
+        ("В задаче 20 яблок, подумай о четвертях", "15", False),
+        ("Раздели 150 на 10", "15", False),
+        ("Это 1,5 метра", "1.5", True),
+        ("Здесь подлежащее — главное слово", "подлежащее", True),
+        ("Ищи главное слово в предложении", "подлежащее", False),
+        ("Ответ: 42", None, True),
+        ("А что если посчитать по частям?", None, False),
+    ],
+)
+def test_guard_catches_the_answer_and_lets_hints_through(reply, answer, leaks):
+    assert guard.leaks_answer(reply, answer) is leaks

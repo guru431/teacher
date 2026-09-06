@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% block title %}Спросить помощника{% endblock %}
+{% block content %}
+<section class="profile-hero">
+  <div class="profile-avatar tone-{{ child['id'] % 4 }}" aria-hidden="true">{{ child['name'][:1] }}</div>
+  <div class="profile-copy">
+    <p class="section-kicker">Помощник по урокам</p>
+    <h1>Что не получается?</h1>
+    <p class="muted">Напиши задачу — разберём вместе. Ответ я не скажу: до него ты дойдёшь сам.</p>
+  </div>
+</section>
+
+<section class="section-block" aria-labelledby="ask-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Новая задача</p>
+      <h2 id="ask-title">Расскажи задачу</h2>
+    </div>
+  </div>
+
+  <form class="compact-form ask-form" method="post" action="{{ base }}/child/{{ child['id'] }}/ask">
+    <label class="field field-wide">
+      <span class="field-label">Условие задачи</span>
+      <textarea name="text" rows="4" maxlength="2000" required
+                placeholder="Например: В корзине 20 яблок. Нужно найти 3/4 от них."></textarea>
+    </label>
+    {% if subjects %}
+    <label class="field">
+      <span class="field-label">Предмет <small>чтобы взять правило из нужного учебника</small></span>
+      <select name="subject_id">
+        <option value="">Не выбран</option>
+        {% for subject in subjects %}<option value="{{ subject['id'] }}">{{ subject['name'] }}</option>{% endfor %}
+      </select>
+    </label>
+    {% endif %}
+    <button class="button button-primary" type="submit">Разобрать задачу</button>
+  </form>
+  <p class="muted">Помощник думает несколько секунд — это нормально, он считает на домашнем сервере.</p>
+</section>
+
+{% if sessions %}
+<section class="section-block" aria-labelledby="past-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">История</p>
+      <h2 id="past-title">Что уже разбирали</h2>
+    </div>
+  </div>
+  <ul class="session-list">
+    {% for row in sessions %}
+    <li>
+      <a class="session-link" href="{{ base }}/session/{{ row['id'] }}">
+        <span class="session-text">{{ row['task_text'][:120] }}</span>
+        <span class="session-meta">
+          {% if row['outcome'] == 'solved' %}<span class="badge-ok">решено</span>
+          {% elif row['outcome'] == 'gave_up' %}<span class="badge-soft">отложено</span>
+          {% else %}<span class="badge-soft">в работе</span>{% endif %}
+          <small>{{ row['turns'] }} реплик</small>
+        </span>
+      </a>
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+<a class="back-link" href="{{ base }}/child/{{ child['id'] }}"><span aria-hidden="true">←</span> К карточке</a>
+{% endblock %}

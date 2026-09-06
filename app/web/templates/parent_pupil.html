@@ -1,0 +1,364 @@
+{% extends "base.html" %}
+{% block title %}{{ child['name'] }} · Настройка{% endblock %}
+{% block content %}
+<section class="profile-hero">
+  <div class="profile-avatar tone-{{ child['id'] % 4 }}" aria-hidden="true">{{ child['name'][:1] }}</div>
+  <div class="profile-copy">
+    <p class="section-kicker">Настройка ученика</p>
+    <h1>{{ child['name'] }}</h1>
+    <span class="grade-pill"><span aria-hidden="true">★</span> {{ child['grade'] }} класс</span>
+  </div>
+  <div class="button-row">
+    <a class="button button-soft button-tiny" href="{{ base }}/child/{{ child['id'] }}">Карточка</a>
+    <a class="button button-soft button-tiny" href="{{ base }}/child/{{ child['id'] }}/schedule">Расписание</a>
+    <a class="button button-soft button-tiny" href="{{ base }}/parent/progress/{{ child['id'] }}">Успехи</a>
+  </div>
+</section>
+
+{# Предметы этого ученика с их учебниками и главами — деревом. Общего списка
+   «все предметы всех детей» больше нет: у детей с разницей в четыре года не
+   пересекается ничего, а выбор ребёнка в выпадающем списке при каждой правке
+   был работой, которую интерфейс придумал себе сам. #}
+<section class="section-block" aria-labelledby="subjects-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Учёба</p>
+      <h2 id="subjects-title">Предметы, учебники и главы</h2>
+    </div>
+    <span class="count-badge">{{ subjects|length }}</span>
+  </div>
+
+  {% for entry in subjects %}
+  {% set subject = entry['row'] %}
+  <article class="subject-card subject-tone-{{ loop.index0 % 5 }}">
+    <header class="subject-card-header">
+      <span class="subject-icon" aria-hidden="true">{{ subject['name'][:1] }}</span>
+      <div>
+        <p>{{ subject['teacher_name'] or 'учитель не указан' }} · {{ subject['year'] }}/{{ (subject['year'] + 1) % 100 }}</p>
+        <h3>{{ subject['name'] }}</h3>
+      </div>
+    </header>
+
+    {% for book in entry['textbooks'] %}
+    {% set textbook = book['row'] %}
+    <div class="book-block">
+      <div class="book-head">
+        <div>
+          <strong>{{ textbook['title'] }}</strong>
+          {% if textbook['authors'] %}<small>{{ textbook['authors'] }}</small>{% endif %}
+        </div>
+        <span class="badge-soft">
+          {% if textbook['parse_status'] == 'done' %}разобран, {{ textbook['page_count'] or '?' }} с.
+          {% elif textbook['parse_status'] == 'failed' %}скан без текста
+          {% elif textbook['file_path'] %}файл приложен
+          {% else %}только описание{% endif %}
+        </span>
+      </div>
+
+      {% if book['chapters'] %}
+      <ul class="chapter-list">
+        {% for chapter in book['chapters'] %}
+        <li class="{% if chapter['is_current'] %}is-current{% endif %}">
+          {% if chapter['number'] %}<span class="chapter-no">{{ chapter['number'] }}</span>{% endif %}
+          {{ chapter['title'] }}
+          {% if chapter['text'] %}<small class="muted">с текстом</small>{% endif %}
+          {% if chapter['is_current'] %}<span class="badge-ok">проходим сейчас</span>{% endif %}
+          <a class="link-quiet" href="{{ base }}/parent/delete/chapter/{{ chapter['id'] }}">убрать</a>
+        </li>
+        {% endfor %}
+      </ul>
+      {% else %}
+      <p class="muted">Глав пока нет — вставьте оглавление или приложите PDF.</p>
+      {% endif %}
+
+      <div class="setup-grid">
+        <details class="setup-card">
+          <summary>
+            <span class="setup-number setup-blue">≡</span>
+            <span><strong>Оглавление</strong><small>Строка на главу</small></span>
+            <span class="summary-arrow" aria-hidden="true">⌄</span>
+          </summary>
+          {# PDF школьных учебников в открытом доступе нет, а оглавление есть
+             всегда — хоть с задней обложки, хоть из интернета. #}
+          <form class="compact-form" method="post" action="{{ base }}/parent/textbooks/{{ textbook['id'] }}/outline">
+            <input type="hidden" name="child_id" value="{{ child['id'] }}">
+            <label class="field field-wide">
+              <span class="field-label">Оглавление <small>«12. Название» или просто название</small></span>
+              <textarea name="outline" rows="6" placeholder="1. Натуральные числа и нуль&#10;2. Цифры и числа" required></textarea>
+            </label>
+            <button class="button button-soft" type="submit">Завести главы</button>
+          </form>
+        </details>
+
+        <details class="setup-card">
+          <summary>
+            <span class="setup-number setup-yellow">↥</span>
+            <span><strong>Файл учебника</strong><small>PDF с текстовым слоем</small></span>
+            <span class="summary-arrow" aria-hidden="true">⌄</span>
+          </summary>
+          <form class="compact-form" method="post" enctype="multipart/form-data"
+                action="{{ base }}/parent/textbooks/{{ textbook['id'] }}/file">
+            <input type="hidden" name="child_id" value="{{ child['id'] }}">
+            <label class="field field-wide">
+              <span class="field-label">PDF <small>разберётся на главы с текстом</small></span>
+              <input name="file" type="file" accept="application/pdf" required>
+            </label>
+            <button class="button button-soft" type="submit">Загрузить и разобрать</button>
+          </form>
+          <p class="muted">Скан без текстового слоя разобрать нельзя — понадобится распознавание.</p>
+        </details>
+
+        <details class="setup-card">
+          <summary>
+            <span class="setup-number setup-coral">+</span>
+            <span><strong>Глава вручную</strong><small>Если оглавления нет</small></span>
+            <span class="summary-arrow" aria-hidden="true">⌄</span>
+          </summary>
+          <form class="compact-form" method="post" action="{{ base }}/parent/chapters">
+            <input type="hidden" name="textbook_id" value="{{ textbook['id'] }}">
+            <input type="hidden" name="child_id" value="{{ child['id'] }}">
+            <label class="field field-small">
+              <span class="field-label">Номер <small>необязательно</small></span>
+              <input name="number" maxlength="30" placeholder="§ 12">
+            </label>
+            <label class="field">
+              <span class="field-label">Название главы</span>
+              <input name="title" maxlength="200" required>
+            </label>
+            <button class="button button-soft" type="submit">Добавить главу</button>
+          </form>
+        </details>
+
+        <details class="setup-card">
+          <summary>
+            <span class="setup-number">✎</span>
+            <span><strong>Правка учебника</strong><small>Название, авторы, редакция</small></span>
+            <span class="summary-arrow" aria-hidden="true">⌄</span>
+          </summary>
+          <form class="compact-form" method="post" action="{{ base }}/parent/textbooks/edit">
+            <input type="hidden" name="textbook_id" value="{{ textbook['id'] }}">
+            <input type="hidden" name="child_id" value="{{ child['id'] }}">
+            <label class="field">
+              <span class="field-label">Название</span>
+              <input name="title" maxlength="200" value="{{ textbook['title'] }}" required>
+            </label>
+            <label class="field">
+              <span class="field-label">Авторы</span>
+              <input name="authors" maxlength="200" value="{{ textbook['authors'] or '' }}">
+            </label>
+            <label class="field">
+              <span class="field-label">Редакция</span>
+              <input name="edition" maxlength="100" value="{{ textbook['edition'] or '' }}">
+            </label>
+            <label class="field field-small">
+              <span class="field-label">Год</span>
+              <input name="year" type="number" min="1900" max="2100" value="{{ textbook['year'] or '' }}">
+            </label>
+            <button class="button button-soft" type="submit">Сохранить</button>
+            <a class="link-quiet" href="{{ base }}/parent/delete/textbook/{{ textbook['id'] }}">Удалить учебник</a>
+          </form>
+        </details>
+      </div>
+    </div>
+    {% endfor %}
+
+    <details class="setup-card">
+      <summary>
+        <span class="setup-number setup-mint">+</span>
+        <span><strong>Учебник по предмету</strong><small>Название и авторы</small></span>
+        <span class="summary-arrow" aria-hidden="true">⌄</span>
+      </summary>
+      <form class="compact-form" method="post" action="{{ base }}/parent/textbooks">
+        <input type="hidden" name="subject_id" value="{{ subject['id'] }}">
+        <input type="hidden" name="child_id" value="{{ child['id'] }}">
+        <label class="field">
+          <span class="field-label">Название</span>
+          <input name="title" maxlength="200" placeholder="Математика. 5 класс. Часть 1" required>
+        </label>
+        <label class="field">
+          <span class="field-label">Авторы <small>необязательно</small></span>
+          <input name="authors" maxlength="200">
+        </label>
+        <label class="field">
+          <span class="field-label">Редакция <small>необязательно</small></span>
+          <input name="edition" maxlength="100" placeholder="Базовый уровень">
+        </label>
+        <button class="button button-soft" type="submit">Добавить учебник</button>
+      </form>
+    </details>
+
+    <details class="setup-card">
+      <summary>
+        <span class="setup-number">✎</span>
+        <span><strong>Правка предмета</strong><small>Название, учитель, год</small></span>
+        <span class="summary-arrow" aria-hidden="true">⌄</span>
+      </summary>
+      <form class="compact-form" method="post" action="{{ base }}/parent/subjects/edit">
+        <input type="hidden" name="subject_id" value="{{ subject['id'] }}">
+        <input type="hidden" name="child_id" value="{{ child['id'] }}">
+        <label class="field">
+          <span class="field-label">Название</span>
+          <input name="name" maxlength="100" value="{{ subject['name'] }}" required>
+        </label>
+        <label class="field field-small">
+          <span class="field-label">Учебный год</span>
+          <input name="year" type="number" min="2020" max="2100" value="{{ subject['year'] }}" required>
+        </label>
+        <label class="field">
+          <span class="field-label">Учитель</span>
+          <select name="teacher_id">
+            <option value="">Не указан</option>
+            {% for teacher in teachers %}
+            <option value="{{ teacher['id'] }}"{% if teacher['id'] == subject['teacher_id'] %} selected{% endif %}>{{ teacher['full_name'] }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <button class="button button-soft" type="submit">Сохранить</button>
+        <a class="link-quiet" href="{{ base }}/parent/delete/subject/{{ subject['id'] }}">Удалить предмет</a>
+      </form>
+    </details>
+  </article>
+  {% endfor %}
+
+  <details class="setup-card"{% if not subjects %} open{% endif %}>
+    <summary>
+      <span class="setup-number">+</span>
+      <span><strong>Новый предмет</strong><small>У {{ child['name'] }}</small></span>
+      <span class="summary-arrow" aria-hidden="true">⌄</span>
+    </summary>
+    <form class="compact-form" method="post" action="{{ base }}/parent/subjects">
+      <input type="hidden" name="child_id" value="{{ child['id'] }}">
+      <label class="field">
+        <span class="field-label">Название предмета</span>
+        <input name="name" maxlength="100" placeholder="Математика" required>
+      </label>
+      <label class="field field-small">
+        <span class="field-label">Учебный год</span>
+        <input name="year" type="number" min="2020" max="2100" value="{{ school_year }}" required>
+      </label>
+      <label class="field">
+        <span class="field-label">Учитель <small>можно вписать имя</small></span>
+        <input name="teacher_name" maxlength="160" placeholder="Иванова Мария Петровна">
+      </label>
+      <button class="button button-primary" type="submit">Добавить предмет</button>
+    </form>
+  </details>
+</section>
+
+<section class="section-block" aria-labelledby="access-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Доступ и вид</p>
+      <h2 id="access-title">Вход и экран</h2>
+    </div>
+  </div>
+
+  <div class="setup-grid">
+    {% if login_row %}
+    <details class="setup-card">
+      <summary>
+        <span class="setup-number setup-pink">⌨</span>
+        <span><strong>{{ login_row['login'] }}</strong><small>Логин и пароль ученика</small></span>
+        <span class="summary-arrow" aria-hidden="true">⌄</span>
+      </summary>
+      <form class="compact-form" method="post" action="{{ base }}/parent/accounts/login">
+        <input type="hidden" name="account_id" value="{{ login_row['id'] }}">
+        <input type="hidden" name="child_id" value="{{ child['id'] }}">
+        <label class="field">
+          <span class="field-label">Логин</span>
+          <input name="login" autocomplete="off" maxlength="64" value="{{ login_row['login'] }}" required>
+        </label>
+        <button class="button button-soft" type="submit">Сохранить логин</button>
+      </form>
+      <form class="compact-form" method="post" action="{{ base }}/parent/accounts/password">
+        <input type="hidden" name="account_id" value="{{ login_row['id'] }}">
+        <input type="hidden" name="child_id" value="{{ child['id'] }}">
+        <label class="field">
+          <span class="field-label">Новый пароль <small>от 4 знаков</small></span>
+          <input name="password" type="password" autocomplete="new-password" required>
+        </label>
+        <button class="button button-soft" type="submit">Сменить пароль</button>
+      </form>
+      <form class="compact-form" method="post" action="{{ base }}/parent/accounts/end-sessions">
+        <input type="hidden" name="account_id" value="{{ login_row['id'] }}">
+        <input type="hidden" name="child_id" value="{{ child['id'] }}">
+        <button class="button button-soft" type="submit">Выйти на всех устройствах</button>
+      </form>
+    </details>
+    {% else %}
+    <details class="setup-card" open>
+      <summary>
+        <span class="setup-number setup-pink">+</span>
+        <span><strong>Входа пока нет</strong><small>Ученик не может войти сам</small></span>
+        <span class="summary-arrow" aria-hidden="true">⌄</span>
+      </summary>
+      <form class="compact-form" method="post" action="{{ base }}/parent/accounts">
+        <input type="hidden" name="role" value="child">
+        <input type="hidden" name="child_id" value="{{ child['id'] }}">
+        <label class="field">
+          <span class="field-label">Логин</span>
+          <input name="login" autocomplete="off" maxlength="64" required>
+        </label>
+        <label class="field">
+          <span class="field-label">Пароль</span>
+          <input name="password" type="password" autocomplete="new-password" required>
+        </label>
+        <button class="button button-primary" type="submit">Завести вход</button>
+      </form>
+    </details>
+    {% endif %}
+
+    <details class="setup-card">
+      <summary>
+        <span class="setup-number setup-blue">◐</span>
+        <span><strong>Вид экрана</strong><small>Возраст и доступность</small></span>
+        <span class="summary-arrow" aria-hidden="true">⌄</span>
+      </summary>
+      <form class="compact-form" method="post" action="{{ base }}/parent/children/view">
+        <input type="hidden" name="child_id" value="{{ child['id'] }}">
+        <label class="field field-small">
+          <span class="field-label">Профиль</span>
+          <select name="ui_profile">
+            {% for value, label in [('auto', 'по классу'), ('junior', 'младший'), ('senior', 'старший')] %}
+            <option value="{{ value }}"{% if child['ui_profile'] == value %} selected{% endif %}>{{ label }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <label class="field field-small">
+          <span class="field-label">Текст</span>
+          <select name="text_scale">
+            <option value="normal"{% if child['text_scale'] == 'normal' %} selected{% endif %}>обычный</option>
+            <option value="large"{% if child['text_scale'] == 'large' %} selected{% endif %}>крупный</option>
+          </select>
+        </label>
+        <label class="field-check"><input type="checkbox" name="high_contrast" value="true"{% if child['high_contrast'] %} checked{% endif %}> Высокий контраст</label>
+        <label class="field-check"><input type="checkbox" name="reduce_motion" value="true"{% if child['reduce_motion'] %} checked{% endif %}> Меньше движения</label>
+        <button class="button button-soft" type="submit">Сохранить</button>
+      </form>
+    </details>
+
+    <details class="setup-card">
+      <summary>
+        <span class="setup-number">✎</span>
+        <span><strong>Имя и класс</strong><small>Правка ученика</small></span>
+        <span class="summary-arrow" aria-hidden="true">⌄</span>
+      </summary>
+      <form class="compact-form" method="post" action="{{ base }}/parent/children/edit">
+        <input type="hidden" name="child_id" value="{{ child['id'] }}">
+        <label class="field">
+          <span class="field-label">Имя</span>
+          <input name="name" maxlength="80" value="{{ child['name'] }}" required>
+        </label>
+        <label class="field field-small">
+          <span class="field-label">Класс</span>
+          <input name="grade" type="number" min="1" max="11" value="{{ child['grade'] }}" required>
+        </label>
+        <button class="button button-soft" type="submit">Сохранить</button>
+        <a class="link-quiet" href="{{ base }}/parent/delete/child/{{ child['id'] }}">Удалить ученика</a>
+      </form>
+    </details>
+  </div>
+</section>
+
+<a class="back-link" href="{{ base }}/parent/children"><span aria-hidden="true">←</span> Ко всей семье</a>
+{% endblock %}

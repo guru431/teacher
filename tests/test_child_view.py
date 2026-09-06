@@ -66,7 +66,8 @@ def test_settings_survive_and_are_shown_to_parent(client, parent_login):
         data={"child_id": "1", "ui_profile": "junior", "high_contrast": "true"},
     )
 
-    page = client.get("/parent/children")
+    # Настройки ученика живут на его собственном экране, а не в общем списке.
+    page = client.get("/parent/child/1")
 
-    assert "начальная школа" in page.text
-    assert "больше контраста" in page.text
+    assert 'value="junior" selected' in page.text
+    assert 'name="high_contrast" value="true" checked' in page.text

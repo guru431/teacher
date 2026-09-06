@@ -14,7 +14,7 @@ from app.config import get_settings
 from app.db import connect, migrate
 from app.errors import Conflict, Invalid, NotFound, translate_integrity_error
 from app.health import backup_state, readiness_problems
-from app.web import auth, routes_child, routes_parent
+from app.web import auth, routes_child, routes_parent, routes_tutor
 from app.web.deps import MIGRATIONS, template_globals
 
 STATIC_DIR = Path(__file__).parent / "web" / "static"
@@ -112,6 +112,7 @@ def create_app() -> FastAPI:
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
     app.include_router(auth.router)
     app.include_router(routes_parent.router)
+    app.include_router(routes_tutor.router)
     app.include_router(routes_child.router)
 
     @app.exception_handler(StarletteHTTPException)

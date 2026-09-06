@@ -12,6 +12,8 @@ dependencies = [
     "jinja2>=3.1",
     "python-multipart>=0.0.20",
     "itsdangerous>=2.2",
+    # Разбор PDF учебников на главы: чистый Python, без системных библиотек.
+    "pypdf>=5.1",
 ]
 
 [project.optional-dependencies]

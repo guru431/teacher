@@ -1,0 +1,98 @@
+{% extends "base.html" %}
+{% block title %}{{ child['name'] }} · Успехи{% endblock %}
+{% block content %}
+<section class="parent-hero">
+  <div>
+    <div class="eyebrow"><span aria-hidden="true">✦</span> Родительский раздел</div>
+    <h1>{{ child['name'] }}: что происходит</h1>
+    <p>Что спрашивал, где буксует и сколько раз страж не дал выдать готовый ответ.</p>
+  </div>
+  <div class="parent-stats" aria-label="Сводка">
+    <div><strong>{{ totals['sessions'] or 0 }}</strong><span>разборов</span></div>
+    <div><strong>{{ totals['solved'] or 0 }}</strong><span>решено самим</span></div>
+    <div><strong>{{ totals['confusions'] or 0 }}</strong><span>«непонятно»</span></div>
+  </div>
+</section>
+
+{# Обещание «помощник не выдаёт ответ» — не теорема, а измеряемое свойство.
+   Родитель должен видеть цифру, а не верить на слово. #}
+<section class="section-block" aria-labelledby="guard-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Качество</p>
+      <h2 id="guard-title">Страж и модель</h2>
+    </div>
+  </div>
+  <div class="parent-stats">
+    <div><strong>{{ guard['replies'] or 0 }}</strong><span>подсказок</span></div>
+    <div><strong>{{ guard['redacted'] or 0 }}</strong><span>убрано стражем</span></div>
+    <div><strong>{{ guard['errors'] or 0 }}</strong><span>модель молчала</span></div>
+  </div>
+  <p class="muted">
+    Вызовов модели: {{ usage['calls'] }}, токенов: {{ usage['tokens'] }},
+    израсходовано ${{ '%.4f'|format(usage['cost']) }} — диалог идёт на домашнем сервере, поэтому ноль.
+  </p>
+</section>
+
+<section class="section-block" aria-labelledby="shaky-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Темы</p>
+      <h2 id="shaky-title">Где буксует</h2>
+    </div>
+  </div>
+  {% if shaky %}
+  <div class="table-scroll">
+    <table class="grid-table">
+      <thead><tr><th scope="col">Тема</th><th scope="col">Предмет</th><th scope="col">Уровень</th><th scope="col">Повторить</th></tr></thead>
+      <tbody>
+        {% for row in shaky %}
+        <tr>
+          <td>{{ row['topic_name'] }}</td>
+          <td>{{ row['subject_name'] }}</td>
+          <td>
+            {% if row['level'] == 'known' %}<span class="badge-ok">понято</span>
+            {% elif row['level'] == 'shaky' %}<span class="badge-soft">шатко</span>
+            {% else %}<span class="badge-soft">не начато</span>{% endif %}
+          </td>
+          <td>{{ row['due_date'] or '—' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Пока пусто: темы появятся, когда разберём первые задачи.</p>
+  {% endif %}
+</section>
+
+<section class="section-block" aria-labelledby="log-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">История</p>
+      <h2 id="log-title">Что спрашивал</h2>
+    </div>
+  </div>
+  {% if sessions %}
+  <ul class="session-list">
+    {% for row in sessions %}
+    <li>
+      <a class="session-link" href="{{ base }}/session/{{ row['id'] }}">
+        <span class="session-text">{{ row['task_text'][:140] }}</span>
+        <span class="session-meta">
+          {% if row['outcome'] == 'solved' %}<span class="badge-ok">решено</span>
+          {% elif row['outcome'] == 'gave_up' %}<span class="badge-soft">застрял</span>
+          {% else %}<span class="badge-soft">в работе</span>{% endif %}
+          <small>{{ row['turns'] }} реплик{% if row['redacted'] %}, стражем убрано {{ row['redacted'] }}{% endif %}</small>
+        </span>
+      </a>
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="muted">Разборов ещё не было.</p>
+  {% endif %}
+</section>
+
+<a class="back-link" href="{{ base }}/parent/child/{{ child['id'] }}"><span aria-hidden="true">←</span> К настройке ученика</a>
+{% endblock %}

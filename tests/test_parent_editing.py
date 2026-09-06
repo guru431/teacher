@@ -257,9 +257,9 @@ def test_the_subject_form_offers_the_year_from_the_clock(client, parent_login, m
     parent_login()
     monkeypatch.setattr(routes, "now", lambda: datetime(2027, 3, 1, tzinfo=UTC))
 
-    page = client.get("/parent/children")
+    page = client.get("/parent/child/1")
 
     assert 'value="2026"' in page.text, "март 2027 — это ещё учебный год 2026/27"
 
     monkeypatch.setattr(routes, "now", lambda: datetime(2027, 10, 1, tzinfo=UTC))
-    assert 'value="2027"' in client.get("/parent/children").text
+    assert 'value="2027"' in client.get("/parent/child/1").text

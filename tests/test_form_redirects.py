@@ -56,10 +56,6 @@ def test_parent_forms_return_to_parent_page(client, parent_login):
             {"name": "Младший", "grade": "1", "login": "mladshiy", "password": "пароль"},
         ),
         ("/parent/teachers", {"full_name": "Иванова Мария Петровна"}),
-        ("/parent/subjects", {"child_id": "1", "name": "Математика", "year": "2026"}),
-        ("/parent/textbooks", {"subject_id": "1", "title": "Математика 5 класс"}),
-        ("/parent/chapters", {"textbook_id": "1", "title": "Дроби"}),
-        ("/parent/chapters/current", {"textbook_id": "1", "chapter_id": "1"}),
         ("/parent/accounts", {"login": "babushka", "password": "пароль-бабушки", "role": "parent"}),
         ("/parent/accounts/password", {"account_id": "1", "password": "новый пароль"}),
     ]:
@@ -67,6 +63,25 @@ def test_parent_forms_return_to_parent_page(client, parent_login):
 
         assert response.status_code == 303, f"{path} отдаёт JSON вместо возврата на страницу"
         assert response.headers["location"] == "/parent/children", path
+
+
+def test_learning_forms_return_to_the_pupils_own_screen(client, parent_login):
+    """Предмет, учебник и глава принадлежат ученику — возврат на его экран.
+
+    Раньше все они возвращали на общий список настроек, где надо было заново
+    искать нужного ребёнка среди чужих записей.
+    """
+    parent_login()
+
+    for path, data in [
+        ("/parent/subjects", {"child_id": "1", "name": "Математика", "year": "2026"}),
+        ("/parent/textbooks", {"subject_id": "1", "title": "Математика 5 класс", "child_id": "1"}),
+        ("/parent/chapters", {"textbook_id": "1", "title": "Дроби", "child_id": "1"}),
+    ]:
+        response = client.post(path, data=data, follow_redirects=False)
+
+        assert response.status_code == 303, path
+        assert response.headers["location"] == "/parent/child/1", path
 
 
 def test_forms_about_one_pupil_return_to_that_pupils_card(client, parent_login, conn_factory):
