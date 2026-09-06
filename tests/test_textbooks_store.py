@@ -54,3 +54,28 @@ def test_new_textbook_has_no_current_chapter(conn, subject_id):
 
     assert get_current_chapter(conn, book) is None
     assert list_textbooks(conn, subject_id)[0]["parse_status"] == "none"
+
+
+def test_headings_are_found_even_without_a_paragraph_number():
+    """В живом учебнике номер параграфа нарисован графикой, а не текстом.
+
+    У Мединского (2026) со страницы вычитывается «§ Древнейшие люди» — шаблон
+    с обязательной цифрой после § не находил там ни одного параграфа, и
+    трёхсотстраничная книга легла бы одним куском «Весь учебник».
+    """
+    from app.textbooks.pdf import split_into_chapters
+
+    pages = [
+        "10 ГЛАВА I\n§ Древнейшие люди\nВ чём отличие древнейшего человека?\n" + "текст " * 30,
+        "§ 2. Первобытные охотники\nОхота была коллективной.\n" + "текст " * 30,
+        "14. Деление с остатком\nЧисло делится с остатком.\n" + "текст " * 30,
+    ]
+
+    pieces = split_into_chapters(pages)
+
+    assert [piece.title for piece in pieces] == [
+        "Древнейшие люди",
+        "Первобытные охотники",
+        "Деление с остатком",
+    ]
+    assert pieces[1].number == "§ 2"
