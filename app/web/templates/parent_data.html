@@ -1,0 +1,91 @@
+{% extends "base.html" %}
+{% block title %}{{ child['name'] }} · Что хранится{% endblock %}
+{% block content %}
+<section class="parent-hero">
+  <div>
+    <div class="eyebrow"><span aria-hidden="true">✦</span> Родительский раздел</div>
+    <h1>Что хранится о {{ child['name'] }}</h1>
+    <p>Всё это лежит на домашнем сервере. Фотографии и запись голоса читает он же — в интернет они не уходят.</p>
+  </div>
+  <div class="parent-stats" aria-label="Сводка">
+    <div><strong>{{ counts['tasks'] }}</strong><span>задач</span></div>
+    <div><strong>{{ counts['photos'] }}</strong><span>снимков</span></div>
+    <div><strong>{{ counts['messages'] }}</strong><span>реплик</span></div>
+  </div>
+</section>
+
+<section class="section-block" aria-labelledby="rules-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Сроки</p>
+      <h2 id="rules-title">Сколько всё это живёт</h2>
+    </div>
+  </div>
+
+  <form class="compact-form" method="post" action="{{ base }}/parent/data/retention">
+    <input type="hidden" name="child_id" value="{{ child['id'] }}">
+    <label class="field field-small">
+      <span class="field-label">Хранить снимки, дней</span>
+      <input name="media_days" type="number" min="1" max="3650" value="{{ retention.media_days }}" required>
+    </label>
+    <label class="field-check">
+      <input type="checkbox" name="keep_originals" value="true"{% if retention.keep_originals %} checked{% endif %}>
+      Оставлять оригиналы снимков после распознавания
+    </label>
+    <button class="button button-soft" type="submit">Сохранить</button>
+  </form>
+
+  <p class="muted">
+    По умолчанию оригинал снимка удаляется сразу после распознавания — остаётся только текст задачи.
+    Запись голоса удаляется всегда. Удалённое живёт ещё {{ backup_days }} суток в резервных копиях базы:
+    это цена восстановления после ошибки.
+  </p>
+</section>
+
+<section class="section-block" aria-labelledby="media-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Фото и голос</p>
+      <h2 id="media-title">Что пришло не текстом</h2>
+    </div>
+  </div>
+
+  {% if media %}
+  <div class="table-scroll">
+    <table class="grid-table">
+      <thead><tr><th scope="col">Когда</th><th scope="col">Откуда</th><th scope="col">Распознанный текст</th><th scope="col">Оригинал</th></tr></thead>
+      <tbody>
+        {% for row in media %}
+        <tr>
+          <td>{{ row['created_at'][:16]|replace('T', ' ') }}</td>
+          <td>{% if row['source'] == 'photo' %}фото{% else %}голос{% endif %}</td>
+          <td>{{ row['text'][:120] }}</td>
+          <td>{% if row['image_path'] %}<span class="badge-soft">хранится</span>{% else %}<span class="badge-ok">удалён</span>{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Фотографий и записей пока не было.</p>
+  {% endif %}
+</section>
+
+<section class="section-block" aria-labelledby="rights-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Ваши права</p>
+      <h2 id="rights-title">Выгрузить или удалить</h2>
+    </div>
+  </div>
+  <div class="button-row">
+    <a class="button button-soft" href="{{ base }}/parent/data/{{ child['id'] }}/export">Выгрузить всё одним файлом</a>
+    <form method="post" action="{{ base }}/parent/data/{{ child['id'] }}/forget-media">
+      <button class="button button-soft" type="submit">Удалить все снимки сейчас</button>
+    </form>
+  </div>
+  <p class="muted">Удаление действительно удаляет: файлы стираются, страницы базы перезаписываются, журнал дожимается.</p>
+</section>
+
+<a class="back-link" href="{{ base }}/parent/child/{{ child['id'] }}"><span aria-hidden="true">←</span> К настройке ученика</a>
+{% endblock %}

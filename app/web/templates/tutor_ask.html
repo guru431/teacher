@@ -36,6 +36,63 @@
     <button class="button button-primary" type="submit">Разобрать задачу</button>
   </form>
   <p class="muted">Помощник думает несколько секунд — это нормально, он считает на домашнем сервере.</p>
+
+  {# Фото и голос распознаются дома: снимок уходит в модель на storage-host, запись —
+     в Whisper там же. Для записи не нужен ни один скрипт: на телефоне
+     `capture` открывает камеру и диктофон сам. #}
+  <div class="setup-grid">
+    <details class="setup-card">
+      <summary>
+        <span class="setup-number setup-yellow">▣</span>
+        <span><strong>Сфотографировать задачу</strong><small>Из учебника или тетради</small></span>
+        <span class="summary-arrow" aria-hidden="true">⌄</span>
+      </summary>
+      <form class="compact-form" method="post" enctype="multipart/form-data"
+            action="{{ base }}/child/{{ child['id'] }}/ask/photo">
+        <label class="field field-wide">
+          <span class="field-label">Фотография</span>
+          <input name="file" type="file" accept="image/*" capture="environment" required>
+        </label>
+        {% if subjects %}
+        <label class="field">
+          <span class="field-label">Предмет <small>необязательно</small></span>
+          <select name="subject_id">
+            <option value="">Не выбран</option>
+            {% for subject in subjects %}<option value="{{ subject['id'] }}">{{ subject['name'] }}</option>{% endfor %}
+          </select>
+        </label>
+        {% endif %}
+        <button class="button button-soft" type="submit">Прочитать с фото</button>
+      </form>
+      <p class="muted">Снимок читает домашний компьютер, в интернет он не уходит и после распознавания удаляется.</p>
+    </details>
+
+    <details class="setup-card">
+      <summary>
+        <span class="setup-number setup-mint">◍</span>
+        <span><strong>Продиктовать голосом</strong><small>Проще, чем печатать</small></span>
+        <span class="summary-arrow" aria-hidden="true">⌄</span>
+      </summary>
+      <form class="compact-form" method="post" enctype="multipart/form-data"
+            action="{{ base }}/child/{{ child['id'] }}/ask/voice">
+        <label class="field field-wide">
+          <span class="field-label">Запись</span>
+          <input name="file" type="file" accept="audio/*" capture="user" required>
+        </label>
+        {% if subjects %}
+        <label class="field">
+          <span class="field-label">Предмет <small>необязательно</small></span>
+          <select name="subject_id">
+            <option value="">Не выбран</option>
+            {% for subject in subjects %}<option value="{{ subject['id'] }}">{{ subject['name'] }}</option>{% endfor %}
+          </select>
+        </label>
+        {% endif %}
+        <button class="button button-soft" type="submit">Разобрать сказанное</button>
+      </form>
+      <p class="muted">Запись расшифровывает домашний компьютер и сразу удаляет — остаётся только текст.</p>
+    </details>
+  </div>
 </section>
 
 {% if sessions %}

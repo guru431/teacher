@@ -1,13 +1,15 @@
+import json
 import sqlite3
 import tempfile
 from datetime import timedelta
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
-from fastapi.responses import RedirectResponse
+from fastapi.responses import RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 
 from app.accounts import create_account, end_all_sessions, set_login, set_password
+from app.backup import DEFAULT_KEEP_DAYS
 from app.clock import now
 from app.config import get_settings
 from app.deletion import delete_record, describe_deletion, last_parent_account
@@ -54,6 +56,13 @@ from app.textbooks.store import (
     update_textbook,
 )
 from app.tutor.store import recent_sessions
+from app.vision.store import (
+    export_child_data,
+    forget_child_media,
+    retention_of,
+    set_retention,
+    stored_media,
+)
 from app.web.auth import issue_session, require_parent
 from app.web.deps import MIGRATIONS, get_conn, template_globals
 
@@ -560,6 +569,84 @@ def progress_screen(
             "active_page": "parent",
             **template_globals(),
         },
+    )
+
+
+@router.get("/data/{child_id}")
+def stored_data_screen(
+    request: Request, child_id: int, conn: sqlite3.Connection = Depends(get_conn)
+):
+    """«Что хранится» — право родителя из docs/data-lifecycle.md, одним экраном."""
+    child = conn.execute("SELECT * FROM child WHERE id = ?", (child_id,)).fetchone()
+    if child is None:
+        raise NotFound("Такого ученика нет.")
+
+    counts = conn.execute(
+        "SELECT (SELECT COUNT(*) FROM task WHERE child_id = c.id) AS tasks,"
+        " (SELECT COUNT(*) FROM task WHERE child_id = c.id AND image_path IS NOT NULL)"
+        "  AS photos,"
+        " (SELECT COUNT(*) FROM session WHERE child_id = c.id) AS sessions,"
+        " (SELECT COUNT(*) FROM message m JOIN session s ON s.id = m.session_id"
+        "  WHERE s.child_id = c.id) AS messages"
+        " FROM child c WHERE c.id = ?",
+        (child_id,),
+    ).fetchone()
+
+    return templates.TemplateResponse(
+        request,
+        "parent_data.html",
+        {
+            "child": child,
+            "counts": counts,
+            "media": stored_media(conn, child_id)[:30],
+            "retention": retention_of(conn),
+            "backup_days": DEFAULT_KEEP_DAYS,
+            "authenticated": True,
+            "is_parent": True,
+            "active_page": "parent",
+            **template_globals(),
+        },
+    )
+
+
+@router.get("/data/{child_id}/export")
+def export_data(child_id: int, conn: sqlite3.Connection = Depends(get_conn)):
+    """Выгрузить всё одним файлом. Отдаётся как загрузка, а не как страница."""
+    if not conn.execute("SELECT 1 FROM child WHERE id = ?", (child_id,)).fetchone():
+        raise NotFound("Такого ученика нет.")
+    payload = json.dumps(export_child_data(conn, child_id), ensure_ascii=False, indent=2)
+    return Response(
+        content=payload,
+        media_type="application/json; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="teacher-child-{child_id}.json"'
+        },
+    )
+
+
+@router.post("/data/{child_id}/forget-media")
+def forget_media(
+    child_id: int, conn: sqlite3.Connection = Depends(get_conn)
+) -> RedirectResponse:
+    """Удалить все снимки ребёнка сейчас — с дожатием WAL и VACUUM."""
+    forget_child_media(conn, child_id)
+    return RedirectResponse(
+        f"{get_settings().base_path}/parent/data/{child_id}", status_code=303
+    )
+
+
+@router.post("/data/retention")
+def change_retention(
+    media_days: int = Form(...),
+    keep_originals: bool = Form(False),
+    child_id: int | None = Form(None),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    set_retention(conn, media_days=media_days, keep_originals=keep_originals, moment=now())
+    if child_id is None:
+        return _back_to_parent_page()
+    return RedirectResponse(
+        f"{get_settings().base_path}/parent/data/{child_id}", status_code=303
     )
 
 

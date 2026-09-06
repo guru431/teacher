@@ -1,0 +1,236 @@
+"""Фото и голос: распознавание дома, удаление оригиналов, права родителя.
+
+Проверяется не «работает ли модель», а обещания из docs/data-lifecycle.md:
+оригинал не остаётся, запись голоса не хранится никогда, срок хранения
+соблюдается, родитель может выгрузить и удалить.
+"""
+
+from datetime import UTC, date, datetime
+
+import pytest
+
+from app.errors import Invalid
+from app.llm import Reply
+from app.vision.store import (
+    export_child_data,
+    forget_child_media,
+    purge_media,
+    retention_of,
+    set_retention,
+    store_upload,
+    stored_media,
+)
+
+NOW = datetime(2026, 9, 7, 10, 0, tzinfo=UTC)
+TODAY = date(2026, 9, 7)
+JPEG = b"\xff\xd8\xff\xe0" + b"0" * 200
+
+
+@pytest.fixture
+def seen_photo(client, conn_factory, accounts, monkeypatch, settings_env):
+    """Фото распознаётся заглушкой: быстрый набор не ходит к модели."""
+    monkeypatch.setattr(
+        "app.vision.store.ask",
+        lambda *a, **k: Reply("В корзине 24 яблока. Сколько будет три четверти?", "m", 5, 5, 0.0),
+    )
+    monkeypatch.setattr(
+        "app.tutor.store.ask", lambda *a, **k: Reply("Что известно?", "m", 1, 1, 0.0)
+    )
+    return settings_env / "files"
+
+
+def test_photo_becomes_a_task_and_the_original_is_gone(client, child_login, seen_photo):
+    """По умолчанию оригинал удаляется сразу после распознавания."""
+    child_login()
+
+    created = client.post(
+        "/child/1/ask/photo",
+        files={"file": ("task.jpg", JPEG, "image/jpeg")},
+        follow_redirects=False,
+    )
+
+    assert created.status_code == 303
+    page = client.get(created.headers["location"])
+    assert "В корзине 24 яблока" in page.text, "распознанный текст показывается сразу"
+    assert list((seen_photo / "photos").glob("*")) == [], "оригинал снимка не удалён"
+
+
+def test_original_is_kept_only_when_the_parent_asked(client, child_login, conn_factory, seen_photo):
+    with conn_factory() as conn:
+        set_retention(conn, media_days=90, keep_originals=True, moment=NOW)
+    child_login()
+
+    client.post(
+        "/child/1/ask/photo",
+        files={"file": ("task.jpg", JPEG, "image/jpeg")},
+        follow_redirects=False,
+    )
+
+    assert len(list((seen_photo / "photos").glob("*"))) == 1
+    with conn_factory() as conn:
+        assert stored_media(conn, 1)[0]["original_kept"] == 1
+
+
+def test_unreadable_photo_leaves_nothing_behind(client, child_login, conn_factory, seen_photo, monkeypatch):
+    """Модель не смогла прочитать — снимок всё равно не остаётся на диске."""
+    monkeypatch.setattr(
+        "app.vision.store.ask", lambda *a, **k: Reply("...", "m", 1, 1, 0.0)
+    )
+    child_login()
+
+    answer = client.post(
+        "/child/1/ask/photo", files={"file": ("task.jpg", JPEG, "image/jpeg")}
+    )
+
+    assert answer.status_code == 400
+    assert list((seen_photo / "photos").glob("*")) == []
+
+
+def test_voice_recording_is_never_kept(client, child_login, seen_photo, monkeypatch):
+    """Запись удаляется всегда — даже когда родитель разрешил хранить снимки."""
+    # Подменять надо там, где имя используется: роут импортировал функцию к себе.
+    monkeypatch.setattr(
+        "app.web.routes_tutor.transcribe", lambda path: "Найди три четверти от двадцати"
+    )
+    child_login()
+
+    created = client.post(
+        "/child/1/ask/voice",
+        files={"file": ("note.ogg", b"OggS" + b"0" * 100, "audio/ogg")},
+        follow_redirects=False,
+    )
+
+    assert created.status_code == 303
+    assert list((seen_photo / "voice").glob("*")) == [], "запись голоса осталась на диске"
+
+
+def test_wrong_file_type_is_a_readable_error(client, child_login, seen_photo):
+    child_login()
+
+    answer = client.post(
+        "/child/1/ask/photo", files={"file": ("virus.exe", b"MZ", "application/octet-stream")}
+    )
+
+    assert answer.status_code == 400
+    assert "фотографию" in answer.text
+
+
+def test_upload_name_from_the_browser_cannot_escape_the_folder(settings_env):
+    """Имя файла приходит от браузера — путь строится не из него."""
+    saved = store_upload(JPEG, "../../../etc/passwd.jpg", settings_env / "files", kind="image")
+
+    assert saved.parent == settings_env / "files" / "photos"
+    assert "passwd" not in saved.name
+
+
+def test_old_photos_are_purged_by_the_retention_setting(client, conn_factory, settings_env, accounts):
+    from app.tutor.store import add_task
+
+    root = settings_env / "files"
+    saved = store_upload(JPEG, "old.jpg", root, kind="image")
+    with conn_factory() as conn:
+        set_retention(conn, media_days=30, keep_originals=True, moment=NOW)
+        task = add_task(
+            conn, 1, "Старая задача", datetime(2026, 1, 1, tzinfo=UTC),
+            source="photo", image_path=str(saved),
+        )
+        conn.execute("UPDATE task SET original_kept = 0 WHERE id = ?", (task,))
+        conn.commit()
+
+        assert purge_media(conn, TODAY) == 1
+        assert conn.execute("SELECT image_path FROM task WHERE id = ?", (task,)).fetchone()[0] is None
+    assert not saved.exists()
+
+
+def test_photos_within_the_term_are_left_alone(client, conn_factory, settings_env, accounts):
+    from app.tutor.store import add_task
+
+    saved = store_upload(JPEG, "fresh.jpg", settings_env / "files", kind="image")
+    with conn_factory() as conn:
+        set_retention(conn, media_days=90, keep_originals=True, moment=NOW)
+        add_task(conn, 1, "Свежая", NOW, source="photo", image_path=str(saved))
+
+        assert purge_media(conn, TODAY) == 0
+    assert saved.exists()
+
+
+def test_parent_can_forget_all_photos_at_once(client, parent_login, conn_factory, settings_env, accounts):
+    from app.tutor.store import add_task
+
+    saved = store_upload(JPEG, "one.jpg", settings_env / "files", kind="image")
+    with conn_factory() as conn:
+        add_task(conn, 1, "Задача", NOW, source="photo", image_path=str(saved))
+    parent_login()
+
+    client.post("/parent/data/1/forget-media", follow_redirects=False)
+
+    assert not saved.exists()
+    with conn_factory() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM task WHERE image_path IS NOT NULL"
+        ).fetchone()[0] == 0
+
+
+def test_parent_can_export_everything(client, parent_login, conn_factory, accounts):
+    parent_login()
+
+    answer = client.get("/parent/data/1/export")
+
+    assert answer.status_code == 200
+    assert "attachment" in answer.headers["content-disposition"]
+    assert "ребёнок" in answer.json()
+
+
+def test_export_contains_the_whole_contour(client, conn_factory, accounts):
+    with conn_factory() as conn:
+        payload = export_child_data(conn, 1)
+
+    assert set(payload) >= {"ребёнок", "задачи", "разборы", "реплики", "расписание"}
+
+
+def test_data_screen_tells_about_backups_honestly(client, parent_login):
+    """Про две недели в копиях родителю говорится прямо, а не задним числом."""
+    parent_login()
+
+    page = client.get("/parent/data/1")
+
+    assert page.status_code == 200
+    assert "резервных копиях" in page.text
+
+
+def test_retention_bounds_are_checked(client, conn_factory, accounts):
+    with conn_factory() as conn:
+        with pytest.raises(Invalid):
+            set_retention(conn, media_days=0, keep_originals=False, moment=NOW)
+        assert retention_of(conn).media_days == 90, "негодное значение не сохранилось"
+
+
+def test_child_cannot_reach_the_data_screen(client, child_login):
+    child_login()
+
+    assert client.get("/parent/data/1").status_code == 403
+    assert client.get("/parent/data/1/export").status_code == 403
+
+
+@pytest.mark.integration
+def test_real_photo_recognition(client, child_login, conn_factory):
+    """Живая проверка: картинка с текстом задачи читается моделью на storage-host."""
+    from pathlib import Path
+
+    sample = Path(__file__).parent / "data" / "task.png"
+    if not sample.exists():
+        pytest.skip("нет тестовой картинки tests/data/task.png")
+
+    child_login()
+    created = client.post(
+        "/child/1/ask/photo",
+        files={"file": ("task.png", sample.read_bytes(), "image/png")},
+        follow_redirects=False,
+    )
+
+    assert created.status_code == 303
+    with conn_factory() as conn:
+        text = conn.execute(
+            "SELECT text FROM task ORDER BY id DESC LIMIT 1"
+        ).fetchone()["text"]
+    assert "яблок" in text.lower()

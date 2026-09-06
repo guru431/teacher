@@ -153,6 +153,19 @@ def _main() -> None:
     settings = get_settings()
     dest = args.dest or settings.backup_dir
     path = backup_database(settings.db_path, dest, now(), keep_days=args.keep_days)
+
+    # Заодно уборка снимков по сроку хранения: отдельного таймера ради одной
+    # операции в сутки заводить незачем, а копия и уборка идут в одном ритме.
+    from app.db import connect
+    from app.vision.store import purge_media
+
+    conn = connect(settings.db_path)
+    try:
+        purged = purge_media(conn, now().date())
+    finally:
+        conn.close()
+    if purged:
+        print(f"удалено снимков по сроку хранения: {purged}")
     # Копия уже проверена внутри — на локальном диске. Открывать её здесь ещё
     # раз нельзя: каталог назначения на CIFS, и SQLite оставил бы там пару
     # `-wal`/`-shm` рядом с копией (замечено на живой шаре 2026-08-20).

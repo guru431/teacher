@@ -10,7 +10,7 @@
 import sqlite3
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, Form, HTTPException, Request
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import RedirectResponse
 from fastapi.templating import Jinja2Templates
 
@@ -29,6 +29,13 @@ from app.tutor.homework import (
     set_homework_status,
 )
 from app.tutor.motivation import standing
+from app.vision.store import (
+    drop_original,
+    read_task_from_photo,
+    retention_of,
+    store_upload,
+    transcribe,
+)
 from app.tutor.store import (
     add_task,
     answer_practice,
@@ -115,6 +122,84 @@ def create_task(
         subject_id=subject_id,
         chapter_id=chapter["id"] if chapter else None,
     )
+    session_id = start_session(conn, child_id, task_id, moment)
+    hint(conn, session_id, child_id, moment)
+    return _back_to_session(session_id)
+
+
+@router.post("/child/{child_id}/ask/photo")
+async def create_task_from_photo(
+    child_id: int,
+    file: UploadFile = File(...),
+    subject_id: int | None = Form(None),
+    account: dict = Depends(current_account),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    """Задача с фотографии. Снимок распознаётся дома и по умолчанию удаляется.
+
+    Распознанный текст попадает в задачу и виден и ребёнку, и родителю — это
+    и есть предпросмотр из docs/data-lifecycle.md: разбор идёт по тексту, а не
+    по картинке, и ошибку распознавания видно сразу.
+    """
+    _child_or_404(conn, account, child_id)
+    settings = get_settings()
+    saved = store_upload(await file.read(), file.filename or "", settings.files_root, kind="image")
+
+    try:
+        text = read_task_from_photo(conn, saved)
+    except Exception:
+        drop_original(saved)
+        raise
+
+    keep = retention_of(conn).keep_originals
+    if not keep:
+        drop_original(saved)
+
+    moment = now()
+    task_id = add_task(
+        conn,
+        child_id,
+        text,
+        moment,
+        subject_id=subject_id,
+        source="photo",
+        image_path=str(saved) if keep else None,
+    )
+    if keep:
+        conn.execute("UPDATE task SET original_kept = 1 WHERE id = ?", (task_id,))
+        conn.commit()
+
+    session_id = start_session(conn, child_id, task_id, moment)
+    hint(conn, session_id, child_id, moment)
+    return _back_to_session(session_id)
+
+
+@router.post("/child/{child_id}/ask/voice")
+async def create_task_from_voice(
+    child_id: int,
+    file: UploadFile = File(...),
+    subject_id: int | None = Form(None),
+    account: dict = Depends(current_account),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    """Задача голосом. Запись уходит в Whisper на storage-host и удаляется всегда.
+
+    Для записи не нужен ни один скрипт: `<input type="file" capture>` на
+    телефоне открывает диктофон сам.
+    """
+    _child_or_404(conn, account, child_id)
+    settings = get_settings()
+    saved = store_upload(await file.read(), file.filename or "", settings.files_root, kind="audio")
+
+    try:
+        text = transcribe(saved)
+    finally:
+        # Запись не хранится ни при каких настройках: в документе обещан только
+        # распознанный текст.
+        drop_original(saved)
+
+    moment = now()
+    task_id = add_task(conn, child_id, text, moment, subject_id=subject_id, source="voice")
     session_id = start_session(conn, child_id, task_id, moment)
     hint(conn, session_id, child_id, moment)
     return _back_to_session(session_id)

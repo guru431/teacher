@@ -1,0 +1,273 @@
+"""Фото и голос → текст. Всё распознаётся дома, в облако ничего не уходит.
+
+`docs/data-lifecycle.md` запрещает мультимодальный ввод, пока не выполнены
+пункты «до первой фотографии **в облако**». Здесь облака нет вовсе: снимок
+уходит в Ollama на `storage-host`, запись — в Whisper там же, обе машины в домашней
+сети. Поэтому применимы не все пункты чек-листа, а те, что применимы,
+выполнены: оригинал удаляется сразу после распознавания, срок хранения —
+настройка родителя, распознанный текст показывается до разбора, и есть экран
+«что хранится» с выгрузкой и удалением.
+
+Правило, которое нельзя ослаблять молча: если однажды понадобится облачная
+модель (качество, скорость), сначала выполняется остальная часть чек-листа —
+согласие родителя, обрезка снимка, проверка политики провайдера.
+"""
+
+import json
+import logging
+import mimetypes
+import sqlite3
+import urllib.error
+import urllib.request
+import uuid
+from base64 import b64encode
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+from app.errors import Invalid
+from app.llm import LLMUnavailable, ask
+
+log = logging.getLogger("teacher.vision")
+
+WHISPER_URL = "http://gateway.example.com:8000/v1/audio/transcriptions"
+WHISPER_TIMEOUT = 180
+# Снимок с телефона — 3–8 МБ; 20 даёт запас на планшетную камеру и отсекает
+# видео, случайно выбранное вместо фотографии.
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_AUDIO_BYTES = 25 * 1024 * 1024
+IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".heic", ".webp"}
+AUDIO_SUFFIXES = {".ogg", ".oga", ".mp3", ".m4a", ".wav", ".webm", ".mp4", ".aac"}
+
+READ_TASK = (
+    "На фотографии — школьное задание. Перепиши текст задачи дословно, как он"
+    " написан. Не решай её, не объясняй и ничего не добавляй от себя."
+    " Если на снимке несколько задач, перепиши только первую."
+)
+
+
+@dataclass(frozen=True)
+class Retention:
+    media_days: int
+    keep_originals: bool
+
+
+def retention_of(conn: sqlite3.Connection) -> Retention:
+    row = conn.execute(
+        "SELECT media_days, keep_originals FROM retention WHERE id = 1"
+    ).fetchone()
+    if row is None:  # pragma: no cover — строку заводит миграция
+        return Retention(media_days=90, keep_originals=False)
+    return Retention(media_days=row["media_days"], keep_originals=bool(row["keep_originals"]))
+
+
+def set_retention(
+    conn: sqlite3.Connection, *, media_days: int, keep_originals: bool, moment: datetime
+) -> None:
+    if not 1 <= media_days <= 3650:
+        raise Invalid("Срок хранения — от 1 дня до 10 лет.")
+    conn.execute(
+        "UPDATE retention SET media_days = ?, keep_originals = ?, updated_at = ?"
+        " WHERE id = 1",
+        (media_days, int(keep_originals), moment.isoformat()),
+    )
+    conn.commit()
+
+
+def _checked_suffix(filename: str, allowed: set[str], what: str) -> str:
+    suffix = Path(filename or "").suffix.lower()
+    if suffix not in allowed:
+        raise Invalid(f"Не похоже на {what}: нужен файл {', '.join(sorted(allowed))}.")
+    return suffix
+
+
+def store_upload(
+    data: bytes, filename: str, files_root: Path, *, kind: str
+) -> Path:
+    """Положить присланный файл в свой каталог под собственным именем.
+
+    Имя берётся случайное, а не присланное: браузер шлёт что угодно, включая
+    `../`, а на шаре это уже выход за пределы каталога. Расширение проверяется
+    по списку — оно определяет, чем файл распознавать.
+    """
+    allowed = IMAGE_SUFFIXES if kind == "image" else AUDIO_SUFFIXES
+    limit = MAX_IMAGE_BYTES if kind == "image" else MAX_AUDIO_BYTES
+    what = "фотографию" if kind == "image" else "запись голоса"
+    suffix = _checked_suffix(filename, allowed, what)
+    if not data:
+        raise Invalid(f"Пустой файл — {what} не получена.")
+    if len(data) > limit:
+        raise Invalid(f"Файл больше {limit // (1024 * 1024)} МБ.")
+
+    target_dir = files_root / ("photos" if kind == "image" else "voice")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / f"{uuid.uuid4().hex}{suffix}"
+    target.write_bytes(data)
+    return target
+
+
+def read_task_from_photo(conn: sqlite3.Connection, path: Path) -> str:
+    """Текст задачи со снимка. Модель локальная — снимок не покидает дом."""
+    encoded = b64encode(path.read_bytes()).decode()
+    try:
+        reply = ask(
+            conn,
+            "vision",
+            [{"role": "user", "content": READ_TASK}],
+            images=[encoded],
+            temperature=0.1,
+            max_tokens=400,
+        )
+    except LLMUnavailable as error:
+        raise Invalid(
+            "Не получилось прочитать фотографию — попробуйте снять ближе или"
+            " напечатать задачу текстом."
+        ) from error
+
+    text = reply.text.strip()
+    if len(text) < 5:
+        raise Invalid("На фотографии не видно текста задачи. Попробуйте снять ближе.")
+    return text
+
+
+def transcribe(path: Path) -> str:
+    """Голос → текст через Whisper на storage-host. Наружу запись не уходит.
+
+    Ответ читается как JSON: у whisper-совместимого API поле `text`. Сетевые
+    ошибки переводятся в понятную фразу — «модель не ответила» ребёнку ничего
+    не объясняет.
+    """
+    boundary = uuid.uuid4().hex
+    mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    body = b"".join(
+        [
+            f"--{boundary}\r\n".encode(),
+            f'Content-Disposition: form-data; name="file"; filename="{path.name}"\r\n'.encode(),
+            f"Content-Type: {mime}\r\n\r\n".encode(),
+            path.read_bytes(),
+            f"\r\n--{boundary}\r\n".encode(),
+            b'Content-Disposition: form-data; name="language"\r\n\r\nru\r\n',
+            f"--{boundary}--\r\n".encode(),
+        ]
+    )
+    request = urllib.request.Request(
+        WHISPER_URL,
+        data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=WHISPER_TIMEOUT) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as error:
+        log.warning("whisper не ответил (%s)", type(error).__name__)
+        raise Invalid(
+            "Не получилось разобрать запись — попробуйте ещё раз или напечатайте"
+            " задачу текстом."
+        ) from error
+
+    text = (payload.get("text") or "").strip()
+    if not text:
+        raise Invalid("В записи не слышно речи. Попробуйте продиктовать ещё раз.")
+    return text
+
+
+def drop_original(path: Path) -> None:
+    """Оригинал удаляется сразу после распознавания — так обещано родителю."""
+    path.unlink(missing_ok=True)
+
+
+def stored_media(conn: sqlite3.Connection, child_id: int) -> list[sqlite3.Row]:
+    return list(
+        conn.execute(
+            "SELECT id, source, text, image_path, original_kept, created_at"
+            " FROM task WHERE child_id = ? AND source <> 'text' ORDER BY id DESC",
+            (child_id,),
+        )
+    )
+
+
+def purge_media(conn: sqlite3.Connection, today: date) -> int:
+    """Удалить снимки старше срока. Возвращает число удалённых файлов.
+
+    Удаляется файл, а строка задачи остаётся: разбор без снимка осмыслен, а
+    без задачи — нет. `secure_delete` перезаписывает страницы в базе, но не в
+    журнале, поэтому после массового удаления вызывается checkpoint и `VACUUM`
+    (см. чек-лист в docs/data-lifecycle.md).
+    """
+    edge = (today - timedelta(days=retention_of(conn).media_days)).isoformat()
+    rows = list(
+        conn.execute(
+            "SELECT id, image_path FROM task"
+            " WHERE image_path IS NOT NULL AND original_kept = 0 AND created_at < ?",
+            (edge,),
+        )
+    )
+    for row in rows:
+        Path(row["image_path"]).unlink(missing_ok=True)
+        conn.execute("UPDATE task SET image_path = NULL WHERE id = ?", (row["id"],))
+    conn.commit()
+    if rows:
+        compact(conn)
+    return len(rows)
+
+
+def compact(conn: sqlite3.Connection) -> None:
+    """Дожать удаление до файла базы: WAL и свободные страницы.
+
+    `PRAGMA secure_delete` перезаписывает страницы в основном файле, но
+    удалённые строки живут в журнале до checkpoint. Без этих двух шагов
+    обещание «удаление действительно удаляет» верно только на словах.
+    """
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    # VACUUM не идёт внутри транзакции — соединение должно быть в autocommit.
+    conn.commit()
+    conn.execute("VACUUM")
+
+
+def forget_child_media(conn: sqlite3.Connection, child_id: int) -> int:
+    """Удалить все снимки ребёнка сейчас, не дожидаясь срока."""
+    rows = list(
+        conn.execute(
+            "SELECT id, image_path FROM task WHERE child_id = ? AND image_path IS NOT NULL",
+            (child_id,),
+        )
+    )
+    for row in rows:
+        Path(row["image_path"]).unlink(missing_ok=True)
+    conn.execute(
+        "UPDATE task SET image_path = NULL, original_kept = 0 WHERE child_id = ?",
+        (child_id,),
+    )
+    conn.commit()
+    if rows:
+        compact(conn)
+    return len(rows)
+
+
+def export_child_data(conn: sqlite3.Connection, child_id: int) -> dict:
+    """Всё, что хранится о ребёнке, одним файлом — право родителя из документа."""
+    def rows(query: str) -> list[dict]:
+        return [dict(row) for row in conn.execute(query, (child_id,))]
+
+    child = conn.execute("SELECT * FROM child WHERE id = ?", (child_id,)).fetchone()
+    return {
+        "ребёнок": dict(child) if child else None,
+        "предметы": rows("SELECT * FROM subject WHERE child_id = ?"),
+        "учебники": rows(
+            "SELECT b.* FROM textbook b JOIN subject s ON s.id = b.subject_id"
+            " WHERE s.child_id = ?"
+        ),
+        "задачи": rows("SELECT * FROM task WHERE child_id = ?"),
+        "разборы": rows("SELECT * FROM session WHERE child_id = ?"),
+        "реплики": rows(
+            "SELECT m.* FROM message m JOIN session s ON s.id = m.session_id"
+            " WHERE s.child_id = ?"
+        ),
+        "домашние_задания": rows("SELECT * FROM homework WHERE child_id = ?"),
+        "тесты": rows("SELECT * FROM quiz WHERE child_id = ?"),
+        "мастерство": rows("SELECT * FROM mastery WHERE child_id = ?"),
+        "расписание": rows(
+            "SELECT sl.* FROM schedule_slot sl JOIN schedule_period p"
+            " ON p.id = sl.period_id WHERE p.child_id = ?"
+        ),
+    }
