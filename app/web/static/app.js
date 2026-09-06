@@ -11,30 +11,33 @@
 (function () {
   "use strict";
 
-  // --- имя выбранного файла ---------------------------------------------
-  // Системная кнопка `<input type="file">` рисуется браузером на ЕГО языке
-  // («Choose File», «No file chosen») и не переводится ничем. Поэтому сам
-  // input скрыт, кнопку изображает <label>, а имя файла подставляем сюда.
-  document.querySelectorAll(".file-field").forEach(function (field) {
-    var input = field.querySelector("input[type=file]");
-    var name = field.querySelector(".file-name");
-    if (!input || !name) return;
-    input.addEventListener("change", function () {
-      name.textContent = input.files && input.files.length
-        ? input.files[0].name
-        : "Файл не выбран";
-    });
-  });
-
-  // --- запись голоса микрофоном -----------------------------------------
   var recorderBox = document.querySelector("[data-recorder]");
   if (!recorderBox) return;
 
-  var input = recorderBox.querySelector("input[type=file]");
+  var photoInput = recorderBox.querySelector("[data-file-photo]");
+  var input = recorderBox.querySelector("[data-file-voice]");
   var startButton = recorderBox.querySelector("[data-record-start]");
   var stopButton = recorderBox.querySelector("[data-record-stop]");
   var status = recorderBox.querySelector("[data-record-status]");
   var fallback = recorderBox.querySelector("[data-record-fallback]");
+
+  function say(text) {
+    status.textContent = text;
+  }
+
+  // Способ один за раз: выбранное фото отменяет запись и наоборот. Иначе на
+  // сервер уедут оба файла, и какой из них задача — непонятно.
+  function forget(other) {
+    if (other) other.value = "";
+  }
+
+  if (photoInput) {
+    photoInput.addEventListener("change", function () {
+      if (!photoInput.files || !photoInput.files.length) return;
+      forget(input);
+      say("Фото выбрано: " + photoInput.files[0].name);
+    });
+  }
 
   var canRecord = window.MediaRecorder
     && navigator.mediaDevices
@@ -52,10 +55,6 @@
   var recorder = null;
   var chunks = [];
   var startedAt = 0;
-
-  function say(text) {
-    status.textContent = text;
-  }
 
   // Формат выбирает браузер: Chrome и Firefox дают webm, Safari — mp4.
   // Расширение должно совпасть с тем, что принимает сервер.
@@ -89,6 +88,7 @@
         var carrier = new DataTransfer();
         carrier.items.add(file);
         input.files = carrier.files;
+        forget(photoInput);
 
         var seconds = Math.round((Date.now() - startedAt) / 1000);
         say("Записано " + seconds + " с. Можно отправлять.");
@@ -99,6 +99,7 @@
 
       recorder.start();
       say("Идёт запись… говори задачу.");
+      forget(photoInput);
       startButton.hidden = true;
       stopButton.hidden = false;
       recorderBox.classList.add("is-recording");

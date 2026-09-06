@@ -44,8 +44,8 @@ def test_photo_becomes_a_task_and_the_original_is_gone(client, child_login, seen
     child_login()
 
     created = client.post(
-        "/child/1/ask/photo",
-        files={"file": ("task.jpg", JPEG, "image/jpeg")},
+        "/child/1/ask",
+        files={"photo": ("task.jpg", JPEG, "image/jpeg")},
         follow_redirects=False,
     )
 
@@ -61,8 +61,8 @@ def test_original_is_kept_only_when_the_parent_asked(client, child_login, conn_f
     child_login()
 
     client.post(
-        "/child/1/ask/photo",
-        files={"file": ("task.jpg", JPEG, "image/jpeg")},
+        "/child/1/ask",
+        files={"photo": ("task.jpg", JPEG, "image/jpeg")},
         follow_redirects=False,
     )
 
@@ -79,7 +79,7 @@ def test_unreadable_photo_leaves_nothing_behind(client, child_login, conn_factor
     child_login()
 
     answer = client.post(
-        "/child/1/ask/photo", files={"file": ("task.jpg", JPEG, "image/jpeg")}
+        "/child/1/ask", files={"photo": ("task.jpg", JPEG, "image/jpeg")}
     )
 
     assert answer.status_code == 400
@@ -95,8 +95,8 @@ def test_voice_recording_is_never_kept(client, child_login, seen_photo, monkeypa
     child_login()
 
     created = client.post(
-        "/child/1/ask/voice",
-        files={"file": ("note.ogg", b"OggS" + b"0" * 100, "audio/ogg")},
+        "/child/1/ask",
+        files={"voice": ("note.ogg", b"OggS" + b"0" * 100, "audio/ogg")},
         follow_redirects=False,
     )
 
@@ -108,11 +108,11 @@ def test_wrong_file_type_is_a_readable_error(client, child_login, seen_photo):
     child_login()
 
     answer = client.post(
-        "/child/1/ask/photo", files={"file": ("virus.exe", b"MZ", "application/octet-stream")}
+        "/child/1/ask", files={"photo": ("virus.exe", b"MZ", "application/octet-stream")}
     )
 
     assert answer.status_code == 400
-    assert "фотографию" in answer.text
+    assert "запись голоса" in answer.text or "фотографию" in answer.text
 
 
 def test_upload_name_from_the_browser_cannot_escape_the_folder(settings_env):
@@ -223,8 +223,8 @@ def test_real_photo_recognition(client, child_login, conn_factory):
 
     child_login()
     created = client.post(
-        "/child/1/ask/photo",
-        files={"file": ("task.png", sample.read_bytes(), "image/png")},
+        "/child/1/ask",
+        files={"photo": ("task.png", sample.read_bytes(), "image/png")},
         follow_redirects=False,
     )
 

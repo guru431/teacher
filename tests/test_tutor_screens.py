@@ -161,22 +161,38 @@ def test_real_model_answers_without_giving_the_answer(client, child_login, conn_
     assert len(reply["content"]) > 20
 
 
-def test_voice_input_offers_a_microphone_not_a_file_picker(client, child_login):
-    """Записывать нужно голосом, а не выбирать готовый файл.
+def test_all_three_ways_live_in_one_form(client, child_login):
+    """Текст, фото и голос — одна форма, а не три раскрывающиеся карточки.
+
+    Способ ввода не выбор: это то, чем удобнее в эту минуту. Раньше ребёнок
+    сначала открывал нужную карточку и только потом видел, куда писать, а поля
+    «Предмет» и кнопка отправки повторялись трижды.
 
     Системную кнопку `<input type=file>` браузер рисует на СВОЁМ языке
     («Choose File») и перевести её нечем — поэтому input скрыт, а на экране
-    свои русские кнопки. Выбор файла остаётся как запасной путь: без скрипта
-    или без разрешения на микрофон форма всё равно работает.
+    свои русские кнопки.
     """
     child_login()
 
     page = client.get("/child/1/ask").text
 
-    assert "data-recorder" in page, "нет блока записи"
-    assert "Записать" in page and "Остановить" in page
-    assert 'type="file" accept="audio/*"' in page.replace("\n", " "), "нет запасного пути"
+    # Форма приёма задачи ровно одна (вторая на странице — выход в шапке).
+    assert page.count("/child/1/ask") == 1, "форма приёма задачи должна быть одна"
+    assert "setup-card" not in page, "раскрывающихся карточек здесь быть не должно"
+    assert "Условие задачи" in page and "Сфотографировать" in page
+    assert "Записать голосом" in page and "Остановить" in page
+    assert 'name="photo"' in page and 'name="voice"' in page
     assert page.count("visually-hidden") >= 2, "системные кнопки выбора файла не скрыты"
+
+
+def test_empty_ask_is_a_readable_error(client, child_login):
+    """Пустая форма — понятная подсказка, а не пятисотка."""
+    child_login()
+
+    answer = client.post("/child/1/ask", data={"text": "   "})
+
+    assert answer.status_code == 400
+    assert "сфотографируй" in answer.text
 
 
 def test_pages_load_the_only_script_from_our_own_address(client, child_login):

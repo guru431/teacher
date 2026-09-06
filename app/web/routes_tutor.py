@@ -16,6 +16,7 @@ from fastapi.templating import Jinja2Templates
 
 from app.clock import now
 from app.config import get_settings
+from app.errors import Invalid
 from app.profile.store import list_subjects, view_classes
 from app.tutor import dialog
 from app.tutor.homework import (
@@ -30,6 +31,7 @@ from app.tutor.homework import (
 )
 from app.tutor.motivation import standing
 from app.vision.store import (
+    IMAGE_SUFFIXES,
     drop_original,
     read_task_from_photo,
     retention_of,
@@ -96,16 +98,37 @@ def ask_screen(
 
 
 @router.post("/child/{child_id}/ask")
-def create_task(
+async def create_task(
     child_id: int,
-    text: str = Form(...),
+    text: str = Form(""),
     subject_id: int | None = Form(None),
+    photo: UploadFile | None = File(None),
+    voice: UploadFile | None = File(None),
     account: dict = Depends(current_account),
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
-    """Задача ребёнка. Ответ сюда не вводится: его знает не ребёнок, а учебник."""
+    """Задача ребёнка — текстом, фотографией или голосом, одной формой.
+
+    Три отдельные формы («напечатать», «сфотографировать», «продиктовать») были
+    тремя раскрывающимися карточками с одинаковыми полями: ребёнок сначала
+    выбирал способ, и только потом видел, куда писать. Способ — не выбор, а
+    то, чем удобнее в эту минуту; условие задачи одно и то же.
+
+    Ответ сюда не вводится: его знает не ребёнок, а учебник.
+    """
     _child_or_404(conn, account, child_id)
     moment = now()
+    source, image_path = "text", None
+
+    # Поля разные, потому что одинаковое имя у двух input'ов даёт одно
+    # значение на сервере: пустое поле перекрывало бы заполненное.
+    sent = next((f for f in (photo, voice) if f is not None and f.filename), None)
+    if sent is not None:
+        text, source, image_path = await _read_upload(conn, sent)
+    elif not text.strip():
+        raise Invalid(
+            "Расскажи задачу: напиши её, сфотографируй или продиктуй голосом."
+        )
     # Текущая глава отмеченного учебника — контекст для правила: ребёнок
     # работает в той главе, которую проходят сейчас.
     chapter = conn.execute(
@@ -121,51 +144,10 @@ def create_task(
         moment,
         subject_id=subject_id,
         chapter_id=chapter["id"] if chapter else None,
+        source=source,
+        image_path=image_path,
     )
-    session_id = start_session(conn, child_id, task_id, moment)
-    hint(conn, session_id, child_id, moment)
-    return _back_to_session(session_id)
-
-
-@router.post("/child/{child_id}/ask/photo")
-async def create_task_from_photo(
-    child_id: int,
-    file: UploadFile = File(...),
-    subject_id: int | None = Form(None),
-    account: dict = Depends(current_account),
-    conn: sqlite3.Connection = Depends(get_conn),
-) -> RedirectResponse:
-    """Задача с фотографии. Снимок распознаётся дома и по умолчанию удаляется.
-
-    Распознанный текст попадает в задачу и виден и ребёнку, и родителю — это
-    и есть предпросмотр из docs/data-lifecycle.md: разбор идёт по тексту, а не
-    по картинке, и ошибку распознавания видно сразу.
-    """
-    _child_or_404(conn, account, child_id)
-    settings = get_settings()
-    saved = store_upload(await file.read(), file.filename or "", settings.files_root, kind="image")
-
-    try:
-        text = read_task_from_photo(conn, saved)
-    except Exception:
-        drop_original(saved)
-        raise
-
-    keep = retention_of(conn).keep_originals
-    if not keep:
-        drop_original(saved)
-
-    moment = now()
-    task_id = add_task(
-        conn,
-        child_id,
-        text,
-        moment,
-        subject_id=subject_id,
-        source="photo",
-        image_path=str(saved) if keep else None,
-    )
-    if keep:
+    if image_path:
         conn.execute("UPDATE task SET original_kept = 1 WHERE id = ?", (task_id,))
         conn.commit()
 
@@ -174,35 +156,39 @@ async def create_task_from_photo(
     return _back_to_session(session_id)
 
 
-@router.post("/child/{child_id}/ask/voice")
-async def create_task_from_voice(
-    child_id: int,
-    file: UploadFile = File(...),
-    subject_id: int | None = Form(None),
-    account: dict = Depends(current_account),
-    conn: sqlite3.Connection = Depends(get_conn),
-) -> RedirectResponse:
-    """Задача голосом. Запись уходит в Whisper на storage-host и удаляется всегда.
+async def _read_upload(
+    conn: sqlite3.Connection, file: UploadFile
+) -> tuple[str, str, str | None]:
+    """Присланный файл → (текст задачи, откуда он, путь к оригиналу).
 
-    Для записи не нужен ни один скрипт: `<input type="file" capture>` на
-    телефоне открывает диктофон сам.
+    Фотография и запись отличаются расширением, и по нему же выбирается, чем
+    распознавать. Оба распознавателя локальные: снимок читает модель на
+    storage-host, запись — Whisper там же, наружу не уходит ничего.
+
+    Оригинал снимка удаляется сразу, если родитель не попросил обратного;
+    запись голоса удаляется всегда — так обещано в docs/data-lifecycle.md.
     """
-    _child_or_404(conn, account, child_id)
+    name = (file.filename or "").lower()
+    kind = "image" if Path(name).suffix in IMAGE_SUFFIXES else "audio"
     settings = get_settings()
-    saved = store_upload(await file.read(), file.filename or "", settings.files_root, kind="audio")
+    saved = store_upload(await file.read(), file.filename or "", settings.files_root, kind=kind)
+
+    if kind == "audio":
+        try:
+            return transcribe(saved), "voice", None
+        finally:
+            drop_original(saved)
 
     try:
-        text = transcribe(saved)
-    finally:
-        # Запись не хранится ни при каких настройках: в документе обещан только
-        # распознанный текст.
+        text = read_task_from_photo(conn, saved)
+    except Exception:
         drop_original(saved)
+        raise
 
-    moment = now()
-    task_id = add_task(conn, child_id, text, moment, subject_id=subject_id, source="voice")
-    session_id = start_session(conn, child_id, task_id, moment)
-    hint(conn, session_id, child_id, moment)
-    return _back_to_session(session_id)
+    if retention_of(conn).keep_originals:
+        return text, "photo", str(saved)
+    drop_original(saved)
+    return text, "photo", None
 
 
 @router.get("/session/{session_id}")

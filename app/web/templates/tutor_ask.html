@@ -18,12 +18,46 @@
     </div>
   </div>
 
-  <form class="compact-form ask-form" method="post" action="{{ base }}/child/{{ child['id'] }}/ask">
+  {# Одна форма на все три способа. Раньше это были три раскрывающиеся карточки
+     с одинаковыми полями, и ребёнку приходилось сначала выбрать способ, а
+     только потом видеть, куда писать. Способ — не выбор, а то, чем удобнее в
+     эту минуту: печатать, сфотографировать или продиктовать. #}
+  <form class="compact-form ask-form" method="post" enctype="multipart/form-data"
+        action="{{ base }}/child/{{ child['id'] }}/ask" data-recorder>
     <label class="field field-wide">
       <span class="field-label">Условие задачи</span>
-      <textarea name="text" rows="4" maxlength="2000" required
-                placeholder="Например: В корзине 20 яблок. Нужно найти 3/4 от них."></textarea>
+      <textarea name="text" rows="3" maxlength="2000"
+                placeholder="Напиши задачу — или сфотографируй её, или продиктуй"></textarea>
     </label>
+
+    <div class="field field-wide">
+      <span class="field-label">Можно не печатать</span>
+      <div class="input-ways">
+        {# Настоящие input скрыты: их системную кнопку браузер рисует на своём
+           языке («Choose File») и перевести её нечем. #}
+        <label class="way">
+          <input type="file" name="photo" accept="image/*" capture="environment" class="visually-hidden"
+                 data-file-photo>
+          <span class="way-button"><span aria-hidden="true">▣</span> Сфотографировать</span>
+        </label>
+
+        <button class="way-button way-record" type="button" data-record-start hidden>
+          <span aria-hidden="true">●</span> Записать голосом
+        </button>
+        <button class="way-button way-stop" type="button" data-record-stop hidden>
+          <span aria-hidden="true">■</span> Остановить
+        </button>
+
+        <label class="way" data-record-fallback>
+          <input type="file" name="voice" accept="audio/*" capture="user" class="visually-hidden"
+                 data-file-voice>
+          <span class="way-button"><span aria-hidden="true">◍</span> Выбрать запись</span>
+        </label>
+
+        <span class="way-status" data-record-status aria-live="polite">Фото и голос читает домашний компьютер</span>
+      </div>
+    </div>
+
     {% if subjects %}
     <label class="field">
       <span class="field-label">Предмет <small>чтобы взять правило из нужного учебника</small></span>
@@ -33,92 +67,15 @@
       </select>
     </label>
     {% endif %}
+
     <button class="button button-primary" type="submit">Разобрать задачу</button>
   </form>
-  <p class="muted">Помощник думает несколько секунд — это нормально, он считает на домашнем сервере.</p>
 
-  {# Фото и голос распознаются дома: снимок уходит в модель на storage-host, запись —
-     в Whisper там же. Для записи не нужен ни один скрипт: на телефоне
-     `capture` открывает камеру и диктофон сам. #}
-  <div class="setup-grid">
-    <details class="setup-card">
-      <summary>
-        <span class="setup-number setup-yellow">▣</span>
-        <span><strong>Сфотографировать задачу</strong><small>Из учебника или тетради</small></span>
-        <span class="summary-arrow" aria-hidden="true">⌄</span>
-      </summary>
-      <form class="compact-form" method="post" enctype="multipart/form-data"
-            action="{{ base }}/child/{{ child['id'] }}/ask/photo">
-        {# Системную кнопку выбора файла браузер рисует на своём языке
-           («Choose File») и перевести её нечем — поэтому input скрыт, а
-           кнопку изображает подпись к нему. #}
-        <div class="field field-wide file-field">
-          <span class="field-label">Фотография</span>
-          <label class="file-pick">
-            <input name="file" type="file" accept="image/*" capture="environment" required
-                   class="visually-hidden">
-            <span class="file-button">Выбрать или снять</span>
-            <span class="file-name">Файл не выбран</span>
-          </label>
-        </div>
-        {% if subjects %}
-        <label class="field field-wide">
-          <span class="field-label">Предмет <small>необязательно</small></span>
-          <select name="subject_id">
-            <option value="">Не выбран</option>
-            {% for subject in subjects %}<option value="{{ subject['id'] }}">{{ subject['name'] }}</option>{% endfor %}
-          </select>
-        </label>
-        {% endif %}
-        <button class="button button-primary button-wide" type="submit">Прочитать с фото</button>
-      </form>
-      <p class="card-note">Снимок читает домашний компьютер, в интернет он не уходит и после распознавания удаляется.</p>
-    </details>
-
-    <details class="setup-card">
-      <summary>
-        <span class="setup-number setup-mint">◍</span>
-        <span><strong>Продиктовать голосом</strong><small>Проще, чем печатать</small></span>
-        <span class="summary-arrow" aria-hidden="true">⌄</span>
-      </summary>
-      <form class="compact-form" method="post" enctype="multipart/form-data"
-            action="{{ base }}/child/{{ child['id'] }}/ask/voice" data-recorder>
-        <div class="field field-wide">
-          <span class="field-label">Запись с микрофона</span>
-          <div class="recorder">
-            {# Кнопки записи появляются скриптом: без него и без разрешения на
-               микрофон остаётся выбор файла — форма работает в любом случае. #}
-            <button class="button button-primary" type="button" data-record-start hidden>
-              <span aria-hidden="true">●</span> Записать
-            </button>
-            <button class="button button-danger" type="button" data-record-stop hidden>
-              <span aria-hidden="true">■</span> Остановить
-            </button>
-            <span class="record-status" data-record-status aria-live="polite">Нажми «Записать» и продиктуй задачу</span>
-          </div>
-          <div class="file-field" data-record-fallback>
-            <label class="file-pick">
-              <input name="file" type="file" accept="audio/*" capture="user" required
-                     class="visually-hidden">
-              <span class="file-button">Выбрать запись</span>
-              <span class="file-name">Файл не выбран</span>
-            </label>
-          </div>
-        </div>
-        {% if subjects %}
-        <label class="field field-wide">
-          <span class="field-label">Предмет <small>необязательно</small></span>
-          <select name="subject_id">
-            <option value="">Не выбран</option>
-            {% for subject in subjects %}<option value="{{ subject['id'] }}">{{ subject['name'] }}</option>{% endfor %}
-          </select>
-        </label>
-        {% endif %}
-        <button class="button button-primary button-wide" type="submit">Разобрать сказанное</button>
-      </form>
-      <p class="card-note">Запись расшифровывает домашний компьютер и сразу удаляет — остаётся только текст.</p>
-    </details>
-  </div>
+  <p class="card-note">
+    Помощник думает несколько секунд — он считает на домашнем компьютере.
+    Снимок и запись туда же и уходят: в интернет они не попадают, оригиналы удаляются
+    сразу после распознавания.
+  </p>
 </section>
 
 {% if sessions %}
