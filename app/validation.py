@@ -51,6 +51,27 @@ def clean_text(value: str | None, *, field: str, max_length: int) -> str:
     return text
 
 
+def clean_multiline_text(value: str | None, *, field: str, max_length: int) -> str:
+    """Текст, в котором перевод строки — часть содержания, а не мусор.
+
+    Условие задачи приходит из `textarea` и с фотографии, и в обоих случаях
+    оно многострочное: «У Маши было 36 конфет.\\nОна отдала треть». `clean_text`
+    отвергает все управляющие символы разом, поэтому распознанная задача
+    получала «поле содержит недопустимые символы» и разбор не начинался вовсе
+    (поймано на живом 2026-09-07). Переводы строки здесь разрешены, `\\r\\n`
+    приводится к `\\n`, остальные управляющие по-прежнему запрещены — они
+    ломают разметку списков и обрывают строку внутри SQLite.
+    """
+    text = (value or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        raise Invalid(f"Заполните поле «{field}».")
+    if len(text) > max_length:
+        raise Invalid(f"Поле «{field}» длиннее {max_length} знаков.")
+    if (_CONTROL - {"\n"}) & set(text):
+        raise Invalid(f"Поле «{field}» содержит недопустимые символы.")
+    return text
+
+
 def clean_optional_text(value: str | None, *, field: str, max_length: int) -> str | None:
     """Необязательная строка. Пустая и пробельная одинаково означают «не задано»."""
     if value is None or not value.strip():

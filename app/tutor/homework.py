@@ -11,7 +11,7 @@ from datetime import date, datetime
 from app.errors import Invalid, NotFound
 from app.llm import LLMUnavailable, ask
 from app.tutor.store import _parse_items, _same_answer
-from app.validation import TITLE_MAX, clean_date, clean_text
+from app.validation import TITLE_MAX, clean_date, clean_multiline_text
 
 HOMEWORK_TEXT_MAX = 2000
 
@@ -31,7 +31,7 @@ def add_homework(
             child_id,
             subject_id,
             clean_date(due_date, field="Срок"),
-            clean_text(text, field="Задание", max_length=HOMEWORK_TEXT_MAX),
+            clean_multiline_text(text, field="Задание", max_length=HOMEWORK_TEXT_MAX),
             moment.isoformat(),
         ),
     )

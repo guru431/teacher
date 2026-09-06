@@ -13,7 +13,7 @@ from datetime import date, datetime, timedelta
 from app.errors import Invalid, NotFound
 from app.llm import LLMUnavailable, ask
 from app.tutor import dialog, guard
-from app.validation import clean_text
+from app.validation import clean_multiline_text
 
 TASK_TEXT_MAX = 2000
 ANSWER_MAX = 200
@@ -52,7 +52,7 @@ def add_task(
             subject_id,
             chapter_id,
             source,
-            clean_text(text, field="Задача", max_length=TASK_TEXT_MAX),
+            clean_multiline_text(text, field="Задача", max_length=TASK_TEXT_MAX),
             image_path,
             (answer or "").strip()[:ANSWER_MAX] or None,
             moment.isoformat(),

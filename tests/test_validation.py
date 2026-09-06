@@ -122,3 +122,27 @@ def test_current_chapter_of_another_textbook_changes_nothing(client, conn_factor
 def test_unknown_chapter_is_not_found(client, conn_factory):
     with conn_factory() as conn, pytest.raises(NotFound):
         set_current_chapter(conn, None, 4242)
+
+
+def test_task_text_keeps_line_breaks(client, conn_factory, accounts):
+    """Условие задачи многострочно — и из textarea, и с фотографии.
+
+    `clean_text` отвергал все управляющие символы разом, поэтому распознанная
+    задача получала «поле содержит недопустимые символы» и разбор не
+    начинался вовсе (поймано на живом 2026-09-07).
+    """
+    from app.tutor.store import add_task
+
+    with conn_factory() as conn:
+        task_id = add_task(conn, 1, "У Маши было 36 конфет.\r\nОна отдала треть.", NOW)
+        stored = conn.execute("SELECT text FROM task WHERE id = ?", (task_id,)).fetchone()[0]
+
+    assert stored == "У Маши было 36 конфет.\nОна отдала треть.", "перевод строки сохранён и нормализован"
+
+
+def test_task_text_still_rejects_other_control_characters(client, conn_factory, accounts):
+    from app.errors import Invalid
+    from app.tutor.store import add_task
+
+    with conn_factory() as conn, pytest.raises(Invalid):
+        add_task(conn, 1, "Задача\x00с нулевым байтом", NOW)
