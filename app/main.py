@@ -31,10 +31,21 @@ def _comes_from_elsewhere(request: Request) -> bool:
     `Origin` — не все и не всегда. Отсутствие обоих не считается уликой,
     иначе отвалятся curl и монитор, у которых cookie взяться неоткуда.
     Значение `none` — это набранный руками адрес, а не чужая страница.
+
+    Когда `Sec-Fetch-Site` есть, решает он один, а `Origin` уже не смотрится.
+    Заголовок ставит сам браузер, и подделать его со страницы нельзя — он
+    ровно для этого и придуман, тогда как `Origin` у формы зависит ещё и от
+    referrer-политики. Мы ставим `Referrer-Policy: no-referrer` (и в
+    приложении, и в vhost), а Firefox распространяет её на `Origin` формы и
+    шлёт `null` — Chrome и Safari так не делают. Прежний порядок сравнивал
+    этот `null` с хостом и объявлял чужой нашу же форму входа: 06.09.2026 в
+    журнале Apache каждый POST /teacher/login из Firefox 154 отвечал 403 при
+    живом сервисе и верном пароле, а curl в это же время входил нормально —
+    он `Origin` не шлёт вовсе.
     """
     site = request.headers.get("sec-fetch-site")
-    if site is not None and site not in ("same-origin", "none"):
-        return True
+    if site is not None:
+        return site not in ("same-origin", "none")
 
     origin = request.headers.get("origin")
     host = request.headers.get("host")

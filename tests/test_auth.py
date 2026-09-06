@@ -336,6 +336,41 @@ def test_form_from_our_own_page_still_works(client, parent_login):
     assert added.status_code == 303
 
 
+def test_firefox_sends_null_origin_and_must_still_be_let_in(client, accounts):
+    """Firefox при `Referrer-Policy: no-referrer` шлёт `Origin: null` со СВОЕЙ страницы.
+
+    Политику ставим мы сами — и в приложении, и в vhost. Chrome и Safari
+    отправляют полный Origin независимо от неё, а Firefox распространяет её и
+    на Origin формы. Проверка сравнивала `null` с хостом, не находила
+    совпадения и объявляла собственную форму входа чужой страницей: в журнале
+    Apache 403 у каждого POST /teacher/login из Firefox 154, при живом сервисе
+    и верном пароле (06.09.2026).
+
+    `Sec-Fetch-Site` тот же запрос помечает как `same-origin`, и это надёжнее
+    Origin: подделать заголовок `Sec-*` со страницы нельзя, он для того и
+    придуман.
+    """
+    entered = client.post(
+        "/login",
+        data={"login": "mama", "password": "секрет-родителя"},
+        headers={"origin": "null", "sec-fetch-site": "same-origin"},
+        follow_redirects=False,
+    )
+
+    assert entered.status_code == 303
+
+
+def test_null_origin_without_fetch_metadata_is_still_refused(client, parent_login):
+    """Без `Sec-Fetch-Site` доверять нечему: `null` — это песочница или file://."""
+    parent_login()
+
+    from_nowhere = client.post(
+        "/parent/children", data={"name": "Чужой", "grade": "5"}, headers={"origin": "null"}
+    )
+
+    assert from_nowhere.status_code == 403
+
+
 def test_session_cookie_flags_in_production_mode(tmp_path, monkeypatch):
     """Secure и Path=/teacher/ проверяются при продовых настройках.
 
