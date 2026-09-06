@@ -159,3 +159,31 @@ def test_real_model_answers_without_giving_the_answer(client, child_login, conn_
     assert reply is not None
     assert reply["guard_verdict"] != "error", "модель не ответила"
     assert len(reply["content"]) > 20
+
+
+def test_voice_input_offers_a_microphone_not_a_file_picker(client, child_login):
+    """Записывать нужно голосом, а не выбирать готовый файл.
+
+    Системную кнопку `<input type=file>` браузер рисует на СВОЁМ языке
+    («Choose File») и перевести её нечем — поэтому input скрыт, а на экране
+    свои русские кнопки. Выбор файла остаётся как запасной путь: без скрипта
+    или без разрешения на микрофон форма всё равно работает.
+    """
+    child_login()
+
+    page = client.get("/child/1/ask").text
+
+    assert "data-recorder" in page, "нет блока записи"
+    assert "Записать" in page and "Остановить" in page
+    assert 'type="file" accept="audio/*"' in page.replace("\n", " "), "нет запасного пути"
+    assert page.count("visually-hidden") >= 2, "системные кнопки выбора файла не скрыты"
+
+
+def test_pages_load_the_only_script_from_our_own_address(client, child_login):
+    """Скрипт — файлом со своего адреса: inline запрещён политикой страниц."""
+    child_login()
+
+    page = client.get("/child/1").text
+
+    assert "/static/app.js?v=" in page
+    assert "<script>" not in page, "inline-скрипт политика не исполнит"
