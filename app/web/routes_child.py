@@ -1,14 +1,16 @@
+import re
 import sqlite3
 from datetime import date, timedelta
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import RedirectResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
 from app.clock import now
 from app.config import get_settings
 from app.errors import Invalid
+from app.health import with_deadline
 from app.profile.store import list_children, list_subjects, view_classes
 from app.schedule.store import WEEKDAY_NAMES, day_schedule, monday_of, week_schedule
 from app.textbooks.store import (
@@ -63,6 +65,64 @@ def _visible_child(
     if child is None:
         raise HTTPException(status_code=404, detail="Такой карточки нет.")
     return child
+
+
+def _child_book(conn: sqlite3.Connection, child_id: int, book_id: int) -> sqlite3.Row:
+    """Книга этого ребёнка. Чужая — 404, как и чужая карточка."""
+    book = conn.execute(
+        "SELECT b.* FROM textbook b JOIN subject s ON s.id = b.subject_id"
+        " WHERE b.id = ? AND s.child_id = ?",
+        (book_id, child_id),
+    ).fetchone()
+    if book is None:
+        raise HTTPException(status_code=404, detail="Такой книги нет.")
+    return book
+
+
+def _download_name(title: str) -> str:
+    """Имя файла для сохранения — из названия книги, а не из пути на шаре."""
+    safe = re.sub(r"[^\w .,()§-]+", " ", title, flags=re.UNICODE).strip()
+    return f"{safe or 'книга'}.pdf"
+
+
+@router.get("/child/{child_id}/book/{book_id}/file")
+def book_file(
+    child_id: int,
+    book_id: int,
+    download: int = 0,
+    account: dict = Depends(current_account),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> FileResponse:
+    """Сам PDF. Листает встроенный просмотрщик браузера.
+
+    Своей листалки нет намеренно: Range-запросы Starlette отдаёт сам, а
+    просмотрщик умеет страницы, поиск по тексту, масштаб и печать — на хосте
+    со свободным гигабайтом памяти постраничный рендер книги не поместился бы.
+
+    `stat` делается здесь, а не внутри `FileResponse`, по двум причинам: файла
+    может не быть (шару пересобрали, файл удалили руками) — это 404, а не
+    пятисотка; и файл лежит на CIFS, которая умеет висеть бесконечно, поэтому
+    обращение к ней идёт через `with_deadline`. Тело отдаётся потоком уже без
+    ограничения ожидания — обернуть чтение внутри `FileResponse` нечем: при
+    мёртвой шаре подвиснет этот запрос, остальные экраны останутся живыми.
+    """
+    _visible_child(conn, account, child_id)
+    book = _child_book(conn, child_id, book_id)
+    if not book["file_path"]:
+        raise HTTPException(status_code=404, detail="К этой книге не приложен файл.")
+
+    path = Path(book["file_path"])
+    stat = with_deadline("book-file", path.stat, None)
+    if stat is None or not stat.st_size:
+        raise HTTPException(status_code=404, detail="Файл книги сейчас недоступен.")
+
+    return FileResponse(
+        path,
+        stat_result=stat,
+        media_type="application/pdf",
+        filename=_download_name(book["title"]),
+        content_disposition_type="attachment" if download else "inline",
+    )
 
 
 @router.get("/child/{child_id}/search")

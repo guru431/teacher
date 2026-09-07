@@ -1,3 +1,4 @@
+import re
 import sqlite3
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -22,6 +23,14 @@ TEMPLATES_DIR = Path(__file__).parent / "web" / "templates"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+# Файл книги — единственное, что кэшируется у вошедшего: просмотрщик ходит за
+# страницами Range-запросами, и с no-store часть браузеров перекачивает
+# двадцатимегабайтный учебник на каждый прыжок по оглавлению. `private`
+# обязателен: между браузером и сервисом стоит Apache, а `public` разрешил бы
+# ему держать чужую книгу. Путь ищется, а не сверяется с начала строки: снаружи
+# адрес приходит с префиксом /teacher.
+BOOK_FILE = re.compile(r"/child/\d+/book/\d+/file$")
 
 
 def _comes_from_elsewhere(request: Request) -> bool:
@@ -204,6 +213,8 @@ def create_app() -> FastAPI:
         response = await call_next(request)
         if "/static/" in request.url.path and response.status_code in (200, 304):
             response.headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
+        elif BOOK_FILE.search(request.url.path) and response.status_code in (200, 206, 304):
+            response.headers.setdefault("Cache-Control", "private, max-age=3600")
         else:
             response.headers["Cache-Control"] = "private, no-store"
             response.headers["Pragma"] = "no-cache"
