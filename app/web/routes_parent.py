@@ -164,10 +164,22 @@ def pupil_setup(
 
     subjects = []
     for subject in list_subjects(conn, child_id):
-        books = []
-        for book in list_textbooks(conn, subject["id"]):
-            books.append({"row": book, "chapters": list_chapters(conn, book["id"])})
-        subjects.append({"row": subject, "textbooks": books})
+        # Учебники и тетради — раздельно: это два разных списка на экране, и
+        # решается разделение запросом, а не разметкой шаблона.
+        described = {
+            kind: [
+                {"row": book, "chapters": list_chapters(conn, book["id"])}
+                for book in list_textbooks(conn, subject["id"], kind=kind)
+            ]
+            for kind in ("textbook", "workbook")
+        }
+        subjects.append(
+            {
+                "row": subject,
+                "textbooks": described["textbook"],
+                "workbooks": described["workbook"],
+            }
+        )
 
     return templates.TemplateResponse(
         request,
@@ -238,10 +250,11 @@ def create_textbook(
     authors: str | None = Form(None),
     edition: str | None = Form(None),
     year: int | None = Form(None),
+    kind: str = Form("textbook"),
     child_id: int | None = Form(None),
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
-    add_textbook(conn, subject_id, title, authors, edition, year)
+    add_textbook(conn, subject_id, title, authors, edition, year, kind=kind)
     return _back_to_pupil(child_id)
 
 

@@ -192,3 +192,63 @@ def test_counts_are_written_in_readable_russian(client, child_login, monkeypatch
     client.post("/child/1/ask", data={"text": "Задача"}, follow_redirects=False)
 
     assert "1 реплика" in client.get("/child/1/ask").text
+
+
+def test_child_card_counts_workbooks_apart_from_textbooks(
+    client, parent_login, conn_factory
+):
+    """«Раздельно» — это два списка на экране, а не два запроса в базу."""
+    from app.profile.store import add_subject
+    from app.textbooks.store import add_textbook
+
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Математика", year=2026)
+        add_textbook(conn, subject, "Математика 5 класс")
+        add_textbook(conn, subject, "Тетрадь по математике 5 класс", kind="workbook")
+
+    parent_login()
+    page = client.get("/child/1")
+
+    assert "Рабочие тетради" in page.text
+    assert "Математика 5 класс" in page.text
+    assert "Тетрадь по математике 5 класс" in page.text
+
+
+def test_workbook_is_not_offered_as_current_chapter(client, parent_login, conn_factory):
+    """Текущая глава — свойство учебника: из неё помощник берёт тему недели."""
+    from app.profile.store import add_subject
+    from app.textbooks.store import add_chapter, add_textbook
+
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Математика", year=2026)
+        workbook = add_textbook(conn, subject, "Тетрадь", kind="workbook")
+        add_chapter(conn, workbook, "Упражнения 1-20", number="1")
+
+    parent_login()
+    page = client.get("/child/1")
+
+    assert "Упражнения 1-20" not in page.text
+
+
+def test_parent_adds_a_workbook_through_the_form(client, parent_login, conn_factory):
+    from app.profile.store import add_subject
+
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Математика", year=2026)
+
+    parent_login()
+    client.post(
+        "/parent/textbooks",
+        data={
+            "subject_id": str(subject),
+            "child_id": "1",
+            "title": "Тетрадь по математике",
+            "kind": "workbook",
+        },
+    )
+
+    with conn_factory() as conn:
+        row = conn.execute(
+            "SELECT kind FROM textbook WHERE title = ?", ("Тетрадь по математике",)
+        ).fetchone()
+    assert row["kind"] == "workbook"

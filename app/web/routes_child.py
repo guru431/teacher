@@ -158,14 +158,15 @@ def child_card(
     child = _visible_child(conn, account, child_id)
     today = now().date()
     subjects = list_subjects(conn, child_id)
-    textbooks = {row["id"]: list_textbooks(conn, row["id"]) for row in subjects}
-    current = {
-        book["id"]: get_current_chapter(conn, book["id"])
-        for books in textbooks.values()
-        for book in books
-    }
-    # Главы нужны только родителю — для выбора текущей прямо здесь. Ребёнку их
-    # список не показывается и не запрашивается.
+    # Два списка, а не один с фильтром в шаблоне: раздельный учёт — это то, что
+    # видит родитель, и решаться он должен запросом, а не разметкой.
+    textbooks = {row["id"]: list_textbooks(conn, row["id"], kind="textbook") for row in subjects}
+    workbooks = {row["id"]: list_textbooks(conn, row["id"], kind="workbook") for row in subjects}
+    all_books = [book for books in (*textbooks.values(), *workbooks.values()) for book in books]
+    current = {book["id"]: get_current_chapter(conn, book["id"]) for book in all_books}
+    # Главы нужны только родителю — для выбора текущей прямо здесь, и только у
+    # учебника: тетрадь текущей главой не отмечают. Ребёнку их список не
+    # показывается и не запрашивается.
     chapters = (
         {
             book["id"]: list_chapters(conn, book["id"])
@@ -201,6 +202,7 @@ def child_card(
                 else None
             ),
             "textbooks": textbooks,
+            "workbooks": workbooks,
             "current": current,
             "chapters": chapters,
             # Карточку открывают и ребёнок, и родитель, а вид задан ребёнком:

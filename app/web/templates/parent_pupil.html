@@ -40,7 +40,9 @@
       </div>
     </header>
 
-    {% for book in entry['textbooks'] %}
+    {# Разметка книги одна на оба вида: у тетради те же поля, тот же файл и то
+       же оглавление. Различается только список, в котором она стоит. #}
+    {% macro book_block(book) %}
     {% set textbook = book['row'] %}
     <div class="book-block">
       <div class="book-head">
@@ -156,17 +158,25 @@
               <input name="year" type="number" min="1900" max="2100" value="{{ textbook['year'] or '' }}">
             </label>
             <button class="button button-soft" type="submit">Сохранить</button>
-            <a class="link-quiet" href="{{ base }}/parent/delete/textbook/{{ textbook['id'] }}">Удалить учебник</a>
+            <a class="link-quiet" href="{{ base }}/parent/delete/{{ textbook['kind'] }}/{{ textbook['id'] }}">Удалить</a>
           </form>
         </details>
       </div>
     </div>
-    {% endfor %}
+    {% endmacro %}
+
+    <p class="section-kicker">Учебники</p>
+    {% for book in entry['textbooks'] %}{{ book_block(book) }}{% endfor %}
+    {% if not entry['textbooks'] %}<p class="muted">Учебников пока нет.</p>{% endif %}
+
+    <p class="section-kicker">Рабочие тетради</p>
+    {% for book in entry['workbooks'] %}{{ book_block(book) }}{% endfor %}
+    {% if not entry['workbooks'] %}<p class="muted">Рабочих тетрадей пока нет.</p>{% endif %}
 
     <details class="setup-card">
       <summary>
         <span class="setup-number setup-mint">+</span>
-        <span><strong>Учебник по предмету</strong><small>Название и авторы</small></span>
+        <span><strong>Книга по предмету</strong><small>Учебник или рабочая тетрадь</small></span>
         <span class="summary-arrow" aria-hidden="true">⌄</span>
       </summary>
       <form class="compact-form" method="post" action="{{ base }}/parent/textbooks">
@@ -184,7 +194,14 @@
           <span class="field-label">Редакция <small>необязательно</small></span>
           <input name="edition" maxlength="100" placeholder="Базовый уровень">
         </label>
-        <button class="button button-soft" type="submit">Добавить учебник</button>
+        <label class="field field-small">
+          <span class="field-label">Вид</span>
+          <select name="kind">
+            <option value="textbook">Учебник</option>
+            <option value="workbook">Рабочая тетрадь</option>
+          </select>
+        </label>
+        <button class="button button-soft" type="submit">Добавить книгу</button>
       </form>
     </details>
 

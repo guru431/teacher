@@ -111,6 +111,14 @@ KINDS: dict[str, Kind] = {
         title_sql="SELECT title FROM textbook WHERE id = ?",
         dependants=(("глав", "SELECT COUNT(*) FROM chapter WHERE textbook_id = ?"),),
     ),
+    # Та же таблица, другое слово: «Удалить учебник?» над рабочей тетрадью
+    # родитель читает как ошибку и жмёт «отмена».
+    "workbook": Kind(
+        what="рабочую тетрадь",
+        table="textbook",
+        title_sql="SELECT title FROM textbook WHERE id = ?",
+        dependants=(("глав", "SELECT COUNT(*) FROM chapter WHERE textbook_id = ?"),),
+    ),
     "chapter": Kind(
         what="главу",
         table="chapter",
