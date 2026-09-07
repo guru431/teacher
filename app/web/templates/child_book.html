@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block title %}{{ book['title'] }}{% endblock %}
+{% block content %}
+{% set file_url = base ~ '/child/' ~ child['id'] ~ '/book/' ~ book['id'] ~ '/file' %}
+<section class="section-block" aria-labelledby="book-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">{% if book['kind'] == 'workbook' %}Рабочая тетрадь{% else %}Учебник{% endif %}</p>
+      <h1 id="book-title">{{ book['title'] }}</h1>
+      {% if book['authors'] %}<p class="muted">{{ book['authors'] }}{% if book['year'] %}, {{ book['year'] }}{% endif %}</p>{% endif %}
+    </div>
+  </div>
+
+  {% if book['file_path'] %}
+  {# Открывается новой вкладкой: страницы сервиса запрещено вставлять в кадр
+     (`frame-ancestors 'none'`), и встроить просмотрщик в эту страницу нельзя,
+     не ослабив политику для соседей по example.com. #}
+  <p class="button-row">
+    <a class="button button-primary" href="{{ file_url }}" target="_blank" rel="noopener">Открыть книгу</a>
+    <a class="button button-soft" href="{{ file_url }}?download=1">Скачать</a>
+  </p>
+  {% else %}
+  <p class="muted">Файл к этой книге не приложен — есть только описание и оглавление.</p>
+  {% endif %}
+
+  {% if chapters %}
+  <ul class="chapter-list">
+    {% for chapter in chapters %}
+    <li class="{% if chapter['is_current'] %}is-current{% endif %}">
+      {% if chapter['number'] %}<span class="chapter-no">{{ chapter['number'] }}</span>{% endif %}
+      {% if book['file_path'] and chapter['page_from'] %}
+      <a href="{{ file_url }}#page={{ chapter['page_from'] }}" target="_blank" rel="noopener">{{ chapter['title'] }}</a>
+      <small>с. {{ chapter['page_from'] }}</small>
+      {% else %}
+      {{ chapter['title'] }}
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="muted">Оглавления пока нет.</p>
+  {% endif %}
+</section>
+
+<a class="back-link" href="{{ base }}/child/{{ child['id'] }}"><span aria-hidden="true">←</span> К карточке</a>
+{% endblock %}

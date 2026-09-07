@@ -85,6 +85,33 @@ def _download_name(title: str) -> str:
     return f"{safe or 'книга'}.pdf"
 
 
+@router.get("/child/{child_id}/book/{book_id}")
+def book_screen(
+    request: Request,
+    child_id: int,
+    book_id: int,
+    account: dict = Depends(current_account),
+    conn: sqlite3.Connection = Depends(get_conn),
+):
+    """Обложка книги: чем она является, что в ней есть и как её открыть."""
+    child = _visible_child(conn, account, child_id)
+    book = _child_book(conn, child_id, book_id)
+    return templates.TemplateResponse(
+        request,
+        "child_book.html",
+        {
+            "child": child,
+            "book": book,
+            "chapters": list_chapters(conn, book_id),
+            "view_classes": view_classes(child),
+            "authenticated": True,
+            "is_parent": account["role"] == "parent",
+            "active_page": "child",
+            **template_globals(),
+        },
+    )
+
+
 @router.get("/child/{child_id}/book/{book_id}/file")
 def book_file(
     child_id: int,

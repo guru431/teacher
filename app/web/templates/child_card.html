@@ -5,8 +5,9 @@
    из неё помощник берёт тему недели, и у тетради её не бывает. #}
 {% macro book_item(book, with_chapter_form) %}
               <li>
-                <span class="book-title">{{ book['title'] }}</span>
+                <a class="book-title" href="{{ base }}/child/{{ child['id'] }}/book/{{ book['id'] }}">{{ book['title'] }}</a>
                 {% if book['authors'] %}<small>{{ book['authors'] }}</small>{% endif %}
+                {% if book['file_path'] %}<small class="book-has-file">файл есть</small>{% endif %}
                 {% if current[book['id']] %}
                 <span class="current-chapter"><span aria-hidden="true">●</span> Сейчас: {{ current[book['id']]['title'] }}</span>
                 {% endif %}

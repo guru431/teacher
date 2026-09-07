@@ -372,7 +372,10 @@ select { cursor: pointer; }
 /* Выбор текущей главы в карточке: место, куда родитель и так смотрит */
 .chapter-pick { display: flex; margin-top: 7px; flex-wrap: wrap; align-items: center; gap: 7px; }
 .chapter-pick select { min-width: 0; flex: 1 1 170px; min-height: 38px; padding: 6px 10px; font-size: .82rem; }
-.book-title { overflow-wrap: anywhere; }
+/* Название книги — ссылка на её экран: читается как заголовок, а не как ссылка
+   в тексте, иначе список предметов превращается в синее полотно */
+.book-title { overflow-wrap: anywhere; color: var(--violet-dark); font-weight: 800; text-decoration: none; }
+.book-title:hover { text-decoration: underline; }
 .books-list small { color: var(--muted); font-weight: 550; }
 .current-chapter { width: fit-content; margin-top: 5px; padding: 5px 9px; color: #22715e; background: var(--mint-soft); font-size: .73rem; }
 .current-chapter span { font-size: .48rem; }
