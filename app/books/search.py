@@ -13,12 +13,17 @@
 """
 
 import html
+import ipaddress
 import logging
 import re
+import socket
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
 
 from app.errors import Invalid
 
@@ -32,6 +37,9 @@ DOWNLOAD_TIMEOUT = 60
 # Без User-Agent каталог отвечает отказом.
 AGENT = "Mozilla/5.0 (compatible; teacher/1.0)"
 MAX_CANDIDATES = 10
+# Пустышка в килобайт и подменённый архив на гигабайт одинаково не учебник.
+MIN_PDF_BYTES = 100 * 1024
+MAX_PDF_BYTES = 200 * 1024 * 1024
 
 # Страница книги в каталоге: числовой идентификатор и .html. Служебные адреса
 # (index.php?do=…) и разделы (/5-klass/) под шаблон не попадают.
@@ -134,3 +142,86 @@ def direct_file_on(page_url: str) -> str | None:
     """Прямая ссылка на PDF на странице кандидата, если она там есть."""
     files = direct_files(_fetch_text(page_url))
     return files[0] if files else None
+
+
+def is_public_url(url: str) -> bool:
+    """Ссылка ведёт наружу, а не внутрь дома.
+
+    Адрес приходит формой, а запрос по нему делает сервер: на хосте рядом
+    живут forward proxy, пускающий всю LAN без пароля, и локальные модели на storage-host.
+    Без этой проверки форма «приложить по ссылке» превращается в способ
+    сходить по внутреннему адресу чужими руками.
+    """
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    try:
+        infos = socket.getaddrinfo(parsed.hostname, None)
+    except (socket.gaierror, UnicodeError):
+        return False
+    for info in infos:
+        address = ipaddress.ip_address(info[4][0])
+        if (
+            address.is_private
+            or address.is_loopback
+            or address.is_link_local
+            or address.is_reserved
+        ):
+            return False
+    return True
+
+
+def check_pdf(head: bytes, content_type: str) -> None:
+    """Это действительно PDF, а не страница с правильным заголовком."""
+    if "application/pdf" not in content_type.lower():
+        raise Invalid("По этой ссылке не PDF, а страница сайта.")
+    if not head.startswith(b"%PDF"):
+        raise Invalid("Файл по этой ссылке не открывается как PDF.")
+
+
+def fetch_pdf(url: str) -> bytes:
+    """Скачать PDF по ссылке. Сетевой вызов.
+
+    Чтение обрывается на верхней границе, а не проверяется после: подменённый
+    гигабайтный архив иначе успел бы занять память и шару, пока это выяснится.
+    """
+    if not is_public_url(url):
+        raise Invalid("Такую ссылку скачать нельзя — нужен обычный адрес в интернете.")
+
+    request = urllib.request.Request(url, headers={"User-Agent": AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=DOWNLOAD_TIMEOUT) as answer:
+            content_type = answer.headers.get("Content-Type", "")
+            data = answer.read(MAX_PDF_BYTES + 1)
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        log.warning("файл не скачался (%s)", type(error).__name__)
+        raise Invalid("Файл по этой ссылке не скачался. Попробуйте другой.") from error
+
+    check_pdf(data[:8], content_type)
+    if len(data) < MIN_PDF_BYTES:
+        raise Invalid("Файл слишком мал для книги — похоже, это не она.")
+    if len(data) > MAX_PDF_BYTES:
+        raise Invalid("Файл больше 200 МБ — это не школьный учебник.")
+    return data
+
+
+def attach_from_url(
+    conn, textbook_id: int, url: str, files_root: Path, moment: datetime
+) -> None:
+    """Скачать книгу и приложить её к записи — как если бы файл прислали формой.
+
+    Дальше книга ничем не отличается от приложенной руками: тот же `attach_file`,
+    тот же разбор. Скан без текстового слоя так же честно объявляется сканом —
+    файл при этом остаётся приложенным, со статусом `failed`.
+    """
+    from app.textbooks.store import attach_file, parse_file
+
+    data = fetch_pdf(url)
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as staged:
+        staged.write(data)
+        staged_path = Path(staged.name)
+    try:
+        attach_file(conn, textbook_id, staged_path, files_root, moment)
+        parse_file(conn, textbook_id)
+    finally:
+        staged_path.unlink(missing_ok=True)

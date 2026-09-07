@@ -109,3 +109,43 @@ def test_catalogue_finds_a_textbook_by_author():
     found = find("Математика 5 класс", "Виленкин", 5, "textbook")
 
     assert any("виленкин" in item.title.lower() for item in found)
+
+
+def test_html_pretending_to_be_a_book_is_rejected():
+    """Страница-заглушка с верным заголовком положила бы в библиотеку HTML."""
+    from app.books.search import check_pdf
+    from app.errors import Invalid
+
+    with pytest.raises(Invalid):
+        check_pdf(b"<!doctype html><html>", "application/pdf")
+
+
+def test_wrong_content_type_is_rejected():
+    from app.books.search import check_pdf
+    from app.errors import Invalid
+
+    with pytest.raises(Invalid):
+        check_pdf(b"%PDF-1.7", "text/html; charset=utf-8")
+
+
+def test_real_pdf_passes():
+    from app.books.search import check_pdf
+
+    check_pdf(b"%PDF-1.7\n%\xe2\xe3", "application/pdf")
+
+
+def test_service_does_not_fetch_its_own_network():
+    """Ссылка приходит формой: на хосте рядом живут forward proxy и локальные модели."""
+    from app.books.search import is_public_url
+
+    assert not is_public_url("http://127.0.0.1:11434/api/tags")
+    assert not is_public_url("http://localhost/teacher/parent/")
+    assert not is_public_url("file:///etc/passwd")
+    assert not is_public_url("не ссылка вовсе")
+
+
+@pytest.mark.integration
+def test_public_address_passes_the_check():
+    from app.books.search import is_public_url
+
+    assert is_public_url("https://11klasov.net/")
