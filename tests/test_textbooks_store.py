@@ -145,3 +145,32 @@ def test_scanned_textbook_is_recognised_page_by_page(
     # Глава из оглавления дополнена текстом, а не продублирована.
     assert titles.count("Сравнение дробей") == 1
     assert "Равные дроби" in dict((r["title"], r["text"]) for r in chapters)["Сравнение дробей"]
+
+
+def test_book_is_a_textbook_until_said_otherwise(conn, subject_id):
+    """Все книги, заведённые до появления тетрадей, — учебники."""
+    book = add_textbook(conn, subject_id, "Математика 5 класс")
+
+    row = conn.execute("SELECT kind FROM textbook WHERE id = ?", (book,)).fetchone()
+    assert row["kind"] == "textbook"
+
+
+def test_workbook_and_textbook_are_listed_apart(conn, subject_id):
+    add_textbook(conn, subject_id, "Математика 5 класс")
+    add_textbook(conn, subject_id, "Математика 5 класс. Рабочая тетрадь", kind="workbook")
+
+    books = list_textbooks(conn, subject_id, kind="textbook")
+    workbooks = list_textbooks(conn, subject_id, kind="workbook")
+
+    assert [row["title"] for row in books] == ["Математика 5 класс"]
+    assert [row["title"] for row in workbooks] == ["Математика 5 класс. Рабочая тетрадь"]
+    # Без фильтра — по-прежнему обе: поиску и удалению вид безразличен.
+    assert len(list_textbooks(conn, subject_id)) == 2
+
+
+def test_unknown_book_kind_is_an_input_error(conn, subject_id):
+    """400, а не IntegrityError из глубины: это ожидаемая ошибка ввода."""
+    from app.errors import Invalid
+
+    with pytest.raises(Invalid):
+        add_textbook(conn, subject_id, "Задачник", kind="problem-book")

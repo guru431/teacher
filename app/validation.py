@@ -33,6 +33,7 @@ NOTE_MAX = 200
 WEEKDAY_MIN, WEEKDAY_MAX = 1, 7
 LESSON_NO_MIN, LESSON_NO_MAX = 0, 12
 WEEK_PARITIES = ("every", "odd", "even")
+BOOK_KINDS = ("textbook", "workbook")
 
 # Управляющие символы: перевод строки в имени ломает разметку списков и логов,
 # а «пустой» символ вроде \x00 обрывает строку внутри SQLite.
@@ -197,3 +198,15 @@ def clean_password(value: str | None, *, min_length: int = CHILD_PASSWORD_MIN) -
     if len(password) > PASSWORD_MAX:
         raise Invalid(f"Пароль длиннее {PASSWORD_MAX} знаков.")
     return password
+
+
+def clean_book_kind(value: str | None) -> str:
+    """Вид книги: учебник или рабочая тетрадь.
+
+    Пусто — учебник: так заведены все записи до появления тетрадей, и так
+    приходит форма, в которой поле не показывают.
+    """
+    kind = (value or "textbook").strip()
+    if kind not in BOOK_KINDS:
+        raise Invalid("Вид книги — учебник или рабочая тетрадь.")
+    return kind

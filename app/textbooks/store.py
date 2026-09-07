@@ -10,6 +10,7 @@ from app.validation import (
     CHAPTER_NUMBER_MAX,
     EDITION_MAX,
     TITLE_MAX,
+    clean_book_kind,
     clean_optional_text,
     clean_publish_year,
     clean_text,
@@ -23,16 +24,18 @@ def add_textbook(
     authors: str | None = None,
     edition: str | None = None,
     year: int | None = None,
+    kind: str = "textbook",
 ) -> int:
     cursor = conn.execute(
-        "INSERT INTO textbook (subject_id, title, authors, edition, year)"
-        " VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO textbook (subject_id, title, authors, edition, year, kind)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
         (
             subject_id,
             clean_text(title, field="Название", max_length=TITLE_MAX),
             clean_optional_text(authors, field="Авторы", max_length=AUTHORS_MAX),
             clean_optional_text(edition, field="Редакция", max_length=EDITION_MAX),
             clean_publish_year(year),
+            clean_book_kind(kind),
         ),
     )
     conn.commit()
@@ -63,10 +66,20 @@ def update_textbook(
         raise NotFound("Такого учебника нет.")
 
 
-def list_textbooks(conn: sqlite3.Connection, subject_id: int) -> list[sqlite3.Row]:
+def list_textbooks(
+    conn: sqlite3.Connection, subject_id: int, kind: str | None = None
+) -> list[sqlite3.Row]:
+    """Книги предмета. `kind=None` — все: поиску, удалению и выгрузке вид безразличен."""
+    if kind is None:
+        return list(
+            conn.execute(
+                "SELECT * FROM textbook WHERE subject_id = ? ORDER BY title", (subject_id,)
+            )
+        )
     return list(
         conn.execute(
-            "SELECT * FROM textbook WHERE subject_id = ? ORDER BY title", (subject_id,)
+            "SELECT * FROM textbook WHERE subject_id = ? AND kind = ? ORDER BY title",
+            (subject_id, clean_book_kind(kind)),
         )
     )
 
