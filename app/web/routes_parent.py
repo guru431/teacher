@@ -10,6 +10,7 @@ from fastapi.templating import Jinja2Templates
 
 from app.accounts import create_account, end_all_sessions, set_login, set_password
 from app.backup import DEFAULT_KEEP_DAYS
+from app.books.search import attach_from_url, direct_file_on, find
 from app.clock import now
 from app.config import get_settings
 from app.deletion import delete_record, describe_deletion, last_parent_account
@@ -736,6 +737,68 @@ async def upload_textbook_file(
     finally:
         staged_path.unlink(missing_ok=True)
     return _back_to_child(child_id)
+
+
+@router.post("/books/{textbook_id}/find")
+def find_book_file(
+    request: Request,
+    textbook_id: int,
+    child_id: int | None = Form(None),
+    conn: sqlite3.Connection = Depends(get_conn),
+):
+    """Найти файл книги в каталоге и приложить его, если он добывается.
+
+    Отвечает 303 ровно тогда, когда что-то записал: файл добыт и приложен —
+    возврат к ученику. Если файл за регистрацией, записывать нечего, и здесь
+    появляется список ссылок: повторная отправка этой формы безвредна, а
+    искать заново при обновлении страницы правильнее, чем показывать вчерашнюю
+    выдачу.
+
+    Ребёнок сюда не попадает: роутер целиком закрыт `require_parent`, и это
+    настройка, а не учебное действие.
+    """
+    book = conn.execute("SELECT * FROM textbook WHERE id = ?", (textbook_id,)).fetchone()
+    if book is None:
+        raise NotFound("Такой книги нет.")
+
+    grade = conn.execute(
+        "SELECT c.grade FROM child c JOIN subject s ON s.child_id = c.id WHERE s.id = ?",
+        (book["subject_id"],),
+    ).fetchone()
+    candidates = find(
+        book["title"], book["authors"], grade["grade"] if grade else None, book["kind"]
+    )
+
+    direct = direct_file_on(candidates[0].url) if candidates else None
+    if direct:
+        attach_from_url(conn, textbook_id, direct, get_settings().files_root, now())
+        return _back_to_pupil(child_id)
+
+    return templates.TemplateResponse(
+        request,
+        "parent_book_find.html",
+        {
+            "book": book,
+            "child_id": child_id,
+            "candidates": candidates,
+            "authenticated": True,
+            "is_parent": True,
+            "active_page": "parent",
+            **template_globals(),
+        },
+    )
+
+
+@router.post("/books/{textbook_id}/attach-url")
+def attach_book_by_url(
+    textbook_id: int,
+    url: str = Form(...),
+    child_id: int | None = Form(None),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    """Приложить книгу по ссылке, выбранной родителем из списка."""
+    attach_from_url(conn, textbook_id, url, get_settings().files_root, now())
+    return _back_to_pupil(child_id)
 
 
 @router.post("/textbooks/{textbook_id}/outline")

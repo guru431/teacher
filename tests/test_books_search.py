@@ -149,3 +149,89 @@ def test_public_address_passes_the_check():
     from app.books.search import is_public_url
 
     assert is_public_url("https://11klasov.net/")
+
+
+def test_found_file_is_attached_without_asking(client, parent_login, conn_factory, monkeypatch):
+    """Нашёлся файл — сервис его кладёт и уводит родителя обратно к ученику."""
+    from app.profile.store import add_subject
+    from app.textbooks.store import add_textbook
+
+    with conn_factory() as conn:
+        book = add_textbook(conn, add_subject(conn, 1, "Математика", year=2026), "Математика 5")
+
+    monkeypatch.setattr(
+        "app.web.routes_parent.find",
+        lambda title, authors, grade, kind: [
+            Candidate(title="Математика. 5 класс", url="https://example.org/1.html")
+        ],
+    )
+    monkeypatch.setattr(
+        "app.web.routes_parent.direct_file_on", lambda url: "https://example.org/1.pdf"
+    )
+    attached = {}
+    monkeypatch.setattr(
+        "app.web.routes_parent.attach_from_url",
+        lambda conn, book_id, url, root, moment: attached.update({"url": url, "book": book_id}),
+    )
+
+    parent_login()
+    answer = client.post(
+        f"/parent/books/{book}/find", data={"child_id": "1"}, follow_redirects=False
+    )
+
+    assert answer.status_code == 303
+    assert attached == {"url": "https://example.org/1.pdf", "book": book}
+
+
+def test_file_behind_registration_is_offered_as_a_link(
+    client, parent_login, conn_factory, monkeypatch
+):
+    """Так устроен so.11klasov.net: страницу нашли, файл — за логином."""
+    from app.profile.store import add_subject
+    from app.textbooks.store import add_textbook
+
+    with conn_factory() as conn:
+        book = add_textbook(conn, add_subject(conn, 1, "Математика", year=2026), "Математика 5")
+
+    monkeypatch.setattr(
+        "app.web.routes_parent.find",
+        lambda title, authors, grade, kind: [
+            Candidate(title="Математика. 5 класс", url="https://example.org/1.html")
+        ],
+    )
+    monkeypatch.setattr("app.web.routes_parent.direct_file_on", lambda url: None)
+
+    parent_login()
+    page = client.post(f"/parent/books/{book}/find", data={"child_id": "1"})
+
+    assert page.status_code == 200
+    assert "https://example.org/1.html" in page.text
+    assert "Математика. 5 класс" in page.text
+
+
+def test_search_finding_nothing_says_so(client, parent_login, conn_factory, monkeypatch):
+    from app.profile.store import add_subject
+    from app.textbooks.store import add_textbook
+
+    with conn_factory() as conn:
+        book = add_textbook(conn, add_subject(conn, 1, "Математика", year=2026), "Математика 5")
+
+    monkeypatch.setattr("app.web.routes_parent.find", lambda title, authors, grade, kind: [])
+
+    parent_login()
+    page = client.post(f"/parent/books/{book}/find", data={"child_id": "1"})
+
+    assert page.status_code == 200
+    assert "не нашёл" in page.text.lower()
+
+
+def test_child_cannot_search_for_files(client, child_login, conn_factory):
+    from app.profile.store import add_subject
+    from app.textbooks.store import add_textbook
+
+    with conn_factory() as conn:
+        book = add_textbook(conn, add_subject(conn, 1, "Математика", year=2026), "Математика 5")
+
+    child_login()
+
+    assert client.post(f"/parent/books/{book}/find", data={"child_id": "1"}).status_code == 403

@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}Поиск файла · {{ book['title'] }}{% endblock %}
+{% block content %}
+<section class="section-block" aria-labelledby="find-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Поиск файла</p>
+      <h1 id="find-title">{{ book['title'] }}</h1>
+    </div>
+  </div>
+
+  {% if candidates %}
+  {# Файл добыть не удалось: на этих сайтах он за регистрацией. Найденное всё
+     равно показывается — выбросить его значило бы выбросить уже сделанную
+     работу и заставить родителя искать то же самое руками. #}
+  <p class="muted">Сам файл скачать не вышло — он за регистрацией. Вот что нашлось:
+     откройте страницу, скачайте файл и приложите его формой в карточке, либо
+     вставьте прямую ссылку на PDF.</p>
+  <ul class="books-list">
+    {% for candidate in candidates %}
+    <li>
+      <a href="{{ candidate.url }}" target="_blank" rel="noopener noreferrer">{{ candidate.title }}</a>
+    </li>
+    {% endfor %}
+  </ul>
+
+  <form class="compact-form" method="post" action="{{ base }}/parent/books/{{ book['id'] }}/attach-url">
+    <input type="hidden" name="child_id" value="{{ child_id or '' }}">
+    <label class="field field-wide">
+      <span class="field-label">Прямая ссылка на PDF</span>
+      <input name="url" type="url" placeholder="https://…/kniga.pdf" required>
+    </label>
+    <button class="button button-primary" type="submit">Скачать и приложить</button>
+  </form>
+  {% else %}
+  <p class="muted">Каталог не нашёл эту книгу. Приложите файл сами — формой в карточке ученика.</p>
+  {% endif %}
+</section>
+
+<a class="back-link" href="{{ base }}/parent/child/{{ child_id }}"><span aria-hidden="true">←</span> К настройке ученика</a>
+{% endblock %}

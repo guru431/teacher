@@ -58,6 +58,15 @@
         </span>
       </div>
 
+      {# Поиск идёт в интернет и потому только по нажатию: фоновых обходов
+         каталогов сервис не делает. #}
+      {% if not textbook['file_path'] %}
+      <form method="post" action="{{ base }}/parent/books/{{ textbook['id'] }}/find">
+        <input type="hidden" name="child_id" value="{{ child['id'] }}">
+        <button class="button button-soft button-tiny" type="submit">Найти файл</button>
+      </form>
+      {% endif %}
+
       {% if book['chapters'] %}
       <ul class="chapter-list">
         {% for chapter in book['chapters'] %}
