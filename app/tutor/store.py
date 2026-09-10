@@ -5,18 +5,25 @@
 """
 
 import json
-import re
+import logging
 import sqlite3
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
+from app.clock import local_date
 from app.errors import Invalid, NotFound
 from app.llm import LLMUnavailable, ask
-from app.tutor import dialog, guard
+from app.tutor import dialog, guard, numbers
 from app.validation import clean_multiline_text
+
+log = logging.getLogger("teacher.tutor")
 
 TASK_TEXT_MAX = 2000
 ANSWER_MAX = 200
+# Сколько раз можно ответить наугад, прежде чем помощник попросит рассказать
+# ход решения. Без границы проверка ответа превращается в перебор: сверка
+# бесплатная и мгновенная, и подобрать двузначное число — минута работы.
+ANSWER_ATTEMPTS_MAX = 5
 # Интервалы повторения в сутках по длине серии верных ответов. Ошибка не
 # обнуляет прогресс, а возвращает тему в начало списка — иначе один промах
 # стирает месяц работы, и ребёнок перестаёт пробовать.
@@ -60,6 +67,53 @@ def add_task(
     )
     conn.commit()
     return int(cursor.lastrowid)
+
+
+SOLVE = (
+    "Реши школьную задачу и верни ТОЛЬКО итоговый ответ — число или короткую"
+    " фразу, без хода решения, без пояснений и без единиц, если их нет в"
+    " вопросе. Если задача не решается однозначно, ответь одним словом:"
+    " неизвестно.\n\nЗадача: "
+)
+# Что модель отвечает, когда решить не смогла. Такой «ответ» хуже отсутствия:
+# сверка объявила бы неверным любое решение ребёнка.
+_NOT_SOLVED = ("неизвестно", "не знаю", "нет ответа", "unknown")
+
+
+def solve(conn: sqlite3.Connection, task_id: int) -> str | None:
+    """Найти эталонный ответ задачи и запомнить его. Возвращает ответ или None.
+
+    Отдельный вызов отдельной ролью, а не часть диалога: эталон нужен, чтобы
+    сверять ответ ребёнка и чтобы стражу было с чем сравнивать реплику, — и он
+    не попадает в контекст разбора вовсе. Того, чего в контексте нет, оттуда и
+    не утечёт; это по-прежнему главная защита, а страж — второй замок.
+
+    Модель может не ответить (Ollama лежит, лимит исчерпан) или честно сказать
+    «неизвестно» — тогда эталона нет, и это не ошибка: разбор идёт как прежде,
+    а «Проверить» отвечает, что сверять нечем.
+    """
+    task = conn.execute("SELECT text FROM task WHERE id = ?", (task_id,)).fetchone()
+    if task is None:
+        raise NotFound("Такой задачи нет.")
+
+    try:
+        reply = ask(
+            conn,
+            "solver",
+            [{"role": "user", "content": SOLVE + task["text"]}],
+            temperature=0.0,
+            max_tokens=120,
+        )
+    except LLMUnavailable:
+        log.info("solver: эталон не получен, разбор идёт без сверки")
+        return None
+
+    answer = " ".join(reply.text.split())[:ANSWER_MAX]
+    if not answer or answer.casefold().rstrip(".!") in _NOT_SOLVED:
+        return None
+    conn.execute("UPDATE task SET answer = ? WHERE id = ?", (answer, task_id))
+    conn.commit()
+    return answer
 
 
 def start_session(
@@ -217,37 +271,101 @@ def finish(
     conn.commit()
 
 
+NO_REFERENCE = (
+    "Эталона у меня для этой задачи нет, так что сверить не с чем. Расскажи,"
+    " как ты получил такой ответ, — по ходу решения сразу видно, сходится ли."
+)
+UNREADABLE = "Не понял запись. Напиши ответ числом — например, 15 или 1,5."
+RIGHT = "Верно! И это ты решил сам."
+WRONG = (
+    "Пока не сходится. Прикинь примерно, каким должен быть ответ, и проверь"
+    " последний шаг — где именно расходится?"
+)
+ENOUGH_GUESSING = (
+    "Мы перебрали уже много вариантов. Давай не угадывать: расскажи, как ты"
+    " считал, и найдём место, где сбилось."
+)
+
+
+def reopen_with_parent(
+    conn: sqlite3.Connection, session_id: int, child_id: int, note: str, moment: datetime
+) -> None:
+    """Взрослый пишет в разбор и открывает его заново.
+
+    «Застрял» становится приостановкой, а не концом: ребёнок возвращается к
+    тому же разбору со всей историей, а реплика родителя стоит в ней наравне с
+    подсказками помощника — видно, где объяснил человек, а где модель.
+    """
+    session_of(conn, session_id, child_id)
+    _remember(conn, session_id, "parent", clean_multiline_text(
+        note, field="Сообщение", max_length=1000
+    ), moment)
+    conn.execute(
+        "UPDATE session SET ended_at = NULL, outcome = NULL WHERE id = ?", (session_id,)
+    )
+    conn.commit()
+
+
+def waiting_for_an_adult(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Разборы, из которых ребёнок позвал взрослого. Для экрана семьи.
+
+    Без этого списка кнопка «позвать взрослого» звала в пустоту: ребёнок
+    нажимал, видел «позови взрослого», а взрослый был на работе и не узнавал
+    об этом никогда.
+    """
+    return list(
+        conn.execute(
+            "SELECT s.id, s.child_id, s.ended_at, c.name AS child_name,"
+            " t.text AS task_text"
+            " FROM session s JOIN child c ON c.id = s.child_id"
+            " JOIN task t ON t.id = s.task_id"
+            " WHERE s.outcome = 'gave_up' ORDER BY s.id DESC LIMIT 20"
+        )
+    )
+
+
 def check_answer(
     conn: sqlite3.Connection, session_id: int, child_id: int, given: str, moment: datetime
 ) -> bool | None:
-    """Сверить ответ ребёнка с эталоном. `None` — эталона нет, сверять нечем.
+    """Сверить ответ ребёнка с эталоном. `None` — сверить нечем.
 
     Сверка идёт здесь, а не моделью: числа сравниваются как числа, и «1,5»
     равно «1.5». Модель для этого не нужна и ошибалась бы.
+
+    Ответ всегда получает ответную реплику. Раньше её не было вовсе: кнопка
+    «Проверить» добавляла в разбор «Мой ответ: 15» и молчала — ни «верно», ни
+    «неверно», ни «сверять нечем». Реплика пишется от помощника, поэтому
+    видна и ребёнку на экране, и родителю в истории.
     """
     session = session_of(conn, session_id, child_id)
+    if session["ended_at"]:
+        raise Invalid("Этот разбор уже закончен.")
     expected = session["task_answer"]
     _remember(conn, session_id, "child", f"Мой ответ: {given}", moment, stage=session["stage"])
+
     if not expected:
+        _remember(conn, session_id, "helper", NO_REFERENCE, moment, stage=session["stage"])
         return None
 
-    correct = _same_answer(given, expected)
+    correct = numbers.same_answer(given, expected)
+    if correct is None:
+        _remember(conn, session_id, "helper", UNREADABLE, moment, stage=session["stage"])
+        return None
     if correct:
+        _remember(conn, session_id, "helper", RIGHT, moment, stage=session["stage"])
         finish(conn, session_id, child_id, "solved", moment)
-    return correct
+        _score_topic(conn, session, correct=True, today=local_date(moment))
+        return True
 
-
-def _same_answer(given: str, expected: str) -> bool:
-    def numbers(text: str) -> list[float]:
-        return [
-            float(match.group().replace(",", "."))
-            for match in re.finditer(r"-?\d+(?:[.,]\d+)?", text)
-        ]
-
-    mine, theirs = numbers(given), numbers(expected)
-    if theirs:
-        return mine[-1:] == theirs[-1:]
-    return given.strip().casefold() == expected.strip().casefold()
+    _score_topic(conn, session, correct=False, today=local_date(moment))
+    tried = conn.execute(
+        "SELECT COUNT(*) FROM message WHERE session_id = ? AND role = 'child'"
+        " AND content LIKE 'Мой ответ: %'",
+        (session_id,),
+    ).fetchone()[0]
+    spoken = ENOUGH_GUESSING if tried >= ANSWER_ATTEMPTS_MAX else WRONG
+    _remember(conn, session_id, "helper", spoken, moment, stage=session["stage"])
+    return False
 
 
 def make_practice(
@@ -315,24 +433,105 @@ def _parse_items(text: str) -> list[dict]:
     return [item for item in items if isinstance(item, dict) and item.get("statement")]
 
 
+PRACTICE_ATTEMPTS_MAX = 3
+
+
 def answer_practice(
-    conn: sqlite3.Connection, item_id: int, child_id: int, given: str
+    conn: sqlite3.Connection, item_id: int, child_id: int, given: str, today: date
 ) -> bool:
+    """Ответ на похожее задание. Попытки считаются, тема идёт в мастерство.
+
+    Попыток ограниченное число: сверка мгновенная и бесплатная, и без границы
+    очки за практику набираются перебором, а не решением.
+    """
     item = conn.execute(
-        "SELECT p.*, t.child_id FROM practice_item p JOIN task t ON t.id = p.task_id"
-        " WHERE p.id = ?",
+        "SELECT p.*, t.child_id, t.subject_id, t.chapter_id"
+        " FROM practice_item p JOIN task t ON t.id = p.task_id WHERE p.id = ?",
         (item_id,),
     ).fetchone()
     if item is None or item["child_id"] != child_id:
         raise NotFound("Такого задания нет.")
+    if item["correct"] == 1:
+        raise Invalid("Это задание уже решено.")
+    if item["attempts"] >= PRACTICE_ATTEMPTS_MAX:
+        raise Invalid(
+            "Попытки по этому заданию закончились. Разбери его с помощником —"
+            " перебором ответ не выучивается."
+        )
 
-    correct = _same_answer(given, item["answer"])
+    correct = numbers.same_answer(given, item["answer"])
+    if correct is None:
+        raise Invalid(UNREADABLE)
+
     conn.execute(
-        "UPDATE practice_item SET given = ?, correct = ? WHERE id = ?",
+        "UPDATE practice_item SET given = ?, correct = ?, attempts = attempts + 1"
+        " WHERE id = ?",
         (given.strip()[:ANSWER_MAX], int(correct), item_id),
     )
     conn.commit()
+    _score_topic(conn, item, correct=correct, today=today)
     return correct
+
+
+def ensure_topic(
+    conn: sqlite3.Connection, subject_id: int | None, chapter_id: int | None
+) -> int | None:
+    """Тема, к которой относится задача: найти или завести. `None` — темы нет.
+
+    Тема — это отмеченная глава учебника, а не отдельная сущность, которую
+    родитель заводит руками: главы уже есть, они уже привязаны к предмету, и
+    именно из текущей главы помощник берёт тему недели. Отдельный справочник
+    тем пришлось бы наполнять вручную — а таблица `topic` ровно потому и
+    пустовала всё время, что заполнять её было некому.
+
+    Задача без предмета темы не получает: «мастерство вообще», без привязки к
+    предмету, ничего не измеряет и на экране родителя выглядит мусором.
+    """
+    if subject_id is None:
+        return None
+
+    name = "Общие задачи"
+    if chapter_id is not None:
+        chapter = conn.execute(
+            "SELECT title FROM chapter WHERE id = ?", (chapter_id,)
+        ).fetchone()
+        if chapter is None:
+            chapter_id = None
+        else:
+            name = chapter["title"]
+
+    # Поиск и вставка — под одной блокировкой (`BEGIN IMMEDIATE`), как у
+    # периодов расписания: у обычной транзакции SQLite не блокирует читателя, и
+    # два одновременных ответа (планшет ребёнка и открытый экран родителя) оба
+    # увидели бы «темы нет» и завели по своей. Мастерство разделилось бы на две
+    # половины, и обе выглядели бы недоделанными. Уникальным индексом это не
+    # выразить: `chapter_id` бывает NULL, а NULL в SQLite не равен NULL.
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        found = conn.execute(
+            "SELECT id FROM topic WHERE subject_id = ? AND chapter_id IS ?",
+            (subject_id, chapter_id),
+        ).fetchone()
+        if found is not None:
+            return int(found["id"])
+        cursor = conn.execute(
+            "INSERT INTO topic (subject_id, name, chapter_id) VALUES (?, ?, ?)",
+            (subject_id, name[:200], chapter_id),
+        )
+    return int(cursor.lastrowid)
+
+
+def _score_topic(
+    conn: sqlite3.Connection, task: sqlite3.Row, *, correct: bool, today: date
+) -> None:
+    """Записать попытку в мастерство темы этой задачи. Молча, если темы нет.
+
+    Строка `task` (или `session` с полями задачи) приходит целиком: и предмет,
+    и глава, и ребёнок уже прочитаны тем, кто вызывает.
+    """
+    topic_id = ensure_topic(conn, task["subject_id"], task["chapter_id"])
+    if topic_id is not None:
+        update_mastery(conn, task["child_id"], topic_id, correct=correct, today=today)
 
 
 def update_mastery(

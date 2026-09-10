@@ -54,7 +54,11 @@ class Candidate:
 
 
 def build_queries(
-    title: str, authors: str | None = None, grade: int | None = None, kind: str = "textbook"
+    title: str,
+    authors: str | None = None,
+    grade: int | None = None,
+    kind: str = "textbook",
+    isbn: str | None = None,
 ) -> list[str]:
     """Запросы к каталогу от точного к общему.
 
@@ -64,6 +68,10 @@ def build_queries(
     с автором — ничего, потому что на странице тетради фамилия стоит в
     родительном падеже («Виленкина» против введённого «Виленкин»). Отсюда
     лесенка: сначала с автором, потом без него.
+
+    Первой ступенью идёт ISBN, если он есть: это единственный точный
+    идентификатор издания, и попадание по нему не требует угадывать падеж
+    фамилии. Не нашлось — спускаемся к названию.
 
     Слова «рабочая тетрадь» добавляются, только если их нет в названии: иначе
     запрос повторяет сам себя и снова сужается до нуля.
@@ -76,7 +84,11 @@ def build_queries(
     # Автор — одной фамилией: инициалы пишут то «Н.Я.», то «Н. Я.», и лишняя
     # точка так же обнуляет выдачу.
     surname = authors.strip().split()[0] if authors and authors.strip() else ""
-    ladder = [f"{base} {surname}" if surname else base, base]
+    ladder = [
+        (isbn or "").strip(),
+        f"{base} {surname}" if surname else base,
+        base,
+    ]
     return list(dict.fromkeys(query for query in ladder if query))
 
 
@@ -124,14 +136,18 @@ def search(query: str) -> list[Candidate]:
 
 
 def find(
-    title: str, authors: str | None = None, grade: int | None = None, kind: str = "textbook"
+    title: str,
+    authors: str | None = None,
+    grade: int | None = None,
+    kind: str = "textbook",
+    isbn: str | None = None,
 ) -> list[Candidate]:
     """Найти книгу, спускаясь по лесенке запросов до первой непустой выдачи.
 
     Второй запрос уходит только тогда, когда первый ничего не нашёл: у
     точного запроса выдача короткая и верная, и разбавлять её общей незачем.
     """
-    for query in build_queries(title, authors, grade, kind):
+    for query in build_queries(title, authors, grade, kind, isbn):
         found = search(query)
         if found:
             return found
@@ -171,38 +187,70 @@ def is_public_url(url: str) -> bool:
     return True
 
 
+class PublicOnlyRedirects(urllib.request.HTTPRedirectHandler):
+    """Проверять адрес на каждом переходе, а не только исходный.
+
+    Без этого проверка `is_public_url` обходилась одним 302: публичный сайт
+    отвечал перенаправлением на `http://127.0.0.1:18080/…` (forward proxy, пускающий
+    всю LAN без пароля) или на модели storage-host, а `urllib` шёл по нему, нового
+    адреса не сверяя. Это ровно тот SSRF, ради которого проверка и заведена.
+    """
+
+    def redirect_request(self, request, fp, code, msg, headers, newurl):
+        if not is_public_url(newurl):
+            raise Invalid(
+                "Ссылка перенаправляет на внутренний адрес — такой файл не скачиваем."
+            )
+        return super().redirect_request(request, fp, code, msg, headers, newurl)
+
+
+# Каталоги нередко отдают книгу как `application/octet-stream`, и отвергать её
+# по одному заголовку значило бы отказываться от верных файлов. Решает подпись
+# `%PDF` в первых байтах — её подделать нельзя, а заголовок можно.
+_MAYBE_PDF = ("application/pdf", "application/octet-stream", "binary/octet-stream", "")
+
+
 def check_pdf(head: bytes, content_type: str) -> None:
     """Это действительно PDF, а не страница с правильным заголовком."""
-    if "application/pdf" not in content_type.lower():
+    kind = content_type.split(";")[0].strip().lower()
+    if kind not in _MAYBE_PDF:
         raise Invalid("По этой ссылке не PDF, а страница сайта.")
     if not head.startswith(b"%PDF"):
         raise Invalid("Файл по этой ссылке не открывается как PDF.")
 
 
-def fetch_pdf(url: str) -> bytes:
-    """Скачать PDF по ссылке. Сетевой вызов.
+def fetch_pdf_to(url: str, target: Path) -> int:
+    """Скачать PDF по ссылке в файл. Возвращает размер. Сетевой вызов.
 
-    Чтение обрывается на верхней границе, а не проверяется после: подменённый
-    гигабайтный архив иначе успел бы занять память и шару, пока это выяснится.
+    Ответ течёт кусками сразу на диск, а не собирается в память: на хосте
+    свободен примерно гигабайт, а верхняя граница файла — двести мегабайт, и
+    подменённый архив на этой границе занимал бы пятую часть всей памяти
+    машины. Чтение обрывается на границе, а не проверяется после.
     """
     if not is_public_url(url):
         raise Invalid("Такую ссылку скачать нельзя — нужен обычный адрес в интернете.")
 
+    opener = urllib.request.build_opener(PublicOnlyRedirects)
     request = urllib.request.Request(url, headers={"User-Agent": AGENT})
+    size = 0
     try:
-        with urllib.request.urlopen(request, timeout=DOWNLOAD_TIMEOUT) as answer:
-            content_type = answer.headers.get("Content-Type", "")
-            data = answer.read(MAX_PDF_BYTES + 1)
+        with opener.open(request, timeout=DOWNLOAD_TIMEOUT) as answer, target.open("wb") as file:
+            head = answer.read(8)
+            check_pdf(head, answer.headers.get("Content-Type", ""))
+            file.write(head)
+            size = len(head)
+            while chunk := answer.read(1 << 20):
+                size += len(chunk)
+                if size > MAX_PDF_BYTES:
+                    raise Invalid("Файл больше 200 МБ — это не школьный учебник.")
+                file.write(chunk)
     except (urllib.error.URLError, TimeoutError, OSError) as error:
         log.warning("файл не скачался (%s)", type(error).__name__)
         raise Invalid("Файл по этой ссылке не скачался. Попробуйте другой.") from error
 
-    check_pdf(data[:8], content_type)
-    if len(data) < MIN_PDF_BYTES:
+    if size < MIN_PDF_BYTES:
         raise Invalid("Файл слишком мал для книги — похоже, это не она.")
-    if len(data) > MAX_PDF_BYTES:
-        raise Invalid("Файл больше 200 МБ — это не школьный учебник.")
-    return data
+    return size
 
 
 def attach_from_url(
@@ -216,11 +264,10 @@ def attach_from_url(
     """
     from app.textbooks.store import attach_file, parse_file
 
-    data = fetch_pdf(url)
     with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as staged:
-        staged.write(data)
         staged_path = Path(staged.name)
     try:
+        fetch_pdf_to(url, staged_path)
         attach_file(conn, textbook_id, staged_path, files_root, moment)
         parse_file(conn, textbook_id)
     finally:

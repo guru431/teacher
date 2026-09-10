@@ -174,3 +174,90 @@ def test_unknown_book_kind_is_an_input_error(conn, subject_id):
 
     with pytest.raises(Invalid):
         add_textbook(conn, subject_id, "Задачник", kind="problem-book")
+
+
+def test_outline_reads_the_number_with_or_without_a_space(conn, subject_id):
+    """«§ 12. Название» и «§12. Название» — одна и та же глава на бумаге.
+
+    Разбор по первому пробелу уводил первую форму в главу без номера.
+    """
+    from app.textbooks.store import import_outline, list_chapters
+    from app.web.routes_parent import parse_outline
+
+    book = add_textbook(conn, subject_id, "История 5 класс")
+    import_outline(conn, book, parse_outline("§ 12. Древний Египет\n§13. Древняя Греция\nВведение"))
+
+    chapters = {row["title"]: row["number"] for row in list_chapters(conn, book)}
+
+    assert chapters == {"Древний Египет": "12", "Древняя Греция": "13", "Введение": None}
+
+
+def test_two_chapters_with_the_same_title_both_survive(conn, subject_id):
+    """«Повторение» стоит и после первой главы, и после десятой."""
+    from app.textbooks.store import import_outline, list_chapters
+    from app.web.routes_parent import parse_outline
+
+    book = add_textbook(conn, subject_id, "Математика 5 класс")
+    added = import_outline(conn, book, parse_outline("5. Повторение\n12. Повторение"))
+
+    assert added == 2
+    assert [row["number"] for row in list_chapters(conn, book)] == ["5", "12"]
+    # Повторный ввоз того же оглавления по-прежнему ничего не дублирует.
+    assert import_outline(conn, book, parse_outline("5. Повторение\n12. Повторение")) == 0
+
+
+def test_a_task_number_is_not_a_chapter_heading():
+    """`re.IGNORECASE` делал «14. реши задачу» заголовком главы.
+
+    Со страницы берётся один заголовок — первый, — и такое совпадение съедало
+    настоящий.
+    """
+    from app.textbooks.pdf import split_into_chapters
+
+    page = "14. реши задачу про яблоки\n" + "текст страницы " * 10
+    real = "24. Объёмы\n" + "текст главы " * 10
+
+    pieces = split_into_chapters([page, real] * 3, require_text_layer=False)
+
+    assert [piece.number for piece in pieces] == ["24"] * 3
+
+
+def test_reattaching_a_file_does_not_leave_the_old_one_on_the_share(conn, subject_id, tmp_path):
+    """Имя нового файла собирается из времени — старый оставался навсегда."""
+    from app.textbooks.store import attach_file
+
+    book = add_textbook(conn, subject_id, "Математика 5 класс")
+    source = tmp_path / "book.pdf"
+    source.write_bytes(b"%PDF-1.4")
+    root = tmp_path / "files"
+
+    first = attach_file(conn, book, source, root, datetime(2026, 9, 1, 10, 0, tzinfo=UTC))
+    second = attach_file(conn, book, source, root, datetime(2026, 9, 1, 11, 0, tzinfo=UTC))
+
+    assert not first.exists(), "прежний файл книги остался на шаре"
+    assert second.exists()
+
+
+def test_isbn_is_stored_normalised_and_checked(conn, subject_id):
+    """Опечатка в одном знаке даёт формально верный номер чужой книги."""
+    from app.errors import Invalid
+    from app.textbooks.store import update_textbook
+
+    book = add_textbook(conn, subject_id, "Математика 5", isbn="978-5-09-102538-5")
+
+    assert conn.execute(
+        "SELECT isbn FROM textbook WHERE id = ?", (book,)
+    ).fetchone()[0] == "9785091025385"
+
+    with pytest.raises(Invalid):
+        update_textbook(conn, book, "Математика 5", None, None, None, "978-5-09-102538-9")
+
+
+def test_isbn_is_the_first_rung_of_the_search_ladder():
+    """Он единственный различает вёрстки с разной нумерацией задач."""
+    from app.books.search import build_queries
+
+    ladder = build_queries("Математика 5 класс", "Виленкин", 5, "textbook", "9785091025385")
+
+    assert ladder[0] == "9785091025385"
+    assert ladder[1].endswith("Виленкин")

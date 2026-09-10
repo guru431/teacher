@@ -14,6 +14,33 @@
   </div>
 </section>
 
+{% if stuck %}
+{# Кнопка «Я совсем застрял — позвать взрослого» зовёт сюда. Без этого блока
+   она звала в пустоту: ребёнок нажимал, а взрослый не узнавал никогда. #}
+<section class="section-block" aria-labelledby="stuck-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Нужна помощь</p>
+      <h2 id="stuck-title">Ждут взрослого</h2>
+    </div>
+    <span class="count-badge">{{ stuck|length }}</span>
+  </div>
+  <ul class="session-list">
+    {% for row in stuck %}
+    <li>
+      <a class="session-link" href="{{ base }}/session/{{ row['id'] }}">
+        <span class="session-text">{{ row['task_text'][:140] }}</span>
+        <span class="session-meta">
+          <span class="badge-soft">{{ row['child_name'] }}</span>
+          <small>{{ (row['ended_at'] or '')[:16]|replace('T', ' ') }}</small>
+        </span>
+      </a>
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+
 <section class="section-block" aria-labelledby="pupils-title">
   <div class="section-heading">
     <div>

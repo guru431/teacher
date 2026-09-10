@@ -17,7 +17,7 @@
   <ol class="talk">
     {% for message in messages %}
     <li class="bubble bubble-{{ message['role'] }}{% if message['guard_verdict'] == 'error' %} bubble-error{% endif %}">
-      <span class="bubble-who">{% if message['role'] == 'child' %}Я{% else %}Помощник{% endif %}</span>
+      <span class="bubble-who">{% if message['role'] == 'child' %}Я{% elif message['role'] == 'parent' %}Взрослый{% else %}Помощник{% endif %}</span>
       <p>{{ message['content'] }}</p>
       {% if message['guard_verdict'] == 'redacted' %}
       <small class="bubble-note">Подсказку заменил страж: она была слишком близка к ответу.</small>
@@ -64,6 +64,13 @@
     <form method="post" action="{{ base }}/session/{{ session['id'] }}/confused">
       <button class="button button-soft" type="submit">Непонятно</button>
     </form>
+    {# «Решил сам» нужна и при работающем solver: эталон бывает не найден
+       (модель молчала, задача не решается однозначно), и без этой кнопки
+       разбор висел бы «в работе» вечно — вместе с очками и серией дней. #}
+    <form method="post" action="{{ base }}/session/{{ session['id'] }}/finish">
+      <input type="hidden" name="outcome" value="solved">
+      <button class="button button-soft" type="submit">Я решил сам</button>
+    </form>
     {# «Я совсем застрял» не раскрывает решение — зовёт родителя, как и обещано
        в разделе 4 спецификации. #}
     <form method="post" action="{{ base }}/session/{{ session['id'] }}/finish">
@@ -84,6 +91,27 @@
 </section>
 {% endif %}
 
+{% if is_parent %}
+{# Взрослый пишет в разбор и открывает его заново: «застрял» становится
+   приостановкой, а не концом. Ребёнок возвращается к той же истории. #}
+<section class="section-block" aria-labelledby="adult-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Взрослый рядом</p>
+      <h2 id="adult-title">Объяснить самому</h2>
+    </div>
+  </div>
+  <form method="post" action="{{ base }}/session/{{ session['id'] }}/reply" class="compact-form">
+    <label class="field field-wide">
+      <span class="field-label">Сообщение ребёнку в этот разбор</span>
+      <textarea name="note" rows="2" maxlength="1000" required
+                placeholder="Например: посмотри на первое действие ещё раз, мы это делали вчера"></textarea>
+    </label>
+    <button class="button button-primary" type="submit">Написать и открыть разбор</button>
+  </form>
+</section>
+{% endif %}
+
 <section class="section-block" aria-labelledby="practice-title">
   <div class="section-heading">
     <div>
@@ -97,7 +125,16 @@
     {% for item in practice %}
     <li class="practice-item{% if item['correct'] == 1 %} is-right{% elif item['correct'] == 0 %} is-wrong{% endif %}">
       <p>{{ item['statement'] }}</p>
-      {% if item['correct'] is none %}
+      {% if item['correct'] == 1 %}
+      <span class="badge-ok">верно: {{ item['given'] }}</span>
+      {% else %}
+      {# Форма остаётся и после ошибки: текст звал «попробуй ещё», а второй
+         попытки интерфейс не давал. Попытки при этом считаются — иначе очки
+         за практику набираются перебором, а не решением. #}
+      {% if item['correct'] == 0 %}
+      <span class="badge-soft">попробуй ещё: было «{{ item['given'] }}»</span>
+      {% endif %}
+      {% if item['attempts'] < practice_attempts_max %}
       <form class="compact-form" method="post" action="{{ base }}/practice/{{ item['id'] }}">
         <input type="hidden" name="session_id" value="{{ session['id'] }}">
         <label class="field field-small">
@@ -105,11 +142,11 @@
           <input name="given" maxlength="200" required placeholder="ответ">
         </label>
         <button class="button button-soft button-tiny" type="submit">Проверить</button>
+        <small class="muted">попыток осталось: {{ practice_attempts_max - item['attempts'] }}</small>
       </form>
-      {% elif item['correct'] == 1 %}
-      <span class="badge-ok">верно: {{ item['given'] }}</span>
       {% else %}
-      <span class="badge-soft">попробуй ещё: было «{{ item['given'] }}»</span>
+      <span class="badge-soft">попытки закончились — разбери это задание с помощником</span>
+      {% endif %}
       {% endif %}
     </li>
     {% endfor %}

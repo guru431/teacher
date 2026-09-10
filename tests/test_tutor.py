@@ -1,13 +1,14 @@
 """Разбор задачи: лестница подсказок и страж, не дающий ответу утечь."""
 
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
-from app.errors import NotFound
+from app.errors import Invalid, NotFound
 from app.llm import LLMUnavailable, Reply
 from app.tutor import dialog, guard
 from app.tutor.store import (
+    ANSWER_ATTEMPTS_MAX,
     add_task,
     answer_practice,
     check_answer,
@@ -15,6 +16,7 @@ from app.tutor.store import (
     hint,
     history,
     make_practice,
+    solve,
     start_session,
     update_mastery,
 )
@@ -164,8 +166,8 @@ def test_practice_answers_are_checked(lesson, monkeypatch):
     )
     [item] = make_practice(lesson["conn"], lesson["task"], NOW)
 
-    assert answer_practice(lesson["conn"], item["id"], 1, "12") is True
-    assert answer_practice(lesson["conn"], item["id"], 1, "9") is False
+    assert answer_practice(lesson["conn"], item["id"], 1, "9", TODAY) is False
+    assert answer_practice(lesson["conn"], item["id"], 1, "12", TODAY) is True
 
 
 def test_practice_is_not_regenerated_twice(lesson, monkeypatch):
@@ -218,6 +220,134 @@ def test_due_topics_are_the_ones_to_repeat_today(client, conn_factory, accounts)
 
         assert [row["topic_name"] for row in due_topics(conn, 1, TODAY)] == ["Дроби"]
         assert due_topics(conn, 1, date(2026, 8, 30)) == []
+
+
+def test_solver_fills_the_reference_answer_without_touching_the_dialog(
+    client, conn_factory, accounts, monkeypatch
+):
+    """Эталон приходит отдельной ролью и в контекст разбора не попадает.
+
+    Без него не работало ничего, что на нём держится: «Проверить» молчала,
+    исход `solved` был недостижим, а страж сводился к поиску слова «ответ»
+    рядом с числом.
+    """
+    seen = []
+
+    def by_role(conn, role, messages, **kwargs):
+        seen.append(role)
+        text = "15" if role == "solver" else "Что известно в задаче?"
+        return Reply(text, "gemma4:12b", 5, 5, 0.0)
+
+    monkeypatch.setattr("app.tutor.store.ask", by_role)
+    with conn_factory() as conn:
+        task = add_task(conn, 1, "Найди 3/4 от 20 яблок", NOW)
+
+        assert solve(conn, task) == "15"
+        assert conn.execute(
+            "SELECT answer FROM task WHERE id = ?", (task,)
+        ).fetchone()[0] == "15"
+    assert seen == ["solver"], "диалог за эталоном не ходит"
+
+
+def test_unsolvable_task_leaves_no_reference_instead_of_a_wrong_one(
+    client, conn_factory, accounts, monkeypatch
+):
+    """«Неизвестно» от модели — это отсутствие эталона, а не эталон «неизвестно».
+
+    Иначе сверка объявила бы неверным любое решение ребёнка.
+    """
+    monkeypatch.setattr(
+        "app.tutor.store.ask", lambda *a, **k: Reply("неизвестно", "m", 1, 1, 0.0)
+    )
+    with conn_factory() as conn:
+        task = add_task(conn, 1, "Нарисуй, как ты понял задачу", NOW)
+
+        assert solve(conn, task) is None
+        assert conn.execute("SELECT answer FROM task WHERE id = ?", (task,)).fetchone()[0] is None
+
+
+def test_every_answer_gets_a_spoken_verdict(lesson):
+    """Кнопка «Проверить» не молчит: верно, неверно или «сверять нечем».
+
+    Раньше она добавляла в разбор «Мой ответ: 15» и не отвечала ничем.
+    """
+    conn, session = lesson["conn"], lesson["session"]
+
+    check_answer(conn, session, 1, "12", NOW)
+    said = [row["content"] for row in history(conn, session) if row["role"] == "helper"]
+
+    assert said and "не сходится" in said[-1]
+    assert "15" not in said[-1], "неверный ответ не повод назвать верный"
+
+
+def test_task_without_a_reference_says_so_instead_of_staying_silent(
+    client, conn_factory, accounts
+):
+    with conn_factory() as conn:
+        task = add_task(conn, 1, "Опиши своими словами", NOW)
+        session = start_session(conn, 1, task, NOW)
+
+        assert check_answer(conn, session, 1, "как-то так", NOW) is None
+        last = history(conn, session)[-1]
+
+    assert last["role"] == "helper"
+    assert "сверить не с чем" in last["content"]
+
+
+def test_guessing_is_stopped_after_a_few_tries(lesson):
+    """Сверка мгновенная и бесплатная — без границы ответ подбирается перебором."""
+    conn, session = lesson["conn"], lesson["session"]
+
+    for attempt in range(ANSWER_ATTEMPTS_MAX):
+        check_answer(conn, session, 1, str(attempt), NOW)
+    last = history(conn, session)[-1]
+
+    assert "не угадывать" in last["content"]
+
+
+def test_a_solved_task_puts_its_topic_into_mastery(client, conn_factory, accounts):
+    """Тема — это отмеченная глава: таблица `topic` наполняется разбором.
+
+    Раньше в неё не писал никто, и экран «Где буксует» был пуст навсегда, хотя
+    рядом стояло обещание «темы появятся, когда разберём первые задачи».
+    """
+    from app.profile.store import add_subject
+    from app.textbooks.store import add_chapter, add_textbook
+
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Математика", 2026)
+        chapter = add_chapter(conn, add_textbook(conn, subject, "Математика 5"), "Дроби")
+        task = add_task(
+            conn, 1, "Найди 3/4 от 20", NOW, subject_id=subject, chapter_id=chapter,
+            answer="15",
+        )
+        session = start_session(conn, 1, task, NOW)
+
+        check_answer(conn, session, 1, "15", NOW)
+        level = conn.execute(
+            "SELECT m.level, t.name FROM mastery m JOIN topic t ON t.id = m.topic_id"
+            " WHERE m.child_id = 1"
+        ).fetchone()
+        # Верный ответ отодвигает тему на три дня — раньше её повторять незачем.
+        soon = [row["topic_name"] for row in due_topics(conn, 1, TODAY + timedelta(days=3))]
+
+    assert (level["name"], level["level"]) == ("Дроби", "shaky")
+    assert soon == ["Дроби"]
+
+
+def test_practice_attempts_run_out(lesson, monkeypatch):
+    """Иначе очки за практику набираются перебором, а не решением."""
+    monkeypatch.setattr(
+        "app.tutor.store.ask",
+        lambda *a, **k: Reply('[{"statement": "2/5 от 30", "answer": "12"}]', "m", 1, 1, 0.0),
+    )
+    [item] = make_practice(lesson["conn"], lesson["task"], NOW)
+
+    for wrong in ("1", "2", "3"):
+        answer_practice(lesson["conn"], item["id"], 1, wrong, TODAY)
+
+    with pytest.raises(Invalid):
+        answer_practice(lesson["conn"], item["id"], 1, "12", TODAY)
 
 
 # --- страж отдельно, без базы ---

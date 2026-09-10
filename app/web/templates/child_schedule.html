@@ -23,6 +23,9 @@
       {{ day['name'] }}<small>{{ day['date'].strftime('%d.%m') }}</small>
       {% if day['is_today'] %}<span class="today-badge">сегодня</span>{% endif %}
     </h2>
+    {% for mark in day['marks'] %}
+    <p class="lesson-mark">{{ mark_title(mark['kind']) }}{% if mark['text'] %}: {{ mark['text'] }}{% endif %}</p>
+    {% endfor %}
 
     {% if day['lessons'] %}
     <ol class="lesson-list">
@@ -37,7 +40,11 @@
           {% if lesson.status == 'cancelled' %}<span class="lesson-mark">отменён</span>
           {% elif lesson.status == 'moved-out' %}<span class="lesson-mark">перенесён</span>
           {% elif lesson.status == 'moved-in' %}<span class="lesson-mark">перенесён сюда</span>
+          {% elif lesson.status == 'moved' %}<span class="lesson-mark">перенесён в этом дне</span>
           {% elif lesson.status == 'added' %}<span class="lesson-mark">добавлен</span>{% endif %}
+          {% for mark in marks_on(day['date'], lesson.slot_id) %}
+          <span class="lesson-mark">{{ mark_title(mark['kind']) }}{% if mark['text'] %}: {{ mark['text'] }}{% endif %}</span>
+          {% endfor %}
           {% if lesson.note %}<small class="muted">{{ lesson.note }}</small>{% endif %}
         </span>
       </li>

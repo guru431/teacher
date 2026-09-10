@@ -6,7 +6,7 @@
 
 import sqlite3
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 from app.errors import Conflict, Invalid, NotFound
 from app.validation import (
@@ -51,7 +51,11 @@ class Lesson:
     room: str | None
     note: str | None
     status: str
-    """`normal` | `moved-in` | `moved-out` | `cancelled` | `added`"""
+    """`normal` | `moved` | `moved-in` | `moved-out` | `cancelled` | `added`
+
+    `moved` — перенос внутри того же дня (другой урок, другое время);
+    `moved-in` — урок пришёл из другого дня, `moved-out` — ушёл в другой.
+    """
 
     slot_id: int | None = None
 
@@ -383,10 +387,8 @@ def _add_override(
     new_room: str | None = None,
     note: str | None = None,
 ) -> int:
-    if slot_id is not None and not conn.execute(
-        "SELECT 1 FROM schedule_slot WHERE id = ?", (slot_id,)
-    ).fetchone():
-        raise NotFound("Такого урока в расписании нет.")
+    when = clean_date(day, field="Дата")
+    _refuse_impossible(conn, child_id, when, slot_id, new_subject_id)
 
     cursor = conn.execute(
         "INSERT INTO schedule_override (child_id, date, slot_id, action, new_date,"
@@ -394,7 +396,7 @@ def _add_override(
         " new_room, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             child_id,
-            clean_date(day, field="Дата"),
+            when,
             slot_id,
             action,
             clean_date(new_date, field="Новая дата") if new_date else None,
@@ -409,6 +411,54 @@ def _add_override(
     )
     conn.commit()
     return int(cursor.lastrowid)
+
+
+def _refuse_impossible(
+    conn: sqlite3.Connection,
+    child_id: int,
+    when: str,
+    slot_id: int | None,
+    new_subject_id: int | None,
+) -> None:
+    """Замена должна касаться урока, который в этот день у этого ребёнка есть.
+
+    Уникальный индекс ловит только точный дубль, а всё остальное проходило:
+    родитель отменял урок понедельника, указав вторник, — запись сохранялась
+    «успешно», а в расписании не менялось ничего. Перепутанный в форме ребёнок
+    давал замену, ссылающуюся на чужой слот, и `day_schedule` показывала чужой
+    перенесённый урок в своём дне.
+    """
+    if new_subject_id is not None and not conn.execute(
+        "SELECT 1 FROM subject WHERE id = ? AND child_id = ?", (new_subject_id, child_id)
+    ).fetchone():
+        raise Invalid("Этот предмет относится к другому ученику.")
+    if slot_id is None:
+        return
+
+    slot = conn.execute(
+        "SELECT s.weekday, s.week_parity, s.lesson_no, p.child_id, p.date_from,"
+        " p.date_to, p.parity_anchor_date"
+        " FROM schedule_slot s JOIN schedule_period p ON p.id = s.period_id"
+        " WHERE s.id = ?",
+        (slot_id,),
+    ).fetchone()
+    if slot is None or slot["child_id"] != child_id:
+        raise NotFound("Такого урока в расписании нет.")
+
+    day = date.fromisoformat(when)
+    if not slot["date_from"] <= when <= slot["date_to"]:
+        raise Invalid(
+            f"{when} — вне срока действия этого расписания"
+            f" ({slot['date_from']} — {slot['date_to']})."
+        )
+    if slot["weekday"] != day.isoweekday():
+        raise Invalid(
+            f"Этот урок стоит в {WEEKDAY_NAMES[slot['weekday'] - 1]},"
+            f" а {when} — {WEEKDAY_NAMES[day.isoweekday() - 1]}."
+        )
+    parity = parity_on(date.fromisoformat(slot["parity_anchor_date"]), day)
+    if slot["week_parity"] not in ("every", parity):
+        raise Invalid(f"На неделе с {when} этого урока в расписании нет — другая чётность.")
 
 
 def list_overrides(
@@ -429,6 +479,66 @@ def list_overrides(
             (child_id, begins, ends, begins, ends),
         )
     )
+
+
+MARK_KINDS = {"test": "контрольная", "bring": "принести", "note": "заметка"}
+
+
+def add_mark(
+    conn: sqlite3.Connection,
+    child_id: int,
+    day: str | date,
+    kind: str,
+    *,
+    slot_id: int | None = None,
+    text: str | None = None,
+    moment: datetime,
+) -> int:
+    """Разовая метка на уроке или на дне: «контрольная», «принести альбом».
+
+    Не заметка слота (`schedule_slot.note`) — та висит на всех неделях сразу, —
+    и не замена: разовое «в этот день контрольная» ничего не отменяет и никуда
+    не переносит, а выразить его было нечем, кроме отмены с заметкой, что
+    неправда.
+    """
+    if kind not in MARK_KINDS:
+        raise Invalid("Метка бывает трёх видов: контрольная, принести, заметка.")
+    when = clean_date(day, field="Дата")
+    if slot_id is not None:
+        _refuse_impossible(conn, child_id, when, slot_id, None)
+
+    cursor = conn.execute(
+        "INSERT INTO lesson_mark (child_id, date, slot_id, kind, text, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        (
+            child_id,
+            when,
+            slot_id,
+            kind,
+            clean_optional_text(text, field="Что именно", max_length=NOTE_MAX),
+            moment.isoformat(),
+        ),
+    )
+    conn.commit()
+    return int(cursor.lastrowid)
+
+
+def marks_index(
+    conn: sqlite3.Connection, child_id: int, since: str | date, until: str | date
+) -> dict[tuple[str, int | None], list[sqlite3.Row]]:
+    """Метки отрезка дней, разложенные по паре «день, урок».
+
+    Индексом, а не запросом на урок: неделя — это тридцать уроков, и тридцать
+    запросов ради трёх меток экран не оправдывает.
+    """
+    index: dict[tuple[str, int | None], list[sqlite3.Row]] = {}
+    for row in conn.execute(
+        "SELECT * FROM lesson_mark WHERE child_id = ? AND date BETWEEN ? AND ?"
+        " ORDER BY id",
+        (child_id, clean_date(since, field="Начало отрезка"), clean_date(until, field="Конец отрезка")),
+    ):
+        index.setdefault((row["date"], row["slot_id"]), []).append(row)
+    return index
 
 
 def day_schedule(
@@ -476,8 +586,11 @@ def day_schedule(
                 continue
             # Перенос: в исходном дне урок либо помечен ушедшим, либо стоит на
             # новом месте того же дня — «new_date пуст» и значит «здесь же».
+            # Статус у него `moved`, а не `normal`: день обязан объяснять, чем
+            # он отличается от обычного, а с `normal` перенос на другой урок
+            # выглядел как расписание, которое просто такое и есть.
             if change["new_date"] in (None, stamp):
-                lessons.append(_moved_lesson(slot, change, "normal"))
+                lessons.append(_moved_lesson(slot, change, "moved"))
             elif with_cancelled:
                 lessons.append(_lesson_from_slot(slot, "moved-out", change["note"]))
 

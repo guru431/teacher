@@ -1,4 +1,5 @@
 import json
+import re
 import sqlite3
 import tempfile
 from datetime import timedelta
@@ -11,7 +12,7 @@ from fastapi.templating import Jinja2Templates
 from app.accounts import create_account, end_all_sessions, set_login, set_password
 from app.backup import DEFAULT_KEEP_DAYS
 from app.books.search import attach_from_url, direct_file_on, find
-from app.clock import now
+from app.clock import now, today as local_today
 from app.config import get_settings
 from app.deletion import delete_record, describe_deletion, last_parent_account
 from app.errors import Invalid, NotFound
@@ -33,6 +34,7 @@ from app.profile.store import (
 from app.schedule.store import (
     WEEKDAY_NAMES,
     add_lesson,
+    add_mark,
     add_period,
     add_slot,
     cancel_lesson,
@@ -56,10 +58,11 @@ from app.textbooks.store import (
     update_chapter,
     update_textbook,
 )
-from app.tutor.store import recent_sessions
+from app.tutor.store import recent_sessions, waiting_for_an_adult
 from app.vision.store import (
     export_child_data,
     forget_child_media,
+    media_count,
     retention_of,
     set_retention,
     stored_media,
@@ -133,6 +136,10 @@ def parent_screen(request: Request, conn: sqlite3.Connection = Depends(get_conn)
         "parent_children.html",
         {
             "children": children,
+            # «Позвать взрослого» доходит до взрослого здесь: раньше ребёнок
+            # нажимал кнопку, видел «позови взрослого», а взрослый был на
+            # работе и не узнавал об этом никогда.
+            "stuck": waiting_for_an_adult(conn),
             "parents": list(
                 conn.execute(
                     "SELECT id, login, created_at FROM account WHERE role = 'parent'"
@@ -252,10 +259,11 @@ def create_textbook(
     edition: str | None = Form(None),
     year: int | None = Form(None),
     kind: str = Form("textbook"),
+    isbn: str | None = Form(None),
     child_id: int | None = Form(None),
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
-    add_textbook(conn, subject_id, title, authors, edition, year, kind=kind)
+    add_textbook(conn, subject_id, title, authors, edition, year, kind=kind, isbn=isbn)
     return _back_to_pupil(child_id)
 
 
@@ -317,10 +325,11 @@ def edit_textbook(
     authors: str | None = Form(None),
     edition: str | None = Form(None),
     year: int | None = Form(None),
+    isbn: str | None = Form(None),
     child_id: int | None = Form(None),
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
-    update_textbook(conn, textbook_id, title, authors, edition, year)
+    update_textbook(conn, textbook_id, title, authors, edition, year, isbn)
     return _back_to_pupil(child_id)
 
 
@@ -597,8 +606,6 @@ def stored_data_screen(
 
     counts = conn.execute(
         "SELECT (SELECT COUNT(*) FROM task WHERE child_id = c.id) AS tasks,"
-        " (SELECT COUNT(*) FROM task WHERE child_id = c.id AND image_path IS NOT NULL)"
-        "  AS photos,"
         " (SELECT COUNT(*) FROM session WHERE child_id = c.id) AS sessions,"
         " (SELECT COUNT(*) FROM message m JOIN session s ON s.id = m.session_id"
         "  WHERE s.child_id = c.id) AS messages"
@@ -612,6 +619,9 @@ def stored_data_screen(
         {
             "child": child,
             "counts": counts,
+            # Считается по вложениям: `task.image_path` после миграции 011 не
+            # пишет никто, и «снимков» на экране было ноль всегда.
+            "media_total": media_count(conn, child_id),
             "media": stored_media(conn, child_id)[:30],
             "retention": retention_of(conn),
             "backup_days": DEFAULT_KEEP_DAYS,
@@ -707,7 +717,7 @@ def system_screen(request: Request, conn: sqlite3.Connection = Depends(get_conn)
 
 
 @router.post("/textbooks/{textbook_id}/file")
-async def upload_textbook_file(
+def upload_textbook_file(
     textbook_id: int,
     child_id: int | None = Form(None),
     file: UploadFile = File(...),
@@ -719,6 +729,10 @@ async def upload_textbook_file(
     копируется на шару: writes по CIFS кусками по 64 КБ — это худшее, что
     можно сделать с сетевым хранилищем, а разбору всё равно нужен локальный
     файл целиком.
+
+    Ручка синхронная (`def`, не `async def`): копирование на CIFS и разбор
+    pypdf'ом файла до 200 МБ в цикле событий останавливали бы все запросы
+    разом — вместе с `/ready`, который опрашивает монитор.
     """
     if not (file.filename or "").lower().endswith(".pdf"):
         raise Invalid("Нужен файл PDF.")
@@ -728,7 +742,7 @@ async def upload_textbook_file(
         suffix=".pdf", dir=settings.db_path.parent, delete=False
     ) as staged:
         staged_path = Path(staged.name)
-        while chunk := await file.read(1 << 20):
+        while chunk := file.file.read(1 << 20):
             staged.write(chunk)
 
     try:
@@ -766,7 +780,11 @@ def find_book_file(
         (book["subject_id"],),
     ).fetchone()
     candidates = find(
-        book["title"], book["authors"], grade["grade"] if grade else None, book["kind"]
+        book["title"],
+        book["authors"],
+        grade["grade"] if grade else None,
+        book["kind"],
+        book["isbn"],
     )
 
     direct = direct_file_on(candidates[0].url) if candidates else None
@@ -813,18 +831,30 @@ def add_outline(
     Нужно потому, что PDF школьных учебников в открытом доступе нет, а
     оглавление есть всегда — хоть с задней обложки, хоть из интернета.
     """
+    import_outline(conn, textbook_id, parse_outline(outline))
+    return _back_to_child(child_id)
+
+
+# Номер главы в начале строки: «12.», «§12.», «§ 12 —». Пробел после знака
+# параграфа обязателен ровно настолько, насколько его поставил человек:
+# разбор по первому пробелу уводил «§ 12. Название» в главу без номера, а
+# «§12. Название» — в главу с номером, хотя на бумаге это одно и то же.
+_OUTLINE_NUMBER = re.compile(r"^(?:§\s*)?(\d{1,3})\s*[.)—-]?\s+(?=\S)")
+
+
+def parse_outline(outline: str) -> list[tuple[str | None, str]]:
+    """Оглавление из формы: строка на главу, «номер + название» или название."""
     parsed: list[tuple[str | None, str]] = []
     for line in outline.splitlines():
         line = line.strip(" .\t")
         if not line:
             continue
-        head, _, tail = line.partition(" ")
-        if tail and head.rstrip(".").replace("§", "").isdigit():
-            parsed.append((head.rstrip("."), tail.strip()))
-        else:
+        found = _OUTLINE_NUMBER.match(line)
+        if found is None:
             parsed.append((None, line))
-    import_outline(conn, textbook_id, parsed)
-    return _back_to_child(child_id)
+        else:
+            parsed.append((found[1], line[found.end():].strip()))
+    return parsed
 
 
 def _back_to_schedule() -> RedirectResponse:
@@ -839,7 +869,7 @@ def schedule_screen(request: Request, conn: sqlite3.Connection = Depends(get_con
     справочники раз в год, а сюда родитель заходит с сентябрьским листком из
     школы и вбивает три десятка уроков подряд.
     """
-    today = now().date()
+    today = local_today()
     children = []
     for child in list_children(conn):
         periods = []
@@ -974,6 +1004,20 @@ def cancel_one_lesson(
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
     cancel_lesson(conn, child_id, slot_id, day, note)
+    return _back_to_schedule()
+
+
+@router.post("/schedule/mark")
+def mark_one_lesson(
+    child_id: int = Form(...),
+    day: str = Form(...),
+    kind: str = Form("note"),
+    slot_id: int | None = Form(None),
+    text: str | None = Form(None),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    """Разовая метка: «контрольная», «принести альбом». Ничего не отменяет."""
+    add_mark(conn, child_id, day, kind, slot_id=slot_id, text=text, moment=now())
     return _back_to_schedule()
 
 

@@ -64,3 +64,55 @@ def test_foreign_keys_enforced(tmp_path):
     except sqlite3.IntegrityError:
         return
     raise AssertionError("внешний ключ не проверяется")
+
+
+def test_rebuilding_the_message_table_keeps_the_history(tmp_path):
+    """Миграция 013 пересобирает `message` — реплики обязаны пережить это.
+
+    Пересборка нужна была ради роли `parent` в `CHECK`: к существующей колонке
+    SQLite ограничение добавить не умеет. Операция необратимая, и проверять её
+    надо на непустой таблице: на живой базе там вся история занятий.
+    """
+    import shutil
+
+    from app.profile.store import add_child
+    from app.tutor.store import add_task, start_session
+
+    # Схема на момент до 013: миграции копируются, чтобы применить их отдельно.
+    older = tmp_path / "before"
+    older.mkdir()
+    for path in sorted(MIGRATIONS.glob("*.sql")):
+        if path.name >= "013":
+            break
+        shutil.copyfile(path, older / path.name)
+
+    conn = connect(tmp_path / "t.db")
+    migrate(conn, older)
+    child = add_child(conn, "Ученик", grade=5, login="uch23", password="пароль-ученика", now=NOW)
+    task = add_task(conn, child, "Задача", NOW)
+    session = start_session(conn, child, task, NOW)
+    conn.execute(
+        "INSERT INTO message (session_id, role, content, created_at)"
+        " VALUES (?, 'helper', 'Что известно в задаче?', ?)",
+        (session, NOW.isoformat()),
+    )
+    conn.commit()
+
+    applied = migrate(conn, MIGRATIONS)
+
+    assert any(name.startswith("013") for name in applied)
+    kept = conn.execute("SELECT session_id, role, content FROM message").fetchall()
+    assert [row["content"] for row in kept] == ["Что известно в задаче?"]
+    assert kept[0]["session_id"] == session, "реплика осталась привязана к разбору"
+
+    # Ради чего всё затевалось: роль `parent` теперь допустима.
+    conn.execute(
+        "INSERT INTO message (session_id, role, content, created_at)"
+        " VALUES (?, 'parent', 'Посмотри первое действие', ?)",
+        (session, NOW.isoformat()),
+    )
+    conn.commit()
+    # А каскад по разбору по-прежнему работает — внешний ключ пережил пересборку.
+    conn.execute("DELETE FROM session WHERE id = ?", (session,))
+    conn.commit()
+    assert conn.execute("SELECT COUNT(*) FROM message").fetchone()[0] == 0

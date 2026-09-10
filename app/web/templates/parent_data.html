@@ -9,7 +9,7 @@
   </div>
   <div class="parent-stats" aria-label="Сводка">
     <div><strong>{{ counts['tasks'] }}</strong><span>задач</span></div>
-    <div><strong>{{ counts['photos'] }}</strong><span>снимков</span></div>
+    <div><strong>{{ media_total }}</strong><span>снимков и записей</span></div>
     <div><strong>{{ counts['messages'] }}</strong><span>реплик</span></div>
   </div>
 </section>
@@ -58,9 +58,9 @@
         {% for row in media %}
         <tr>
           <td>{{ row['created_at'][:16]|replace('T', ' ') }}</td>
-          <td>{% if row['source'] == 'photo' %}фото{% else %}голос{% endif %}</td>
+          <td>{% if row['kind'] == 'image' %}фото{% elif row['kind'] == 'audio' %}голос{% else %}документ{% endif %}</td>
           <td>{{ row['text'][:120] }}</td>
-          <td>{% if row['image_path'] %}<span class="badge-soft">хранится</span>{% else %}<span class="badge-ok">удалён</span>{% endif %}</td>
+          <td>{% if row['kept'] %}<span class="badge-soft">хранится</span>{% else %}<span class="badge-ok">удалён</span>{% endif %}</td>
         </tr>
         {% endfor %}
       </tbody>

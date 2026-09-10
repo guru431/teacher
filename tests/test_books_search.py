@@ -12,6 +12,7 @@ from app.books.search import (
     direct_files,
     parse_catalogue,
 )
+from app.errors import Invalid
 
 SEARCH_PAGE = """
 <div class="searchitem">
@@ -161,7 +162,7 @@ def test_found_file_is_attached_without_asking(client, parent_login, conn_factor
 
     monkeypatch.setattr(
         "app.web.routes_parent.find",
-        lambda title, authors, grade, kind: [
+        lambda title, authors, grade, kind, isbn: [
             Candidate(title="Математика. 5 класс", url="https://example.org/1.html")
         ],
     )
@@ -195,7 +196,7 @@ def test_file_behind_registration_is_offered_as_a_link(
 
     monkeypatch.setattr(
         "app.web.routes_parent.find",
-        lambda title, authors, grade, kind: [
+        lambda title, authors, grade, kind, isbn: [
             Candidate(title="Математика. 5 класс", url="https://example.org/1.html")
         ],
     )
@@ -216,7 +217,7 @@ def test_search_finding_nothing_says_so(client, parent_login, conn_factory, monk
     with conn_factory() as conn:
         book = add_textbook(conn, add_subject(conn, 1, "Математика", year=2026), "Математика 5")
 
-    monkeypatch.setattr("app.web.routes_parent.find", lambda title, authors, grade, kind: [])
+    monkeypatch.setattr("app.web.routes_parent.find", lambda title, authors, grade, kind, isbn: [])
 
     parent_login()
     page = client.post(f"/parent/books/{book}/find", data={"child_id": "1"})
@@ -235,3 +236,62 @@ def test_child_cannot_search_for_files(client, child_login, conn_factory):
     child_login()
 
     assert client.post(f"/parent/books/{book}/find", data={"child_id": "1"}).status_code == 403
+
+
+def test_a_redirect_to_a_home_address_is_refused(monkeypatch, tmp_path):
+    """Публичный адрес, отвечающий 302 на 127.0.0.1, обходил всю проверку.
+
+    Это ровно тот SSRF, ради которого `is_public_url` и заведена: рядом с
+    сервисом живут forward proxy, пускающий всю LAN без пароля, и модели storage-host.
+    """
+    from app.books import search
+
+    monkeypatch.setattr(search, "is_public_url", lambda url: "example.org" in url)
+    handler = search.PublicOnlyRedirects()
+
+    with pytest.raises(Invalid, match="внутренний адрес"):
+        handler.redirect_request(
+            None, None, 302, "Found", {}, "http://127.0.0.1:18080/book.pdf"
+        )
+
+
+def test_a_catalogue_serving_octet_stream_is_not_refused():
+    """Каталоги отдают книгу как `octet-stream` — решает подпись, а не заголовок."""
+    from app.books.search import check_pdf
+
+    check_pdf(b"%PDF-1.7", "application/octet-stream")
+    with pytest.raises(Invalid):
+        check_pdf(b"<!doctype html>", "application/octet-stream")
+
+
+def test_a_file_is_streamed_to_disk_and_cut_at_the_limit(monkeypatch, tmp_path):
+    """200 МБ в память на хосте со свободным гигабайтом — не вариант."""
+    from app.books import search
+
+    class FakeAnswer:
+        def __init__(self):
+            self.headers = {"Content-Type": "application/pdf"}
+            self.left = search.MAX_PDF_BYTES + (1 << 20)
+
+        def read(self, size=None):
+            if size == 8:
+                return b"%PDF-1.7"
+            sent = min(size or self.left, self.left)
+            self.left -= sent
+            return b"0" * sent
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(search, "is_public_url", lambda url: True)
+    monkeypatch.setattr(
+        search.urllib.request, "build_opener",
+        lambda *handlers: type("O", (), {"open": lambda self, r, timeout=None: FakeAnswer()})(),
+    )
+
+    target = tmp_path / "book.pdf"
+    with pytest.raises(Invalid, match="больше 200 МБ"):
+        search.fetch_pdf_to("https://example.org/book.pdf", target)

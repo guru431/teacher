@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block title %}Что я прочитал{% endblock %}
+{% block content %}
+{# Черновик условия до первого вызова модели. Раньше распознанное уходило в
+   разбор как есть: vision читала «36» вместо «38», ребёнок узнавал об этом из
+   подсказки по неверному условию, и поправить его было негде. #}
+<section class="task-banner">
+  <p class="section-kicker">Прежде чем разбирать</p>
+  <p class="task-text">Вот что я прочитал. Так?</p>
+</section>
+
+<section class="section-block" aria-labelledby="draft-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Условие</p>
+      <h2 id="draft-title">Поправь, если я ошибся</h2>
+    </div>
+  </div>
+
+  <form method="post" action="{{ base }}/task/{{ task['id'] }}/start" class="compact-form">
+    <label class="field field-wide">
+      <span class="visually-hidden">Условие задачи</span>
+      <textarea name="text" rows="8" maxlength="2000" required>{{ task['text'] }}</textarea>
+    </label>
+    <button class="button button-primary" type="submit">Разобрать</button>
+  </form>
+
+  <p class="muted">
+    Пока я ничего не решаю и подсказку не готовлю — сначала убедимся, что условие верное.
+  </p>
+</section>
+
+{% if attachments %}
+<section class="section-block" aria-labelledby="files-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Что ты принёс</p>
+      <h2 id="files-title">Вложения</h2>
+    </div>
+  </div>
+  <ul class="books-list">
+    {% for item in attachments %}
+    <li>
+      <strong>{{ item['filename'] }}</strong>
+      <small>{% if item['kind'] == 'image' %}фотография{% elif item['kind'] == 'audio' %}запись голоса{% else %}документ{% endif %}</small>
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+<a class="back-link" href="{{ base }}/child/{{ child['id'] }}/ask"><span aria-hidden="true">←</span> Снять заново</a>
+{% endblock %}

@@ -93,16 +93,22 @@
         </li>
         {% endfor %}
       </ol>
+      {% elif today_holiday %}
+      {# Пустой день без периода — это не незаполненное расписание, а каникулы,
+         и молчать об этом нельзя: выглядит одинаково, значит совсем разное. #}
+      <p class="muted">Каникулы — расписание на этот срок не заведено</p>
       {% else %}
       <p class="muted">Уроков нет</p>
       {% endif %}
     </article>
 
+    {# «Завтра» — это ближайший учебный день, а не календарное завтра: в пятницу
+       вечером ребёнок собирает рюкзак на понедельник, а не на субботу. #}
     <article class="day-card">
-      <h3 class="day-title">Завтра<small>{{ tomorrow_name }}</small></h3>
-      {% if tomorrow_lessons %}
+      <h3 class="day-title">{% if next_is_tomorrow %}Завтра{% else %}Дальше{% endif %}<small>{{ next_name or 'ближайших уроков нет' }}</small></h3>
+      {% if next_lessons %}
       <ol class="lesson-list">
-        {% for lesson in tomorrow_lessons %}
+        {% for lesson in next_lessons %}
         <li class="lesson lesson-{{ lesson.status }}">
           <span class="lesson-no" aria-hidden="true">{{ lesson.lesson_no }}</span>
           <span class="lesson-body">
@@ -114,11 +120,33 @@
         {% endfor %}
       </ol>
       {% else %}
-      <p class="muted">Уроков нет</p>
+      <p class="muted">На неделю вперёд уроков нет — каникулы или расписание ещё не заведено</p>
       {% endif %}
     </article>
   </div>
 </section>
+
+{% if due %}
+{# Пятиминутное повторение: темы, которые пора освежить. Берутся из мастерства,
+   а оно наполняется разбором, практикой и тестами. #}
+<section class="section-block" aria-labelledby="due-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Пять минут</p>
+      <h2 id="due-title">Повторить сегодня</h2>
+    </div>
+  </div>
+  <ul class="books-list">
+    {% for row in due %}
+    <li>
+      <strong>{{ row['topic_name'] }}</strong>
+      <small>{{ row['subject_name'] }}</small>
+      {% if row['level'] == 'shaky' %}<span class="badge-soft">шатко</span>{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
 
 <section class="section-block" aria-labelledby="subjects-title">
   <div class="section-heading">

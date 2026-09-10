@@ -12,6 +12,7 @@ from app.errors import Conflict
 from app.profile.store import (
     add_child,
     add_subject,
+    add_teacher,
     school_year_of,
     school_year_plan,
     start_school_year,
@@ -59,27 +60,39 @@ def test_the_last_grade_does_not_grow(client, conn_factory):
         assert conn.execute("SELECT grade FROM child").fetchone()["grade"] == 11
 
 
-def test_subjects_move_with_their_teachers_and_textbooks(client, conn_factory):
+def test_subjects_move_with_their_teachers_but_books_stay(client, conn_factory):
+    """Предметы и учителя переезжают, книги — нет.
+
+    Книги прошлого класса шестикласснику не нужны, а копировались они списком
+    колонок, из которого выпали и `kind`, и `isbn`, и файл: рабочая тетрадь
+    становилась учебником, ISBN пропадал, а приложенный PDF с часами
+    распознавания оставался у старой записи.
+    """
     with conn_factory() as conn:
         child = add_child(conn, "Миша", grade=5, login="uch76", password="пароль-ученика", now=NOW)
-        subject = add_subject(conn, child, "Математика", year=2025, teacher_id=None)
-        book = add_textbook(conn, subject, "Математика 5 класс", edition="2-е издание")
+        teacher = add_teacher(conn, "Анна Петровна")
+        subject = add_subject(conn, child, "Математика", year=2025, teacher_id=teacher)
+        book = add_textbook(
+            conn, subject, "Математика 5 класс", edition="2-е издание", kind="workbook"
+        )
         add_chapter(conn, book, "Дроби")
 
         moved = start_school_year(conn, 2026, MOMENT, copy_subjects=True)
 
-        fresh = conn.execute("SELECT id, name FROM subject WHERE year = 2026").fetchone()
-        books = list(conn.execute("SELECT title, edition FROM textbook WHERE subject_id = ?", (fresh["id"],)))
-        chapters = conn.execute(
-            "SELECT COUNT(*) FROM chapter ch JOIN textbook b ON b.id = ch.textbook_id"
-            " WHERE b.subject_id = ?",
-            (fresh["id"],),
+        fresh = conn.execute(
+            "SELECT id, name, teacher_id FROM subject WHERE year = 2026"
+        ).fetchone()
+        books = conn.execute(
+            "SELECT COUNT(*) FROM textbook WHERE subject_id = ?", (fresh["id"],)
         ).fetchone()[0]
+        # Старая запись на месте — вместе с видом, файлом и главами.
+        kept = conn.execute("SELECT kind FROM textbook WHERE id = ?", (book,)).fetchone()
 
-    assert moved == {"children": 1, "subjects": 1, "textbooks": 1}
+    assert moved == {"children": 1, "subjects": 1}
     assert fresh["name"] == "Математика"
-    assert dict(books[0]) == {"title": "Математика 5 класс", "edition": "2-е издание"}
-    assert chapters == 0, "главы — это прогресс прошлого года, а не план нового"
+    assert fresh["teacher_id"] == teacher, "учитель переезжает вместе с предметом"
+    assert books == 0, "книги нового года родитель заводит сам"
+    assert kept["kind"] == "workbook", "прошлогодняя тетрадь осталась тетрадью"
 
 
 def test_subjects_stay_put_when_the_parent_says_so(client, conn_factory):

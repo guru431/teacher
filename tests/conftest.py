@@ -1,5 +1,31 @@
+import shutil
+from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
+
+MIGRATIONS = Path(__file__).resolve().parent.parent / "migrations"
+
+
+@pytest.fixture(scope="session")
+def migrated_template(tmp_path_factory):
+    """Один раз мигрированная база, с которой снимаются копии для тестов.
+
+    Схему разворачивает `migrate()` — 70 мс на прогон, а прогонов столько же,
+    сколько тестов с фикстурой `client`: треть бюджета быстрого набора уходила
+    на повторное применение одних и тех же тринадцати файлов. Копия файла
+    стоит миллисекунду, а результат тот же: `create_app()` всё так же зовёт
+    `migrate()`, просто не находит неприменённого.
+
+    Отдельная база на тест остаётся: делится только работа по её созданию.
+    """
+    from app.db import connect, migrate
+
+    target = tmp_path_factory.mktemp("schema") / "template.db"
+    conn = connect(target)
+    migrate(conn, MIGRATIONS)
+    conn.close()
+    return target
 
 
 @pytest.fixture(autouse=True)
@@ -16,12 +42,15 @@ def cheap_password_hashing(monkeypatch):
 
 
 @pytest.fixture
-def settings_env(tmp_path, monkeypatch):
+def settings_env(tmp_path, monkeypatch, migrated_template):
     # Каталог файлов создаётся здесь, а не пробой готовности: на хосте его
     # заводят один раз руками, с проверкой записи от `teacher` (deploy/install.md).
     # Проба только наблюдает — иначе опечатка в пути молча создавала бы чужой
     # каталог на шаре и отчитывалась «files в порядке».
     (tmp_path / "files").mkdir()
+    # Схема — копией с общего шаблона: применять тринадцать миграций заново на
+    # каждый тест стоило треть бюджета быстрого набора.
+    shutil.copyfile(migrated_template, tmp_path / "teacher.db")
     monkeypatch.setenv("TEACHER_DB_PATH", str(tmp_path / "teacher.db"))
     monkeypatch.setenv("TEACHER_FILES_ROOT", str(tmp_path / "files"))
     monkeypatch.setenv("TEACHER_SESSION_SECRET", "test-secret")
@@ -109,6 +138,28 @@ def accounts(client, conn_factory):
         # родительский вход, не зависят от порядка появления детей.
         create_account(conn, "mama", "секрет-родителя", role="parent", child_id=None, now=now)
         add_child(conn, "Старший", grade=5, login="syn", password="пароль-сына", now=now)
+
+
+@pytest.fixture
+def model_stub():
+    """Заглушка модели, различающая роли. Быстрый набор не ходит в сеть.
+
+    Роль обязательно различается: `solver` возвращает эталонный ответ задачи, а
+    `dialog` — подсказку. Общая на все роли заглушка делала эталоном текст
+    подсказки, после чего страж честно признавал подсказку утечкой ответа и
+    заменял её — тест падал по причине, к своему предмету не относящейся.
+    """
+    from app.llm import Reply
+
+    def factory(hint: str = "Что известно в задаче?", answer: str | None = "15"):
+        def fake_ask(conn, role, messages, **kwargs):
+            if role == "solver":
+                return Reply(answer or "неизвестно", "gemma4:12b", 5, 5, 0.0)
+            return Reply(hint, "gemma4:12b", 10, 20, 0.0)
+
+        return fake_ask
+
+    return factory
 
 
 @pytest.fixture

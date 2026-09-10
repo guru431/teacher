@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Uplo
 from fastapi.responses import RedirectResponse
 from fastapi.templating import Jinja2Templates
 
-from app.clock import now
+from app.clock import now, today as local_today
 from app.config import get_settings
 from app.errors import Invalid
 from app.profile.store import list_subjects, view_classes
@@ -35,6 +35,7 @@ from app.vision.store import (
     add_attachment,
     attachments_of,
     drop_original,
+    keep_original,
     kind_of,
     read_document,
     read_task_from_photo,
@@ -43,6 +44,8 @@ from app.vision.store import (
     transcribe,
 )
 from app.tutor.store import (
+    PRACTICE_ATTEMPTS_MAX,
+    TASK_TEXT_MAX,
     add_task,
     answer_practice,
     check_answer,
@@ -52,10 +55,13 @@ from app.tutor.store import (
     make_practice,
     mark_confused,
     recent_sessions,
+    reopen_with_parent,
     session_of,
+    solve,
     start_session,
 )
-from app.web.auth import current_account
+from app.validation import clean_multiline_text, clip_text
+from app.web.auth import current_account, require_parent
 from app.web.deps import get_conn, template_globals
 
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
@@ -102,7 +108,7 @@ def ask_screen(
 
 
 @router.post("/child/{child_id}/ask")
-async def create_task(
+def create_task(
     child_id: int,
     text: str = Form(""),
     subject_id: int | None = Form(None),
@@ -118,6 +124,13 @@ async def create_task(
     и присланный в чате PDF — всё про одну задачу.
 
     Ответ сюда не вводится: его знает не ребёнок, а учебник.
+
+    Ручка синхронная (`def`, не `async def`) намеренно. Внутри — запись файла,
+    Whisper с ожиданием до трёх минут, vision до полутора и подсказка ещё до
+    полутора; в цикле событий этот код останавливал бы ВСЕ запросы разом:
+    пока распознаётся фото одного ребёнка, у второго не открывалась карточка,
+    а `/ready` не отвечал монитору — ложный алерт при живом сервисе.
+    Синхронную ручку FastAPI сам уводит в пул потоков.
     """
     _child_or_404(conn, account, child_id)
     moment = now()
@@ -127,13 +140,22 @@ async def create_task(
         raise Invalid(
             "Расскажи задачу: напиши её, сфотографируй, продиктуй или приложи файл."
         )
+    # Длина набранного поля известна до всякого распознавания — на ней и
+    # отказываем. Всё остальное (страница PDF, расшифровка) обрезается ниже:
+    # отказывать после того, как модель отработала, а оригинал удалён, — значит
+    # терять и вложение, и работу.
+    if len(text.strip()) > TASK_TEXT_MAX:
+        raise Invalid(f"Задача длиннее {TASK_TEXT_MAX} знаков — оставь только условие.")
 
     # Вложения читаются ДО создания задачи: если файл не распознался, задача не
     # заводится вовсе, а ребёнок видит, что именно не вышло.
-    pieces = [await _read_upload(conn, item) for item in sent]
+    pieces = [_read_upload(conn, item) for item in sent]
     # Текст из поля и из каждого вложения — одно условие: страница учебника,
     # снимок тетради и присланный файл рассказывают про одну и ту же задачу.
-    condition = "\n\n".join([text.strip()] + [piece.text for piece in pieces]).strip()
+    condition = clip_text(
+        "\n\n".join([text.strip()] + [piece.text for piece in pieces]),
+        max_length=TASK_TEXT_MAX,
+    )
     source = "text" if text.strip() or not pieces else pieces[0].kind_as_source
 
     # Текущая глава отмеченного учебника — контекст для правила: ребёнок
@@ -167,9 +189,95 @@ async def create_task(
             moment=moment,
         )
 
+    # Набранную текстом задачу подтверждать не в чем — она такая, какой её
+    # написали. А вот прочитанное моделью показывается ДО разбора: если
+    # vision прочла «36» вместо «38» или потеряла вторую строку, ребёнок
+    # узнавал об этом из подсказки по неверному условию, и исправить его было
+    # негде — только заводить задачу заново и ждать распознавание ещё раз.
+    if pieces:
+        return RedirectResponse(
+            f"{get_settings().base_path}/task/{task_id}", status_code=303
+        )
+    return _begin(conn, child_id, task_id, moment)
+
+
+def _begin(
+    conn: sqlite3.Connection, child_id: int, task_id: int, moment
+) -> RedirectResponse:
+    """Начать разбор: найти эталон, открыть сессию, дать первую подсказку.
+
+    Эталон ищется до первой подсказки и отдельной ролью. В контекст диалога он
+    не попадает — это по-прежнему главная защита, — но без него не работает
+    ничего из того, что на нём держится: «Проверить» молчала, разбор нельзя
+    было закончить решённым, а страж сводился к поиску слова «ответ» рядом с
+    числом.
+    """
+    solve(conn, task_id)
     session_id = start_session(conn, child_id, task_id, moment)
     hint(conn, session_id, child_id, moment)
     return _back_to_session(session_id)
+
+
+@router.get("/task/{task_id}")
+def confirm_task(
+    request: Request,
+    task_id: int,
+    account: dict = Depends(current_account),
+    conn: sqlite3.Connection = Depends(get_conn),
+):
+    """«Вот что я прочитал — так?» Черновик условия до первого вызова модели."""
+    task = _own_task(conn, task_id, account)
+    child = conn.execute("SELECT * FROM child WHERE id = ?", (task["child_id"],)).fetchone()
+    return templates.TemplateResponse(
+        request,
+        "tutor_confirm.html",
+        {
+            "child": child,
+            "task": task,
+            "attachments": attachments_of(conn, task_id),
+            "view_classes": view_classes(child),
+            "authenticated": True,
+            "is_parent": account["role"] == "parent",
+            "active_page": "ask",
+            **template_globals(),
+        },
+    )
+
+
+@router.post("/task/{task_id}/start")
+def start_after_confirm(
+    task_id: int,
+    text: str = Form(...),
+    account: dict = Depends(current_account),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    """Исправленное условие — и разбор начинается. Распознавание не повторяется."""
+    task = _own_task(conn, task_id, account)
+    if conn.execute("SELECT 1 FROM session WHERE task_id = ?", (task_id,)).fetchone():
+        raise Invalid("Разбор этой задачи уже начат.")
+
+    conn.execute(
+        "UPDATE task SET text = ? WHERE id = ?",
+        (
+            clean_multiline_text(
+                clip_text(text, max_length=TASK_TEXT_MAX),
+                field="Задача",
+                max_length=TASK_TEXT_MAX,
+            ),
+            task_id,
+        ),
+    )
+    conn.commit()
+    return _begin(conn, task["child_id"], task_id, now())
+
+
+def _own_task(conn: sqlite3.Connection, task_id: int, account: dict) -> sqlite3.Row:
+    task = conn.execute("SELECT * FROM task WHERE id = ?", (task_id,)).fetchone()
+    if task is None:
+        raise HTTPException(status_code=404, detail="Такой задачи нет.")
+    if account["role"] == "child" and account["child_id"] != task["child_id"]:
+        raise HTTPException(status_code=404, detail="Такой задачи нет.")
+    return task
 
 
 @dataclass(frozen=True)
@@ -186,11 +294,16 @@ class _Piece:
         return {"image": "photo", "audio": "voice"}.get(self.kind, "text")
 
 
-async def _read_upload(conn: sqlite3.Connection, file: UploadFile) -> _Piece:
+def _read_upload(conn: sqlite3.Connection, file: UploadFile) -> _Piece:
     """Прочитать вложение тем, чем положено его виду.
 
     Снимок читает модель на storage-host, запись — Whisper там же, документ
     разбирается без модели вовсе. Наружу не уходит ничего.
+
+    Файл ложится на локальный диск рядом с базой, а не сразу на шару: при
+    настройке по умолчанию он живёт секунды, и писать его по CIFS только затем,
+    чтобы тут же удалить, — это две сетевые операции впустую в запросном пути
+    ребёнка. На шару переезжает только то, что родитель попросил сохранить.
 
     Оригинал снимка и документа удаляется сразу, если родитель не попросил
     обратного; запись голоса удаляется всегда — так обещано в
@@ -198,7 +311,8 @@ async def _read_upload(conn: sqlite3.Connection, file: UploadFile) -> _Piece:
     """
     name = file.filename or ""
     kind = kind_of(name)
-    saved = store_upload(await file.read(), name, get_settings().files_root, kind=kind)
+    staging = get_settings().db_path.parent / "incoming"
+    saved = store_upload(file.file.read(), name, staging, kind=kind)
 
     if kind == "audio":
         try:
@@ -213,7 +327,7 @@ async def _read_upload(conn: sqlite3.Connection, file: UploadFile) -> _Piece:
         raise
 
     if retention_of(conn).keep_originals:
-        return _Piece(kind, name, text, str(saved))
+        return _Piece(kind, name, text, keep_original(saved, get_settings().files_root, kind))
     drop_original(saved)
     return _Piece(kind, name, text, None)
 
@@ -247,6 +361,7 @@ def session_screen(
                     (session["task_id"],),
                 )
             ),
+            "practice_attempts_max": PRACTICE_ATTEMPTS_MAX,
             "view_classes": view_classes(child),
             "authenticated": True,
             "is_parent": account["role"] == "parent",
@@ -325,7 +440,35 @@ def finish_session(
     account: dict = Depends(current_account),
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
+    """Закончить разбор. `solved` без сверки — самооценка ребёнка.
+
+    Такая кнопка нужна и при работающем solver: эталон бывает не найден
+    (модель не ответила, задача не решается однозначно), а без «решено» разбор
+    висел бы «в работе» вечно — вместе с серией дней, очками и семейной целью,
+    которые считаются по решённым.
+    """
     finish(conn, session_id, _session_owner(conn, session_id, account), outcome, now())
+    return _back_to_session(session_id)
+
+
+@router.post("/session/{session_id}/reply")
+def parent_reply(
+    session_id: int,
+    note: str = Form(...),
+    account: dict = Depends(require_parent),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    """Реплика взрослого прямо в разбор — и разбор снова открыт.
+
+    «Я совсем застрял — позвать взрослого» до сих пор было тупиком с надписью:
+    разбор закрывался с исходом `gave_up`, и продолжить его не мог никто —
+    ни ребёнок, ни родитель. Взрослый, подошедший через час, видел историю и
+    не мог в неё ничего добавить.
+    """
+    row = conn.execute("SELECT child_id FROM session WHERE id = ?", (session_id,)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Такого разбора нет.")
+    reopen_with_parent(conn, session_id, row["child_id"], note, now())
     return _back_to_session(session_id)
 
 
@@ -357,7 +500,7 @@ def homework_screen(
             "child": child,
             "homework": list_homework(conn, child_id),
             "subjects": list_subjects(conn, child_id),
-            "today": now().date().isoformat(),
+            "today": local_today().isoformat(),
             "quizzes": list(
                 conn.execute(
                     "SELECT q.*, s.name AS subject_name,"
@@ -369,7 +512,7 @@ def homework_screen(
                     (child_id,),
                 )
             ),
-            "standing": standing(conn, child_id, now().date()),
+            "standing": standing(conn, child_id, local_today()),
             "view_classes": view_classes(child),
             "authenticated": True,
             "is_parent": account["role"] == "parent",
@@ -495,7 +638,7 @@ def answer_quiz(
         account["role"] == "child" and account["child_id"] != row["child_id"]
     ):
         raise HTTPException(status_code=404, detail="Такого теста нет.")
-    answer_quiz_item(conn, item_id, row["child_id"], given)
+    answer_quiz_item(conn, item_id, row["child_id"], given, local_today())
     return RedirectResponse(f"{get_settings().base_path}/quiz/{quiz_id}", status_code=303)
 
 
@@ -507,5 +650,5 @@ def answer_one(
     account: dict = Depends(current_account),
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
-    answer_practice(conn, item_id, _session_owner(conn, session_id, account), given)
+    answer_practice(conn, item_id, _session_owner(conn, session_id, account), given, local_today())
     return _back_to_session(session_id)

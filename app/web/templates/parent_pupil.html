@@ -166,6 +166,13 @@
               <span class="field-label">Год</span>
               <input name="year" type="number" min="1900" max="2100" value="{{ textbook['year'] or '' }}">
             </label>
+            {# ISBN — единственное, что различает вёрстки одного учебника: у них
+               расходится нумерация задач, а по названию с авторами их не
+               отличить. Он же первой ступенью идёт в поиск файла. #}
+            <label class="field">
+              <span class="field-label">ISBN</span>
+              <input name="isbn" maxlength="20" value="{{ textbook['isbn'] or '' }}" placeholder="978-5-09-102538-5">
+            </label>
             <button class="button button-soft" type="submit">Сохранить</button>
             <a class="link-quiet" href="{{ base }}/parent/delete/{{ textbook['kind'] }}/{{ textbook['id'] }}">Удалить</a>
           </form>
@@ -202,6 +209,10 @@
         <label class="field">
           <span class="field-label">Редакция <small>необязательно</small></span>
           <input name="edition" maxlength="100" placeholder="Базовый уровень">
+        </label>
+        <label class="field">
+          <span class="field-label">ISBN <small>с оборота обложки</small></span>
+          <input name="isbn" maxlength="20" placeholder="978-5-09-102538-5">
         </label>
         <label class="field field-small">
           <span class="field-label">Вид</span>

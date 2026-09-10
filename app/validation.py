@@ -73,6 +73,21 @@ def clean_multiline_text(value: str | None, *, field: str, max_length: int) -> s
     return text
 
 
+def clip_text(value: str, *, max_length: int) -> str:
+    """Обрезать текст до границы, честно пометив обрыв многоточием.
+
+    Для условия задачи, собранного из поля и вложений: страница PDF на четыре
+    тысячи знаков переваливала границу `TASK_TEXT_MAX`, и ошибка «Поле „Задача“
+    длиннее 2000 знаков» приходила уже после распознавания и удаления
+    оригинала — ребёнок терял и вложение, и работу модели. Обрезка лучше
+    отказа: условие задачи стоит в начале страницы, а не в конце.
+    """
+    text = value.strip()
+    if len(text) <= max_length:
+        return text
+    return text[: max_length - 1].rstrip() + "…"
+
+
 def clean_optional_text(value: str | None, *, field: str, max_length: int) -> str | None:
     """Необязательная строка. Пустая и пробельная одинаково означают «не задано»."""
     if value is None or not value.strip():
@@ -198,6 +213,34 @@ def clean_password(value: str | None, *, min_length: int = CHILD_PASSWORD_MIN) -
     if len(password) > PASSWORD_MAX:
         raise Invalid(f"Пароль длиннее {PASSWORD_MAX} знаков.")
     return password
+
+
+def clean_isbn(value: str | None) -> str | None:
+    """ISBN книги: 13 или 10 знаков, дефисы и пробелы не в счёт. Пусто — «нет».
+
+    ISBN — единственный точный идентификатор издания: «Математика. 5 класс.
+    Часть 1» Виленкина существует в нескольких вёрстках с разной нумерацией
+    задач, и различить их по названию с авторами нельзя. Хранится он в
+    нормальном виде — без дефисов: расставляют их все по-разному, и поиск по
+    введённому «978-5-09-…» не находил бы «9785090…».
+
+    Контрольная цифра проверяется: опечатка в одном знаке даёт формально
+    правильный по длине номер чужой книги, и такой ISBN хуже отсутствующего.
+    """
+    digits = "".join(char for char in (value or "") if not char.isspace() and char != "-")
+    if not digits:
+        return None
+    if len(digits) == 13 and digits.isdigit():
+        checksum = sum(int(digit) * (1 if position % 2 == 0 else 3)
+                       for position, digit in enumerate(digits[:12]))
+        if (10 - checksum % 10) % 10 == int(digits[12]):
+            return digits
+    elif len(digits) == 10 and digits[:9].isdigit() and (digits[9].isdigit() or digits[9] in "Xx"):
+        checksum = sum(int(digit) * (10 - position) for position, digit in enumerate(digits[:9]))
+        tail = 10 if digits[9] in "Xx" else int(digits[9])
+        if (checksum + tail) % 11 == 0:
+            return digits.upper()
+    raise Invalid("ISBN не сходится — проверьте номер на обороте обложки.")
 
 
 def clean_book_kind(value: str | None) -> str:

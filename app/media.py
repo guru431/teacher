@@ -12,7 +12,7 @@ import sys
 
 
 def _main() -> None:
-    from app.clock import now
+    from app.clock import now, today
     from app.config import get_settings
     from app.db import connect
     from app.vision.store import purge_media
@@ -22,7 +22,7 @@ def _main() -> None:
 
     conn = connect(get_settings().db_path)
     try:
-        purged = purge_media(conn, now().date())
+        purged = purge_media(conn, today())
     except sqlite3.OperationalError as error:
         # Схема ещё старая: сервис не перезапускался после выкладки. Это не
         # поломка уборки — она подождёт до следующего запуска.

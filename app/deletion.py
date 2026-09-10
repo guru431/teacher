@@ -10,10 +10,14 @@
 таблиц. Список короткий и меняется вместе с формами, которые эти записи заводят.
 """
 
+import logging
 import sqlite3
 from dataclasses import dataclass
+from pathlib import Path
 
 from app.errors import Conflict, NotFound
+
+log = logging.getLogger("teacher.deletion")
 
 
 class LastParent(Conflict):
@@ -31,6 +35,15 @@ class Kind:
 
     dependants: tuple[tuple[str, str], ...] = ()
     """(что это, SELECT COUNT(*) с одним параметром). Ноль не показывается."""
+
+    files_sql: str | None = None
+    """SELECT путей к файлам, которые уходят вместе с записью. Один параметр.
+
+    Каскады в схеме уносят строки, но не файлы: снимок тетради и PDF учебника
+    лежат на шаре, и после удаления ученика они оставались там навсегда, уже
+    ни на что не ссылаясь. `purge_media` и `forget_child_media` их не находят —
+    те ходят по строкам, которых больше нет.
+    """
 
 
 KINDS: dict[str, Kind] = {
@@ -52,7 +65,24 @@ KINDS: dict[str, Kind] = {
             ),
             ("входов ребёнка", "SELECT COUNT(*) FROM account WHERE child_id = ?"),
             ("периодов расписания", "SELECT COUNT(*) FROM schedule_period WHERE child_id = ?"),
+            # Разборы, снимки и домашние задания — то главное, что теряет
+            # родитель, и именно о нём экран подтверждения молчал: он честно
+            # перечислял «предметов: 5» и умалчивал про историю занятий.
+            ("разборов с помощником", "SELECT COUNT(*) FROM session WHERE child_id = ?"),
+            (
+                "снимков и записей",
+                "SELECT COUNT(*) FROM attachment a JOIN task t ON t.id = a.task_id"
+                " WHERE t.child_id = ?",
+            ),
+            ("домашних заданий", "SELECT COUNT(*) FROM homework WHERE child_id = ?"),
         ),
+        files_sql="SELECT image_path FROM task WHERE child_id = ? AND image_path IS NOT NULL"
+        " UNION ALL"
+        " SELECT a.path FROM attachment a JOIN task t ON t.id = a.task_id"
+        " WHERE t.child_id = ? AND a.path IS NOT NULL"
+        " UNION ALL"
+        " SELECT b.file_path FROM textbook b JOIN subject s ON s.id = b.subject_id"
+        " WHERE s.child_id = ? AND b.file_path IS NOT NULL",
     ),
     # Учитель — единственный, чьё удаление ничего не уносит: `ON DELETE SET NULL`
     # оставляет предметы на месте, но без учителя. Так и написано.
@@ -80,6 +110,8 @@ KINDS: dict[str, Kind] = {
             ),
             ("уроков в расписании", "SELECT COUNT(*) FROM schedule_slot WHERE subject_id = ?"),
         ),
+        files_sql="SELECT file_path FROM textbook"
+        " WHERE subject_id = ? AND file_path IS NOT NULL",
     ),
     "period": Kind(
         what="период расписания",
@@ -110,6 +142,7 @@ KINDS: dict[str, Kind] = {
         table="textbook",
         title_sql="SELECT title FROM textbook WHERE id = ?",
         dependants=(("глав", "SELECT COUNT(*) FROM chapter WHERE textbook_id = ?"),),
+        files_sql="SELECT file_path FROM textbook WHERE id = ? AND file_path IS NOT NULL",
     ),
     # Та же таблица, другое слово: «Удалить учебник?» над рабочей тетрадью
     # родитель читает как ошибку и жмёт «отмена».
@@ -118,6 +151,7 @@ KINDS: dict[str, Kind] = {
         table="textbook",
         title_sql="SELECT title FROM textbook WHERE id = ?",
         dependants=(("глав", "SELECT COUNT(*) FROM chapter WHERE textbook_id = ?"),),
+        files_sql="SELECT file_path FROM textbook WHERE id = ? AND file_path IS NOT NULL",
     ),
     "chapter": Kind(
         what="главу",
@@ -131,6 +165,28 @@ KINDS: dict[str, Kind] = {
         what="вход",
         table="account",
         title_sql="SELECT login FROM account WHERE id = ?",
+    ),
+    # Один разбор, а не вся история и не ученик целиком. Ребёнок сфотографировал
+    # не ту страницу — с фамилией одноклассника или страницей дневника, — и
+    # родителю нужно убрать именно это, не трогая остального.
+    "session": Kind(
+        what="разбор",
+        table="session",
+        title_sql="SELECT t.text FROM session s JOIN task t ON t.id = s.task_id"
+        " WHERE s.id = ?",
+        dependants=(
+            ("реплик", "SELECT COUNT(*) FROM message WHERE session_id = ?"),
+            (
+                "снимков и записей",
+                "SELECT COUNT(*) FROM attachment a JOIN session s ON s.task_id = a.task_id"
+                " WHERE s.id = ?",
+            ),
+        ),
+        files_sql="SELECT a.path FROM attachment a JOIN session s ON s.task_id = a.task_id"
+        " WHERE s.id = ? AND a.path IS NOT NULL"
+        " UNION ALL"
+        " SELECT t.image_path FROM task t JOIN session s ON s.task_id = t.id"
+        " WHERE s.id = ? AND t.image_path IS NOT NULL",
     ),
 }
 
@@ -170,6 +226,13 @@ def delete_record(conn: sqlite3.Connection, kind: str, record_id: int) -> None:
     командой на сервере.
     """
     described = _kind(kind)
+    # Пути собираются ДО удаления: после `DELETE` строк, из которых их можно
+    # прочитать, уже нет, и файл остался бы на шаре навсегда, ни на что не
+    # ссылаясь. Сами файлы стираются после успешной транзакции — удалённый
+    # файл при откате не вернуть, а строку вернуть можно.
+    doomed = _files_of(conn, described, record_id)
+    orphan_task = _task_left_alone(conn, record_id) if kind == "session" else None
+
     with conn:
         if kind == "account":
             # Вход ученика — часть самого ученика, а не отдельная запись рядом с
@@ -189,6 +252,59 @@ def delete_record(conn: sqlite3.Connection, kind: str, record_id: int) -> None:
         removed = conn.execute(f"DELETE FROM {described.table} WHERE id = ?", (record_id,))
         if removed.rowcount != 1:
             raise NotFound("Такой записи нет.")
+        # Задача, оставшаяся без единого разбора, — это условие, которое больше
+        # никто не откроет, вместе со снимком тетради. Она уходит следом, и
+        # каскад уносит её вложения и похожие задания.
+        if orphan_task is not None:
+            conn.execute("DELETE FROM task WHERE id = ?", (orphan_task,))
+
+    _erase(doomed)
+
+
+def _files_of(conn: sqlite3.Connection, described: Kind, record_id: int) -> list[str]:
+    if described.files_sql is None:
+        return []
+    params = (record_id,) * described.files_sql.count("?")
+    return [row[0] for row in conn.execute(described.files_sql, params) if row[0]]
+
+
+def _task_left_alone(conn: sqlite3.Connection, session_id: int) -> int | None:
+    """Задача этого разбора, если других разборов у неё нет и домашка её не держит."""
+    row = conn.execute(
+        "SELECT t.id FROM task t JOIN session s ON s.task_id = t.id WHERE s.id = ?"
+        " AND (SELECT COUNT(*) FROM session WHERE task_id = t.id) = 1"
+        " AND NOT EXISTS (SELECT 1 FROM homework WHERE task_id = t.id)",
+        (session_id,),
+    ).fetchone()
+    return int(row["id"]) if row is not None else None
+
+
+def _erase(paths: list[str]) -> None:
+    """Стереть файлы удалённых записей. Шара — через ограничение ожидания.
+
+    Файлы лежат на CIFS, а это запросный путь: недоступная шара висит
+    бесконечно, и родитель, нажавший «удалить», ждал бы вместе с ней. Не
+    успели — строки всё равно удалены, а файлы подберёт следующая уборка.
+    """
+    if not paths:
+        return
+
+    from app.health import with_deadline
+
+    def unlink_all() -> int:
+        gone = 0
+        for path in paths:
+            # Каждый файл отдельно: один недоступный (права, полпути на мёртвой
+            # шаре) не должен оставить нетронутыми все следующие — а строк, из
+            # которых их можно найти снова, больше нет.
+            try:
+                Path(path).unlink(missing_ok=True)
+                gone += 1
+            except OSError:
+                log.warning("файл удалённой записи не стёрся")
+        return gone
+
+    with_deadline("delete-files", unlink_all, 0)
 
 
 def _is_child_account(conn: sqlite3.Connection, account_id: int) -> bool:

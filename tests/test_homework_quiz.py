@@ -112,8 +112,8 @@ def test_quiz_answers_are_scored(school, monkeypatch):
     quiz_id = make_quiz(conn, 1, school["subject"], NOW)
     first, second = quiz_items(conn, quiz_id)
 
-    assert answer_quiz_item(conn, first["id"], 1, "4") is True
-    assert answer_quiz_item(conn, second["id"], 1, "7") is False
+    assert answer_quiz_item(conn, first["id"], 1, "4", TODAY) is True
+    assert answer_quiz_item(conn, second["id"], 1, "7", TODAY) is False
     assert quiz_score(conn, quiz_id) == (1, 2)
 
 

@@ -10,7 +10,8 @@ from datetime import date, datetime
 
 from app.errors import Invalid, NotFound
 from app.llm import LLMUnavailable, ask
-from app.tutor.store import _parse_items, _same_answer
+from app.tutor import numbers
+from app.tutor.store import UNREADABLE, _parse_items, ensure_topic, update_mastery
 from app.validation import TITLE_MAX, clean_date, clean_multiline_text
 
 HOMEWORK_TEXT_MAX = 2000
@@ -95,7 +96,7 @@ def make_quiz(
     """
     chapters = list(
         conn.execute(
-            "SELECT ch.title FROM chapter ch JOIN textbook b ON b.id = ch.textbook_id"
+            "SELECT ch.id, ch.title FROM chapter ch JOIN textbook b ON b.id = ch.textbook_id"
             " WHERE b.subject_id = ? AND ch.is_current = 1",
             (subject_id,),
         )
@@ -123,6 +124,9 @@ def make_quiz(
     if not items:
         raise Invalid("Не получилось составить тест. Попробуйте ещё раз.")
 
+    # Тема вопросов — та же отмеченная глава, из которой они и составлены:
+    # иначе результат теста некуда записать, и «Где буксует» оставалась пустой.
+    topic_id = ensure_topic(conn, subject_id, chapters[0]["id"] if chapters else None)
     with conn:
         quiz_id = conn.execute(
             "INSERT INTO quiz (child_id, subject_id, created_at) VALUES (?, ?, ?)",
@@ -130,9 +134,11 @@ def make_quiz(
         ).lastrowid
         for item in items:
             conn.execute(
-                "INSERT INTO quiz_item (quiz_id, statement, answer) VALUES (?, ?, ?)",
+                "INSERT INTO quiz_item (quiz_id, topic_id, statement, answer)"
+                " VALUES (?, ?, ?, ?)",
                 (
                     quiz_id,
+                    topic_id,
                     item["statement"][:HOMEWORK_TEXT_MAX],
                     str(item.get("answer", ""))[:TITLE_MAX],
                 ),
@@ -147,8 +153,9 @@ def quiz_items(conn: sqlite3.Connection, quiz_id: int) -> list[sqlite3.Row]:
 
 
 def answer_quiz_item(
-    conn: sqlite3.Connection, item_id: int, child_id: int, given: str
+    conn: sqlite3.Connection, item_id: int, child_id: int, given: str, today: date
 ) -> bool:
+    """Ответ на вопрос теста. Результат идёт в мастерство темы, если она есть."""
     item = conn.execute(
         "SELECT qi.*, q.child_id FROM quiz_item qi JOIN quiz q ON q.id = qi.quiz_id"
         " WHERE qi.id = ?",
@@ -157,12 +164,16 @@ def answer_quiz_item(
     if item is None or item["child_id"] != child_id:
         raise NotFound("Такого вопроса нет.")
 
-    correct = _same_answer(given, item["answer"])
+    correct = numbers.same_answer(given, item["answer"])
+    if correct is None:
+        raise Invalid(UNREADABLE)
     conn.execute(
         "UPDATE quiz_item SET given = ?, correct = ? WHERE id = ?",
         (given.strip()[:TITLE_MAX], int(correct), item_id),
     )
     conn.commit()
+    if item["topic_id"] is not None:
+        update_mastery(conn, child_id, item["topic_id"], correct=correct, today=today)
     return correct
 
 

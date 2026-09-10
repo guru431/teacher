@@ -281,3 +281,82 @@ def test_deleting_subject_removes_its_lessons(school):
     delete_record(conn, "subject", school["math"])
 
     assert day_schedule(conn, school["child_id"], MONDAY) == []
+
+
+def test_override_refuses_a_day_the_lesson_does_not_fall_on(school):
+    """Отмена урока понедельника со вторником сохранялась «успешно» и молча.
+
+    В расписании при этом не менялось ничего: замена ссылалась на день, в
+    который этого урока нет.
+    """
+    conn = school["conn"]
+    slot_id = add_slot(conn, school["period_id"], weekday=1, lesson_no=1, subject_id=school["math"])
+
+    with pytest.raises(Invalid, match="вторник"):
+        cancel_lesson(conn, school["child_id"], slot_id, TUESDAY)
+
+
+def test_override_refuses_a_day_outside_the_period(school):
+    conn = school["conn"]
+    slot_id = add_slot(conn, school["period_id"], weekday=1, lesson_no=1, subject_id=school["math"])
+
+    with pytest.raises(Invalid, match="вне срока"):
+        cancel_lesson(conn, school["child_id"], slot_id, date(2026, 10, 5))
+
+
+def test_override_refuses_a_slot_of_another_child(school, conn_factory):
+    """Перепутанный в форме ребёнок давал замену, ссылающуюся на чужой урок."""
+    from app.profile.store import add_child, add_subject
+
+    conn = school["conn"]
+    other = add_child(conn, "Маша", grade=2, login="uch52", password="пароль", now=NOW)
+    other_period = add_period(conn, other, "Сентябрь", "2026-09-01", "2026-09-30", "2026-09-07")
+    other_slot = add_slot(
+        conn, other_period, weekday=1, lesson_no=1,
+        subject_id=add_subject(conn, other, "Чтение", 2026),
+    )
+
+    with pytest.raises(NotFound):
+        cancel_lesson(conn, school["child_id"], other_slot, MONDAY)
+
+
+def test_added_lesson_refuses_a_subject_of_another_child(school):
+    from app.profile.store import add_child, add_subject
+
+    conn = school["conn"]
+    other = add_child(conn, "Маша", grade=2, login="uch53", password="пароль", now=NOW)
+    alien = add_subject(conn, other, "Чтение", 2026)
+
+    with pytest.raises(Invalid, match="другому ученику"):
+        add_lesson(
+            conn, school["child_id"], MONDAY, new_subject_id=alien, new_lesson_no=7
+        )
+
+
+def test_a_lesson_moved_within_the_same_day_stays_marked(school):
+    """Пометка «перенесён» пропадала: статус был `normal`, как у обычного урока."""
+    conn = school["conn"]
+    slot_id = add_slot(conn, school["period_id"], weekday=1, lesson_no=1, subject_id=school["math"])
+    move_lesson(conn, school["child_id"], slot_id, MONDAY, new_lesson_no=5)
+
+    [lesson] = day_schedule(conn, school["child_id"], MONDAY)
+
+    assert lesson.lesson_no == 5
+    assert lesson.status == "moved"
+
+
+def test_a_mark_lives_next_to_the_lesson_without_changing_it(school):
+    """«В этот день контрольная» ничего не отменяет и никуда не переносит."""
+    from app.schedule.store import add_mark, marks_index
+
+    conn = school["conn"]
+    slot_id = add_slot(conn, school["period_id"], weekday=1, lesson_no=1, subject_id=school["math"])
+    add_mark(conn, school["child_id"], MONDAY, "test", slot_id=slot_id, moment=NOW)
+    add_mark(conn, school["child_id"], MONDAY, "bring", text="альбом", moment=NOW)
+
+    index = marks_index(conn, school["child_id"], MONDAY, MONDAY)
+    [lesson] = day_schedule(conn, school["child_id"], MONDAY)
+
+    assert lesson.status == "normal", "метка не меняет сам урок"
+    assert [row["kind"] for row in index[(MONDAY.isoformat(), slot_id)]] == ["test"]
+    assert index[(MONDAY.isoformat(), None)][0]["text"] == "альбом"

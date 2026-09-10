@@ -16,6 +16,7 @@
 import json
 import logging
 import mimetypes
+import shutil
 import sqlite3
 import urllib.error
 import urllib.request
@@ -44,6 +45,8 @@ DOCUMENT_SUFFIXES = {".pdf", ".txt", ".md", ".csv"}
 # Столько текста берётся из документа: условие задачи — это абзац, а не
 # методичка на сорок страниц, и весь файл в контекст модели класть незачем.
 DOCUMENT_TEXT_MAX = 4000
+# Куда что кладётся — и во временном каталоге рядом с базой, и на шаре.
+_FOLDERS = {"image": "photos", "audio": "voice", "document": "docs"}
 
 READ_TASK = (
     "На фотографии — школьное задание. Перепиши текст задачи дословно, как он"
@@ -109,11 +112,40 @@ def store_upload(
     if len(data) > limit:
         raise Invalid(f"Файл больше {limit // (1024 * 1024)} МБ.")
 
-    target_dir = files_root / {"image": "photos", "audio": "voice", "document": "docs"}[kind]
+    target_dir = files_root / _FOLDERS[kind]
     target_dir.mkdir(parents=True, exist_ok=True)
     target = target_dir / f"{uuid.uuid4().hex}{suffix}"
     target.write_bytes(data)
     return target
+
+
+def keep_original(staged: Path, files_root: Path, kind: str) -> str | None:
+    """Перенести оригинал со временного места на шару. `None` — не получилось.
+
+    Присланный файл сначала ложится на локальный диск рядом с базой и там же
+    распознаётся: при `keep_originals = 0` (по умолчанию) он живёт секунды, и
+    писать его на CIFS только затем, чтобы через мгновение удалить, — это две
+    сетевые операции впустую в запросном пути ребёнка.
+
+    Перенос идёт через `with_deadline`: недоступная шара умеет висеть
+    бесконечно, а это запросный путь, а не ночная уборка. Не успели — оригинал
+    считается неудержанным, вложение остаётся с распознанным текстом.
+    """
+    from app.health import with_deadline
+
+    target_dir = files_root / _FOLDERS[kind]
+
+    def move() -> str:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target = target_dir / staged.name
+        shutil.move(str(staged), target)
+        return str(target)
+
+    kept = with_deadline("keep-original", move, None)
+    if kept is None:
+        log.warning("оригинал не удалось перенести на шару, файл удалён")
+        staged.unlink(missing_ok=True)
+    return kept
 
 
 def read_task_from_photo(conn: sqlite3.Connection, path: Path) -> str:
@@ -274,13 +306,39 @@ def add_attachment(
 
 
 def stored_media(conn: sqlite3.Connection, child_id: int) -> list[sqlite3.Row]:
+    """Всё, что пришло не текстом: вложения задач и снимки старого образца.
+
+    Считается по `attachment`, а не по `task.image_path`. После миграции 011
+    снимки лежат во вложениях, `image_path` не заполняет никто, и экран «Что
+    хранится» показывал «снимков: 0» всегда, задачу «текст + фото» не показывал
+    вовсе (у неё `source = 'text'`), а колонку «Оригинал» всегда объявлял
+    удалённой — даже когда файл лежал на шаре. Строки до 011 добираются вторым
+    запросом: у них вложений нет, а снимок был.
+    """
     return list(
         conn.execute(
-            "SELECT id, source, text, image_path, original_kept, created_at"
-            " FROM task WHERE child_id = ? AND source <> 'text' ORDER BY id DESC",
-            (child_id,),
+            "SELECT a.created_at AS created_at, a.kind AS kind,"
+            " COALESCE(a.text, '') AS text, (a.path IS NOT NULL) AS kept,"
+            " a.task_id AS task_id"
+            " FROM attachment a JOIN task t ON t.id = a.task_id WHERE t.child_id = ?"
+            " UNION ALL"
+            " SELECT t.created_at, CASE t.source WHEN 'voice' THEN 'audio' ELSE 'image' END,"
+            " t.text, (t.image_path IS NOT NULL), t.id"
+            " FROM task t WHERE t.child_id = ? AND t.image_path IS NOT NULL"
+            " ORDER BY created_at DESC, task_id DESC",
+            (child_id, child_id),
         )
     )
+
+
+def media_count(conn: sqlite3.Connection, child_id: int) -> int:
+    """Сколько нетекстовых вложений хранится о ребёнке — цифра для экрана."""
+    return conn.execute(
+        "SELECT (SELECT COUNT(*) FROM attachment a JOIN task t ON t.id = a.task_id"
+        "  WHERE t.child_id = ?)"
+        " + (SELECT COUNT(*) FROM task WHERE child_id = ? AND image_path IS NOT NULL)",
+        (child_id, child_id),
+    ).fetchone()[0]
 
 
 def purge_media(conn: sqlite3.Connection, today: date) -> int:
@@ -388,9 +446,25 @@ def export_child_data(conn: sqlite3.Connection, child_id: int) -> dict:
         ),
         "домашние_задания": rows("SELECT * FROM homework WHERE child_id = ?"),
         "тесты": rows("SELECT * FROM quiz WHERE child_id = ?"),
+        # Ответы ребёнка на задания и на вопросы теста — это его работа, и без
+        # них «выгрузить всё» было неправдой: в файле лежали сами задания, но
+        # не то, что ребёнок на них ответил.
+        "ответы_на_задания": rows(
+            "SELECT p.* FROM practice_item p JOIN task t ON t.id = p.task_id"
+            " WHERE t.child_id = ?"
+        ),
+        "ответы_на_тесты": rows(
+            "SELECT qi.* FROM quiz_item qi JOIN quiz q ON q.id = qi.quiz_id"
+            " WHERE q.child_id = ?"
+        ),
         "мастерство": rows("SELECT * FROM mastery WHERE child_id = ?"),
+        "периоды_расписания": rows("SELECT * FROM schedule_period WHERE child_id = ?"),
         "расписание": rows(
             "SELECT sl.* FROM schedule_slot sl JOIN schedule_period p"
             " ON p.id = sl.period_id WHERE p.child_id = ?"
         ),
+        "замены_в_расписании": rows("SELECT * FROM schedule_override WHERE child_id = ?"),
+        "метки_на_уроках": rows("SELECT * FROM lesson_mark WHERE child_id = ?"),
+        # Пароль в выгрузку не идёт: это не данные о ребёнке, а ключ от них.
+        "вход": rows("SELECT id, login, role, created_at FROM account WHERE child_id = ?"),
     }

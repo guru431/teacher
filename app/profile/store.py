@@ -194,13 +194,18 @@ def start_school_year(
     есть `year`, но нет понятия «прошлый».
 
     Одиннадцатиклассник остаётся в одиннадцатом: школа кончилась, а `grade`
-    ограничен схемой. Предметы копируются с теми же учителями и учебниками, но
-    без глав и отметок — это прогресс прошлого года, а не план нового.
+    ограничен схемой. Копируются предметы с их учителями — то, что у ребёнка
+    остаётся из года в год. Книги не копируются: шестикласснику учебник пятого
+    класса не нужен, а копия учебника без файла и без глав — это запись, ради
+    которой родитель всё равно идёт заново. Прежняя реализация копировала их
+    списком колонок «title, authors, edition, year», из-за чего рабочая тетрадь
+    становилась учебником (`kind` появился позже), ISBN пропадал, а файл и часы
+    распознавания не переезжали никуда.
 
     Целиком или никак: перевод классов без переноса предметов оставил бы
     карточки полупустыми, и понять, докуда дошло, было бы нечем.
     """
-    moved: dict[str, int] = {"children": 0, "subjects": 0, "textbooks": 0}
+    moved: dict[str, int] = {"children": 0, "subjects": 0}
     with conn:
         started = conn.execute(
             "INSERT OR IGNORE INTO school_year (year, started_at) VALUES (?, ?)",
@@ -218,16 +223,11 @@ def start_school_year(
         for subject in conn.execute(
             "SELECT id, child_id, name, teacher_id FROM subject WHERE year = ?", (year - 1,)
         ).fetchall():
-            fresh = conn.execute(
+            conn.execute(
                 "INSERT INTO subject (child_id, name, year, teacher_id) VALUES (?, ?, ?, ?)",
                 (subject["child_id"], subject["name"], year, subject["teacher_id"]),
-            ).lastrowid
+            )
             moved["subjects"] += 1
-            moved["textbooks"] += conn.execute(
-                "INSERT INTO textbook (subject_id, title, authors, edition, year)"
-                " SELECT ?, title, authors, edition, year FROM textbook WHERE subject_id = ?",
-                (fresh, subject["id"]),
-            ).rowcount
     return moved
 
 

@@ -10,12 +10,9 @@ NOW = datetime(2026, 9, 6, 18, 0, tzinfo=UTC)
 
 
 @pytest.fixture(autouse=True)
-def offline(monkeypatch):
-    """Быстрый набор не ходит к Ollama: подсказку выдаёт заглушка."""
-    monkeypatch.setattr(
-        "app.tutor.store.ask",
-        lambda *a, **k: Reply("Что известно в задаче?", "gemma4:12b", 10, 20, 0.0),
-    )
+def offline(monkeypatch, model_stub):
+    """Быстрый набор не ходит к Ollama: подсказку и эталон выдаёт заглушка."""
+    monkeypatch.setattr("app.tutor.store.ask", model_stub())
 
 
 def test_child_asks_and_gets_a_hint(client, child_login):
@@ -196,6 +193,144 @@ def test_empty_ask_is_a_readable_error(client, child_login):
 
     assert answer.status_code == 400
     assert "сфотографируй" in answer.text
+
+
+def test_a_task_asked_through_the_screen_can_be_checked_and_finished(client, child_login):
+    """Полный путь, на котором раньше всё и ломалось.
+
+    Задача заводилась без эталона — `add_task` его принимал, но интерфейс не
+    передавал, — и от этого «Проверить» молчала, а исход «решено» был
+    недостижим: все разборы вечно висели «в работе», очки не росли, семейная
+    цель не двигалась. Быстрый набор этого не ловил, потому что фикстуры
+    клали `answer` руками.
+    """
+    child_login()
+    created = client.post(
+        "/child/1/ask", data={"text": "Найди 3/4 от 20"}, follow_redirects=False
+    )
+    session_url = created.headers["location"]
+
+    client.post(f"{session_url}/answer", data={"given": "15"}, follow_redirects=False)
+    page = client.get(session_url).text
+
+    assert "Верно!" in page
+    assert "Решено — сам!" in page, "исход solved достижим из интерфейса"
+
+
+def test_recognised_text_is_confirmed_before_the_model_is_asked(
+    client, child_login, monkeypatch, settings_env
+):
+    """Черновик условия — до первой подсказки, а не после неверной.
+
+    Раньше распознанное уходило в разбор как есть: vision читала «36» вместо
+    «38», ребёнок узнавал об этом из подсказки по неверному условию, и
+    поправить его было негде — только снимать заново.
+    """
+    monkeypatch.setattr(
+        "app.vision.store.ask", lambda *a, **k: Reply("В корзине 36 яблок", "m", 1, 1, 0.0)
+    )
+    child_login()
+
+    created = client.post(
+        "/child/1/ask",
+        files={"files": ("task.jpg", b"\xff\xd8\xff\xe0" + b"0" * 200, "image/jpeg")},
+        follow_redirects=False,
+    )
+    draft = client.get(created.headers["location"])
+
+    assert "В корзине 36 яблок" in draft.text
+    assert "Так?" in draft.text
+    # Разбор ещё не начат: подсказку модель не готовила.
+    assert client.get("/child/1/ask").text.count("session/") == 0
+
+    started = client.post(
+        created.headers["location"] + "/start",
+        data={"text": "В корзине 38 яблок"},
+        follow_redirects=False,
+    )
+    page = client.get(started.headers["location"]).text
+
+    assert "В корзине 38 яблок" in page, "разбор идёт по исправленному условию"
+    assert "36" not in page.split('id="talk-title"')[0]
+
+
+def test_a_long_attachment_does_not_lose_the_work_it_took(
+    client, child_login, monkeypatch
+):
+    """Страница на четыре тысячи знаков обрезается, а не отменяет задачу.
+
+    Отказ приходил после того, как модель отработала и оригинал был удалён:
+    ребёнок видел ошибку про какое-то «поле» и терял вложение.
+    """
+    monkeypatch.setattr(
+        "app.vision.store.ask", lambda *a, **k: Reply("Я" * 3000, "m", 1, 1, 0.0)
+    )
+    child_login()
+
+    created = client.post(
+        "/child/1/ask",
+        files={"files": ("task.jpg", b"\xff\xd8\xff\xe0" + b"0" * 200, "image/jpeg")},
+        follow_redirects=False,
+    )
+
+    assert created.status_code == 303
+    assert "…" in client.get(created.headers["location"]).text
+
+
+def test_an_adult_can_answer_inside_the_session_and_reopen_it(
+    client, child_login, parent_login
+):
+    """«Позвать взрослого» перестаёт быть тупиком с надписью."""
+    child_login()
+    created = client.post("/child/1/ask", data={"text": "Задача"}, follow_redirects=False)
+    session_url = created.headers["location"]
+    client.post(f"{session_url}/finish", data={"outcome": "gave_up"}, follow_redirects=False)
+
+    parent_login()
+    assert "Ждут взрослого" in client.get("/parent/children").text
+    client.post(
+        f"{session_url}/reply",
+        data={"note": "Посмотри на первое действие ещё раз"},
+        follow_redirects=False,
+    )
+
+    child_login()
+    page = client.get(session_url).text
+    assert "Посмотри на первое действие" in page
+    assert "Взрослый" in page
+    assert "Твой ход" in page, "разбор снова открыт"
+
+
+def test_practice_can_be_retried_after_a_wrong_answer(client, child_login, monkeypatch):
+    """Текст звал «попробуй ещё», а формы для второй попытки не было."""
+    monkeypatch.setattr(
+        "app.tutor.store.ask",
+        lambda conn, role, messages, **k: Reply(
+            '[{"statement": "2/5 от 30", "answer": "12"}]' if role == "practice" else "15",
+            "m", 1, 1, 0.0,
+        ),
+    )
+    child_login()
+    created = client.post("/child/1/ask", data={"text": "Задача"}, follow_redirects=False)
+    session_url = created.headers["location"]
+    client.post(f"{session_url}/practice", follow_redirects=False)
+
+    item_id = _first_practice_id(client, session_url)
+    client.post(
+        f"/practice/{item_id}",
+        data={"given": "9", "session_id": session_url.rsplit("/", 1)[1]},
+        follow_redirects=False,
+    )
+    page = client.get(session_url).text
+
+    assert "попробуй ещё" in page
+    assert f"/practice/{item_id}" in page, "форма второй попытки на месте"
+    assert "попыток осталось: 2" in page
+
+
+def _first_practice_id(client, session_url: str) -> str:
+    page = client.get(session_url).text
+    return page.split('action="/practice/')[1].split('"')[0]
 
 
 def test_pages_load_the_only_script_from_our_own_address(client, child_login):

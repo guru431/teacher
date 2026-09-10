@@ -103,18 +103,29 @@ def recognise(conn, textbook_id: int, *, first: int = 1, last: int | None = None
     )
     conn.commit()
 
+    # Распознавание идёт сорок минут, и оборвать его может что угодно — сеть,
+    # ctrl-c, перезагрузка. Прежде статус так и оставался `pending` навсегда, и
+    # родитель неделями видел «разбираем». Теперь падение переводит книгу в
+    # `failed`: неудача видна сразу и её можно повторить.
     pages: list[str] = [""] * (first - 1)
-    with tempfile.TemporaryDirectory(prefix="ocr-") as tmp:
-        workdir = Path(tmp)
-        for number in range(first, last + 1):
-            image = render_page(pdf, number, workdir)
-            text = read_page(conn, image)
-            image.unlink(missing_ok=True)
-            pages.append(text)
-            if number % 10 == 0 or number == last:
-                print(f"  страница {number}/{last}", flush=True)
+    try:
+        with tempfile.TemporaryDirectory(prefix="ocr-") as tmp:
+            workdir = Path(tmp)
+            for number in range(first, last + 1):
+                image = render_page(pdf, number, workdir)
+                text = read_page(conn, image)
+                image.unlink(missing_ok=True)
+                pages.append(text)
+                if number % 10 == 0 or number == last:
+                    print(f"  страница {number}/{last}", flush=True)
 
-    pieces = split_into_chapters(pages, require_text_layer=False)
+        pieces = split_into_chapters(pages, require_text_layer=False)
+    except BaseException:
+        conn.execute(
+            "UPDATE textbook SET parse_status = 'failed' WHERE id = ?", (textbook_id,)
+        )
+        conn.commit()
+        raise
     have = {row["title"]: row["id"] for row in conn.execute(
         "SELECT id, title FROM chapter WHERE textbook_id = ?", (textbook_id,)
     )}

@@ -24,7 +24,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 
-from app.clock import now
+from app.clock import now, today as local_today
 
 log = logging.getLogger("teacher.llm")
 
@@ -109,7 +109,7 @@ def ask(
         # Fail-closed: неизвестная цена — это не «бесплатно», а «неизвестно».
         raise LLMUnavailable(f"для модели {model} не задана цена — вызов отменён")
 
-    today = now().date().isoformat()
+    today = local_today().isoformat()
     if price != (0.0, 0.0) and spent_today(conn, today) >= DAILY_LIMIT_USD:
         raise LLMUnavailable("дневной лимит расхода исчерпан")
 
@@ -139,14 +139,20 @@ def ask(
         log.warning("llm: роль %s, модель %s не ответила (%s)", role, model, type(error).__name__)
         raise LLMUnavailable("помощник сейчас не отвечает") from error
 
-    text = (body.get("message") or {}).get("content", "").strip()
-    if not text:
-        log.warning("llm: роль %s вернула пустой ответ", role)
-        raise LLMUnavailable("помощник сейчас не отвечает")
-
     tokens_in = int(body.get("prompt_eval_count") or 0)
     tokens_out = int(body.get("eval_count") or 0)
     cost = (tokens_in * price[0] + tokens_out * price[1]) / 1_000_000
+
+    text = (body.get("message") or {}).get("content", "").strip()
+    if not text:
+        # Расход пишется и здесь: модель ответила, токены посчитаны и оплачены —
+        # то, что ответ оказался пустым, денег не возвращает. Прежний порядок
+        # проверял текст до записи, и «запись КАЖДОГО вызова» была неправдой
+        # ровно для тех вызовов, которые чаще всего и повторяют.
+        _record(conn, model, tokens_in, tokens_out, cost)
+        log.warning("llm: роль %s вернула пустой ответ", role)
+        raise LLMUnavailable("помощник сейчас не отвечает")
+
     _record(conn, model, tokens_in, tokens_out, cost)
     log.info(
         "llm: роль %s, модель %s, %d+%d токенов, %.1f с",

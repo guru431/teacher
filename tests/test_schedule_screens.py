@@ -17,6 +17,10 @@ def frozen_monday(monkeypatch):
     """
     monkeypatch.setattr("app.web.routes_child.now", lambda: MONDAY)
     monkeypatch.setattr("app.web.routes_parent.now", lambda: MONDAY)
+    # «Сегодня» у семьи считается в её зоне, а не в UTC, и берётся отдельной
+    # функцией — замереть должна и она.
+    monkeypatch.setattr("app.web.routes_child.local_today", lambda: MONDAY.date())
+    monkeypatch.setattr("app.web.routes_parent.local_today", lambda: MONDAY.date())
     return MONDAY.date()
 
 
@@ -149,9 +153,11 @@ def test_cancelled_lesson_disappears_from_the_card(client, parent_login, conn_fa
         follow_redirects=False,
     )
 
-    # Именно блок расписания: ниже по странице «Математика» остаётся как
-    # предмет школьной полки, и поиск по всей странице ничего не доказывает.
-    today_block = client.get("/child/1").text.split('id="subjects-title"')[0]
+    # Именно карточка сегодняшнего дня: ниже по странице «Математика» остаётся
+    # и как предмет школьной полки, и как урок ближайшего учебного дня —
+    # поиск по всей странице ничего не доказывает.
+    page = client.get("/child/1").text
+    today_block = page.split('class="day-card day-today"')[1].split("</article>")[0]
     assert "Математика" not in today_block, "карточка отвечает «что брать с собой»"
     assert "Русский язык" in today_block, "остальные уроки дня на месте"
 
@@ -216,3 +222,53 @@ def test_child_cannot_reach_parent_schedule(client, child_login, week):
     child_login()
 
     assert client.get("/parent/schedule").status_code == 403
+
+
+def test_the_card_answers_about_the_next_school_day_not_about_saturday(
+    client, child_login, week, monkeypatch
+):
+    """В пятницу вечером ребёнок собирает рюкзак на понедельник.
+
+    Карточка отвечала про календарное завтра — субботу, «уроков нет», — хотя
+    вопрос был про ближайший учебный день.
+    """
+    friday = date(2026, 9, 11)
+    monkeypatch.setattr("app.web.routes_child.local_today", lambda: friday)
+    child_login()
+
+    page = client.get("/child/1").text
+    ahead = page.split('class="day-card"')[1].split("</article>")[0]
+
+    assert "Дальше" in ahead and "понедельник" in ahead
+    assert "Математика" in ahead
+
+
+def test_a_day_without_a_period_says_it_is_a_holiday(client, child_login, week, monkeypatch):
+    """Каникулы и незаполненное расписание выглядели одинаково — «уроков нет»."""
+    monkeypatch.setattr("app.web.routes_child.local_today", lambda: date(2026, 11, 3))
+    child_login()
+
+    page = client.get("/child/1").text
+
+    assert "Каникулы" in page
+
+
+def test_a_mark_is_visible_in_the_week(client, parent_login, child_login, week):
+    """«В этот день контрольная» — метка рядом с уроком, а не отмена с заметкой."""
+    parent_login()
+    client.post(
+        "/parent/schedule/mark",
+        data={"child_id": 1, "slot_id": week["slot"], "day": "2026-09-07", "kind": "test"},
+        follow_redirects=False,
+    )
+    client.post(
+        "/parent/schedule/mark",
+        data={"child_id": 1, "day": "2026-09-07", "kind": "bring", "text": "альбом"},
+        follow_redirects=False,
+    )
+
+    child_login()
+    page = client.get("/child/1/schedule").text
+
+    assert "контрольная" in page
+    assert "принести: альбом" in page

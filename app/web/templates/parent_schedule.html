@@ -212,6 +212,39 @@
       <button class="button button-soft" type="submit">Отменить урок</button>
     </form>
 
+    {# Разовая метка: «в этот день контрольная», «принести альбом». Заметка
+       слота висела бы на всех неделях, а замена что-нибудь отменяла бы или
+       переносила — раньше такую метку класть было некуда. #}
+    <form class="compact-form" method="post" action="{{ base }}/parent/schedule/mark">
+      <input type="hidden" name="child_id" value="{{ child['id'] }}">
+      <label class="field">
+        <span class="field-label">Пометить урок</span>
+        <select name="slot_id">
+          <option value="">Весь день</option>
+          {% for period in entry['periods'] %}{% for slot in period['slots'] %}
+          <option value="{{ slot['id'] }}">{{ weekdays[slot['weekday'] - 1][1] }}, №{{ slot['lesson_no'] }} · {{ slot['subject_name'] }}</option>
+          {% endfor %}{% endfor %}
+        </select>
+      </label>
+      <label class="field field-small">
+        <span class="field-label">В какой день</span>
+        <input name="day" type="date" value="{{ today }}" required>
+      </label>
+      <label class="field field-small">
+        <span class="field-label">Что</span>
+        <select name="kind">
+          <option value="test">Контрольная</option>
+          <option value="bring">Принести</option>
+          <option value="note">Заметка</option>
+        </select>
+      </label>
+      <label class="field">
+        <span class="field-label">Подробности <small>необязательно</small></span>
+        <input name="text" maxlength="200" placeholder="альбом и краски">
+      </label>
+      <button class="button button-soft" type="submit">Поставить метку</button>
+    </form>
+
     <form class="compact-form" method="post" action="{{ base }}/parent/schedule/move">
       <input type="hidden" name="child_id" value="{{ child['id'] }}">
       <label class="field">

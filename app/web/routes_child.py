@@ -7,12 +7,21 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
-from app.clock import now
+from app.clock import now, today as local_today
 from app.config import get_settings
 from app.errors import Invalid
 from app.health import with_deadline
 from app.profile.store import list_children, list_subjects, view_classes
-from app.schedule.store import WEEKDAY_NAMES, day_schedule, monday_of, week_schedule
+from app.schedule.store import (
+    MARK_KINDS,
+    WEEKDAY_NAMES,
+    day_schedule,
+    marks_index,
+    monday_of,
+    period_on,
+    week_schedule,
+)
+from app.tutor.store import due_topics
 from app.textbooks.store import (
     get_current_chapter,
     list_chapters,
@@ -197,7 +206,7 @@ def child_schedule(
     периода и с ней не совпадает.
     """
     child = _visible_child(conn, account, child_id)
-    today = now().date()
+    today = local_today()
     if week:
         try:
             anchor = date.fromisoformat(week)
@@ -207,12 +216,16 @@ def child_schedule(
         anchor = today
 
     monday = monday_of(anchor)
+    marks = marks_index(conn, child_id, monday, monday + timedelta(days=6))
     days = [
         {
             "date": day,
             "name": WEEKDAY_NAMES[day.isoweekday() - 1],
             "lessons": lessons,
             "is_today": day == today,
+            # Метки на весь день («принести форму», «медосмотр») — в шапке дня,
+            # а не на каждом уроке: они не про урок.
+            "marks": marks.get((day.isoformat(), None), []),
         }
         for day, lessons in week_schedule(conn, child_id, monday)
     ]
@@ -222,6 +235,8 @@ def child_schedule(
         {
             "child": child,
             "days": days,
+            "marks_on": lambda day, slot_id: marks.get((day.isoformat(), slot_id), []),
+            "mark_title": MARK_KINDS.get,
             "monday": monday,
             "previous_week": (monday - timedelta(days=7)).isoformat(),
             "next_week": (monday + timedelta(days=7)).isoformat(),
@@ -235,6 +250,35 @@ def child_schedule(
     )
 
 
+# Дальше недели вперёд не смотрим: если за семь дней ни одного урока, дело не в
+# выходных, а в каникулах или незаполненном расписании — так и надо сказать.
+LOOK_AHEAD_DAYS = 7
+
+
+def _next_school_day(conn: sqlite3.Connection, child_id: int, today: date) -> dict:
+    """Ближайший учебный день вперёд — не календарное завтра.
+
+    В пятницу вечером и в субботу карточка отвечала про субботу и воскресенье
+    («уроков нет»), а вопрос ребёнка — про понедельник: что собирать в рюкзак.
+    """
+    for shift in range(1, LOOK_AHEAD_DAYS + 1):
+        day = today + timedelta(days=shift)
+        lessons = day_schedule(conn, child_id, day, with_cancelled=False)
+        if lessons:
+            return {
+                "next_lessons": lessons,
+                "next_name": WEEKDAY_NAMES[day.isoweekday() - 1],
+                "next_date": day,
+                "next_is_tomorrow": shift == 1,
+            }
+    return {
+        "next_lessons": [],
+        "next_name": None,
+        "next_date": None,
+        "next_is_tomorrow": False,
+    }
+
+
 @router.get("/child/{child_id}")
 def child_card(
     request: Request,
@@ -243,7 +287,7 @@ def child_card(
     conn: sqlite3.Connection = Depends(get_conn),
 ):
     child = _visible_child(conn, account, child_id)
-    today = now().date()
+    today = local_today()
     subjects = list_subjects(conn, child_id)
     # Два списка, а не один с фильтром в шаблоне: раздельный учёт — это то, что
     # видит родитель, и решаться он должен запросом, а не разметкой.
@@ -269,14 +313,16 @@ def child_card(
         {
             "child": child,
             "subjects": subjects,
-            # «Что сегодня и что завтра» — то, ради чего карточку открывают
+            # «Что сегодня и что дальше» — то, ради чего карточку открывают
             # утром и вечером. Отменённое здесь не показывается: это ответ на
             # вопрос «что брать с собой», а не летопись изменений.
             "today_lessons": day_schedule(conn, child_id, today, with_cancelled=False),
-            "tomorrow_lessons": day_schedule(
-                conn, child_id, today + timedelta(days=1), with_cancelled=False
-            ),
-            "tomorrow_name": WEEKDAY_NAMES[(today + timedelta(days=1)).isoweekday() - 1],
+            "today_holiday": period_on(conn, child_id, today) is None,
+            **_next_school_day(conn, child_id, today),
+            # Пятиминутное повторение: темы, которые пора освежить. Пусто —
+            # блока нет вовсе: обещать «здесь появятся темы» на экране ребёнка
+            # незачем, это забота родителя.
+            "due": due_topics(conn, child_id, today),
             # Вход ученика — часть карточки, а не отдельная запись в настройках:
             # логин и пароль правит родитель там, где видно, чей это вход.
             # Ребёнку он не показывается: свой логин он и так знает, а форма

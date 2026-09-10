@@ -11,6 +11,8 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import date, timedelta
 
+from app.clock import day_starts_at, local_day
+
 WEEKLY_FAMILY_GOAL = 5
 POINTS_PER_SOLVED = 10
 POINTS_PER_PRACTICE = 3
@@ -31,12 +33,21 @@ class Standing:
 
 
 def _active_days(conn: sqlite3.Connection, child_id: int, until: date) -> set[str]:
+    """Дни, в которые ребёнок занимался, — по местному календарю семьи.
+
+    День считается разбором метки, а не `substr(started_at, 1, 10)`: срез
+    отдаёт день UTC, и разбор, начатый в 00:30 понедельника по Москве, попадал
+    в воскресенье — серия дней рвалась там, где ребёнок занимался два дня
+    подряд. Строк здесь столько, сколько разборов у одного ребёнка, поэтому
+    зона считается в Python, а не превращается в сдвиг внутри SQL.
+    """
+    # Граница строгая: «раньше начала суток, следующих за `until`». С `<=`
+    # разбор, начатый ровно в полночь, попадал бы в отрезок лишним днём.
     rows = conn.execute(
-        "SELECT DISTINCT substr(started_at, 1, 10) AS day FROM session"
-        " WHERE child_id = ? AND substr(started_at, 1, 10) <= ?",
-        (child_id, until.isoformat()),
+        "SELECT started_at FROM session WHERE child_id = ? AND started_at < ?",
+        (child_id, day_starts_at(until + timedelta(days=1))),
     )
-    return {row["day"] for row in rows}
+    return {local_day(row["started_at"]) for row in rows}
 
 
 def streak_of(conn: sqlite3.Connection, child_id: int, today: date) -> int:
@@ -69,11 +80,13 @@ def standing(conn: sqlite3.Connection, child_id: int, today: date) -> Standing:
     ).fetchone()[0]
 
     # Общая цель семьи на неделю — сумма по всем детям, а не личный зачёт.
+    # Граница недели — момент местной полуночи понедельника: «местный день не
+    # раньше понедельника» и «момент не раньше этой полуночи» — одно и то же,
+    # но второе сравнивает метки как есть.
     monday = today - timedelta(days=today.isoweekday() - 1)
     family_done = conn.execute(
-        "SELECT COUNT(*) FROM session WHERE outcome = 'solved'"
-        " AND substr(started_at, 1, 10) >= ?",
-        (monday.isoformat(),),
+        "SELECT COUNT(*) FROM session WHERE outcome = 'solved' AND started_at >= ?",
+        (day_starts_at(monday),),
     ).fetchone()[0]
 
     points = solved * POINTS_PER_SOLVED + practice * POINTS_PER_PRACTICE

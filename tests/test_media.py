@@ -27,15 +27,13 @@ JPEG = b"\xff\xd8\xff\xe0" + b"0" * 200
 
 
 @pytest.fixture
-def seen_photo(client, conn_factory, accounts, monkeypatch, settings_env):
+def seen_photo(client, conn_factory, accounts, monkeypatch, settings_env, model_stub):
     """Фото распознаётся заглушкой: быстрый набор не ходит к модели."""
     monkeypatch.setattr(
         "app.vision.store.ask",
         lambda *a, **k: Reply("В корзине 24 яблока. Сколько будет три четверти?", "m", 5, 5, 0.0),
     )
-    monkeypatch.setattr(
-        "app.tutor.store.ask", lambda *a, **k: Reply("Что известно?", "m", 1, 1, 0.0)
-    )
+    monkeypatch.setattr("app.tutor.store.ask", model_stub(hint="Что известно?", answer="18"))
     return settings_env / "files"
 
 
@@ -68,7 +66,9 @@ def test_original_is_kept_only_when_the_parent_asked(client, child_login, conn_f
 
     assert len(list((seen_photo / "photos").glob("*"))) == 1
     with conn_factory() as conn:
-        assert stored_media(conn, 1)[0]["original_kept"] == 1
+        # Экран «Что хранится» считает по вложениям, а не по `task.image_path`:
+        # ту колонку после миграции 011 не пишет никто.
+        assert stored_media(conn, 1)[0]["kept"] == 1
 
 
 def test_unreadable_photo_leaves_nothing_behind(client, child_login, conn_factory, seen_photo, monkeypatch):
@@ -333,3 +333,108 @@ def test_document_without_text_is_refused_with_a_reason(client, child_login, see
 
     assert answer.status_code == 400
     assert "не читается" in answer.text or "скан" in answer.text
+
+
+def test_a_task_with_text_and_a_photo_is_visible_on_the_data_screen(
+    client, parent_login, child_login, seen_photo
+):
+    """Экран считал по `task.image_path`, а её после миграции 011 не пишет никто.
+
+    Из-за этого «снимков» было ноль всегда, задача «текст + фото» в таблице не
+    показывалась вовсе (у неё `source = 'text'`), а колонка «Оригинал» всегда
+    объявляла файл удалённым.
+    """
+    child_login()
+    client.post(
+        "/child/1/ask",
+        data={"text": "Не понял вот это"},
+        files=[("files", ("task.jpg", JPEG, "image/jpeg"))],
+        follow_redirects=False,
+    )
+
+    parent_login()
+    page = client.get("/parent/data/1").text
+
+    assert "В корзине 24 яблока" in page, "вложение видно родителю"
+    assert ">1<" in page.split("снимков и записей")[0][-40:], "счётчик считает вложения"
+
+
+def test_deleting_a_child_takes_the_files_off_the_share(
+    client, conn_factory, settings_env, accounts
+):
+    """Каскад уносил строки, а снимки тетрадей оставались на шаре навсегда.
+
+    Найти их потом было нечем: `purge_media` и `forget_child_media` ходят по
+    строкам, которых больше нет.
+    """
+    from app.deletion import delete_record
+    from app.tutor.store import add_task
+    from app.vision.store import add_attachment
+
+    kept = store_upload(JPEG, "one.jpg", settings_env / "files", kind="image")
+    book_file = settings_env / "files" / "textbooks" / "1.pdf"
+    book_file.parent.mkdir(parents=True, exist_ok=True)
+    book_file.write_bytes(b"%PDF-1.4")
+
+    with conn_factory() as conn:
+        from app.profile.store import add_subject
+        from app.textbooks.store import add_textbook
+
+        task = add_task(conn, 1, "Задача", NOW)
+        add_attachment(
+            conn, task, kind="image", filename="one.jpg", text="текст",
+            path=str(kept), moment=NOW,
+        )
+        book = add_textbook(conn, add_subject(conn, 1, "Математика", 2026), "Математика 5")
+        conn.execute("UPDATE textbook SET file_path = ? WHERE id = ?", (str(book_file), book))
+        conn.commit()
+
+        delete_record(conn, "child", 1)
+
+    assert not kept.exists(), "снимок тетради остался на шаре"
+    assert not book_file.exists(), "PDF книги остался на шаре"
+
+
+def test_the_confirmation_screen_names_what_really_disappears(
+    client, parent_login, conn_factory, accounts
+):
+    """«Предметов: 5» и молчание про историю занятий — не то, что теряет родитель."""
+    from app.tutor.store import add_task, start_session
+
+    with conn_factory() as conn:
+        task = add_task(conn, 1, "Задача", NOW)
+        start_session(conn, 1, task, NOW)
+
+    parent_login()
+    page = client.get("/parent/delete/child/1").text
+
+    assert "разборов с помощником: 1" in page
+
+
+def test_a_single_session_can_be_deleted_with_its_snapshot(
+    client, parent_login, conn_factory, settings_env, accounts
+):
+    """Ребёнок снял не ту страницу — убрать надо её, а не всю историю."""
+    from app.deletion import delete_record
+    from app.tutor.store import add_task, start_session
+    from app.vision.store import add_attachment
+
+    kept = store_upload(JPEG, "wrong-page.jpg", settings_env / "files", kind="image")
+    with conn_factory() as conn:
+        first = add_task(conn, 1, "Не та страница", NOW)
+        add_attachment(
+            conn, first, kind="image", filename="wrong-page.jpg", text="чужая фамилия",
+            path=str(kept), moment=NOW,
+        )
+        doomed = start_session(conn, 1, first, NOW)
+        second = add_task(conn, 1, "Обычная задача", NOW)
+        start_session(conn, 1, second, NOW)
+
+        delete_record(conn, "session", doomed)
+
+        left = [row["text"] for row in conn.execute("SELECT text FROM task")]
+        attachments = conn.execute("SELECT COUNT(*) FROM attachment").fetchone()[0]
+
+    assert left == ["Обычная задача"], "остальная история на месте"
+    assert attachments == 0
+    assert not kept.exists(), "снимок удалённого разбора остался на шаре"

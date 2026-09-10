@@ -11,6 +11,7 @@ from app.validation import (
     EDITION_MAX,
     TITLE_MAX,
     clean_book_kind,
+    clean_isbn,
     clean_optional_text,
     clean_publish_year,
     clean_text,
@@ -25,10 +26,11 @@ def add_textbook(
     edition: str | None = None,
     year: int | None = None,
     kind: str = "textbook",
+    isbn: str | None = None,
 ) -> int:
     cursor = conn.execute(
-        "INSERT INTO textbook (subject_id, title, authors, edition, year, kind)"
-        " VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO textbook (subject_id, title, authors, edition, year, kind, isbn)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?)",
         (
             subject_id,
             clean_text(title, field="Название", max_length=TITLE_MAX),
@@ -36,6 +38,7 @@ def add_textbook(
             clean_optional_text(edition, field="Редакция", max_length=EDITION_MAX),
             clean_publish_year(year),
             clean_book_kind(kind),
+            clean_isbn(isbn),
         ),
     )
     conn.commit()
@@ -49,15 +52,22 @@ def update_textbook(
     authors: str | None,
     edition: str | None,
     year: int | None,
+    isbn: str | None = None,
 ) -> None:
-    """Редакция правится наравне с названием: не та редакция — не те номера задач."""
+    """Редакция правится наравне с названием: не та редакция — не те номера задач.
+
+    ISBN — тем более: он единственный различает вёрстки одного и того же
+    учебника, у которых расходится нумерация задач.
+    """
     updated = conn.execute(
-        "UPDATE textbook SET title = ?, authors = ?, edition = ?, year = ? WHERE id = ?",
+        "UPDATE textbook SET title = ?, authors = ?, edition = ?, year = ?, isbn = ?"
+        " WHERE id = ?",
         (
             clean_text(title, field="Название", max_length=TITLE_MAX),
             clean_optional_text(authors, field="Авторы", max_length=AUTHORS_MAX),
             clean_optional_text(edition, field="Редакция", max_length=EDITION_MAX),
             clean_publish_year(year),
+            clean_isbn(isbn),
             textbook_id,
         ),
     )
@@ -194,22 +204,24 @@ def import_outline(
     родитель отмечает, что проходят сейчас, а помощник понимает, какая тема
     у ребёнка на этой неделе.
 
-    Повторный ввоз ничего не дублирует — главы сверяются по названию.
+    Повторный ввоз ничего не дублирует — главы сверяются по паре «номер и
+    название», а не по одному названию: «Повторение» стоит в учебнике и после
+    первой главы, и после десятой, и вторая такая глава молча пропадала.
     """
-    have = {row["title"] for row in list_chapters(conn, textbook_id)}
+    have = {
+        (row["number"], row["title"]) for row in list_chapters(conn, textbook_id)
+    }
     added = 0
     with conn:
         for number, title in outline:
             clean = clean_text(title, field="Название главы", max_length=TITLE_MAX)
-            if clean in have:
+            mark = clean_optional_text(number, field="Номер", max_length=CHAPTER_NUMBER_MAX)
+            if (mark, clean) in have:
                 continue
+            have.add((mark, clean))
             conn.execute(
                 "INSERT INTO chapter (textbook_id, number, title) VALUES (?, ?, ?)",
-                (
-                    textbook_id,
-                    clean_optional_text(number, field="Номер", max_length=CHAPTER_NUMBER_MAX),
-                    clean,
-                ),
+                (textbook_id, mark, clean),
             )
             added += 1
     return added
@@ -229,7 +241,10 @@ def attach_file(
     лежит на шаре (`TEACHER_FILES_ROOT`), а не в базе: PDF учебника — десятки
     мегабайт, и SQLite для этого не место.
     """
-    if not conn.execute("SELECT 1 FROM textbook WHERE id = ?", (textbook_id,)).fetchone():
+    book = conn.execute(
+        "SELECT file_path FROM textbook WHERE id = ?", (textbook_id,)
+    ).fetchone()
+    if book is None:
         raise NotFound("Такого учебника нет.")
 
     target_dir = files_root / "textbooks"
@@ -242,6 +257,12 @@ def attach_file(
         (str(target), textbook_id),
     )
     conn.commit()
+    # Прежний файл больше ни на что не ссылается: имя нового собирается из
+    # времени, и перезалитый учебник оставлял на шаре по копии на попытку.
+    # Стирается он после записи нового пути — не раньше, иначе неудачное
+    # копирование оставляло бы книгу без файла вовсе.
+    if book["file_path"] and book["file_path"] != str(target):
+        Path(book["file_path"]).unlink(missing_ok=True)
     return target
 
 
