@@ -28,7 +28,7 @@ from app.clock import now, today as local_today
 
 log = logging.getLogger("teacher.llm")
 
-OLLAMA_URL = "http://gateway.example.com:11434/api/chat"
+OLLAMA_URL = "http://gateway.example.com:30000/api/chat"
 # Модель держится в памяти между репликами: первый вызов грузит её 11 секунд,
 # следующие отвечают за секунду. Без этого каждая подсказка стоила бы паузы,
 # после которой ребёнок уходит.
