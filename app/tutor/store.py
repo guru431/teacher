@@ -697,6 +697,44 @@ def answer_practice(
     return correct
 
 
+def task_for_practice_item(
+    conn: sqlite3.Connection, item_id: int, child_id: int, moment: datetime
+) -> int:
+    """Задача для разбора конкретного похожего задания. Повтор открывает ту же.
+
+    Экран предлагал «разбери это задание с помощником», но перехода не было, а
+    открытый диалог относится к ИСХОДНОЙ задаче. Перепечатывать условие значило
+    терять связь с практикой и добавлять ошибки ввода.
+
+    Эталон брать у модели не надо: ответ этого задания уже известен — модель
+    сама его и придумала вместе с условием.
+    """
+    item = conn.execute(
+        "SELECT p.*, t.child_id, t.subject_id, t.chapter_id"
+        " FROM practice_item p JOIN task t ON t.id = p.task_id WHERE p.id = ?",
+        (item_id,),
+    ).fetchone()
+    if item is None or item["child_id"] != child_id:
+        raise NotFound("Такого задания нет.")
+    if item["discussion_task_id"] is not None:
+        return int(item["discussion_task_id"])
+
+    task_id = add_task(
+        conn,
+        child_id,
+        item["statement"],
+        moment,
+        subject_id=item["subject_id"],
+        chapter_id=item["chapter_id"],
+        answer=item["answer"],
+    )
+    conn.execute(
+        "UPDATE practice_item SET discussion_task_id = ? WHERE id = ?", (task_id, item_id)
+    )
+    conn.commit()
+    return task_id
+
+
 def ensure_topic(
     conn: sqlite3.Connection, subject_id: int | None, chapter_id: int | None
 ) -> int | None:

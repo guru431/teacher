@@ -360,3 +360,104 @@ def test_a_mark_lives_next_to_the_lesson_without_changing_it(school):
     assert lesson.status == "normal", "метка не меняет сам урок"
     assert [row["kind"] for row in index[(MONDAY.isoformat(), slot_id)]] == ["test"]
     assert index[(MONDAY.isoformat(), None)][0]["text"] == "альбом"
+
+
+def test_a_lesson_cannot_be_moved_onto_an_occupied_one(school):
+    """Проверялось, что исходный урок есть; занято ли место назначения — нет.
+
+    Воспроизведено: перенос первого урока на второй при уже стоящем втором
+    давал в дне два урока №2.
+    """
+    conn, child = school["conn"], school["child_id"]
+    first = add_slot(conn, school["period_id"], 1, 1, school["math"])
+    add_slot(conn, school["period_id"], 1, 2, school["russian"])
+
+    with pytest.raises(Conflict, match="урок 2 уже занят"):
+        move_lesson(conn, child, first, MONDAY, new_lesson_no=2)
+
+    assert [lesson.lesson_no for lesson in day_schedule(conn, child, MONDAY)] == [1, 2]
+
+
+def test_editing_a_slot_does_not_strand_its_cancellations(school):
+    """Смена дня недели делает уже заведённую отмену невозможной.
+
+    Замена оставалась в базе, ни на что не влияла и на экране не появлялась —
+    а родитель был уверен, что урок отменён.
+    """
+    conn, child = school["conn"], school["child_id"]
+    slot = add_slot(conn, school["period_id"], 1, 1, school["math"])
+    cancel_lesson(conn, child, slot, MONDAY, "учитель заболел")
+
+    with pytest.raises(Conflict, match="2026-09-07"):
+        update_slot(conn, slot, weekday=2, lesson_no=1, subject_id=school["math"])
+
+    # Тот же день недели — правка проходит: исключение остаётся возможным.
+    update_slot(conn, slot, weekday=1, lesson_no=3, subject_id=school["math"])
+
+
+def test_a_lesson_inherits_the_teacher_of_its_subject(school):
+    """Документ обещает «учитель слота перекрывает учителя предмета».
+
+    Запросы соединялись только со `slot.teacher_id`: у обычного урока, где
+    override не задан, преподаватель терялся вовсе.
+    """
+    from app.profile.store import update_subject
+
+    conn, child = school["conn"], school["child_id"]
+    update_subject(conn, school["math"], "Математика", 2026, school["teacher_id"])
+    add_slot(conn, school["period_id"], 1, 1, school["math"])
+
+    [lesson] = day_schedule(conn, child, MONDAY)
+    assert lesson.teacher_name == "Пашкова Анна Ивановна"
+
+
+def test_a_mark_follows_the_lesson_it_belongs_to(school):
+    """Метка висит на паре «дата + урок» из сетки.
+
+    При переносе на другой день урок появлялся там, а контрольная оставалась на
+    исходной дате — пропадала с экрана ровно в тот день, когда её пишут.
+    """
+    from app.schedule.store import add_mark, marks_index
+
+    conn, child = school["conn"], school["child_id"]
+    slot = add_slot(conn, school["period_id"], 1, 1, school["math"])
+    add_mark(conn, child, MONDAY, "test", slot_id=slot, text="контрольная", moment=NOW)
+    move_lesson(conn, child, slot, MONDAY, new_date=TUESDAY, new_lesson_no=1)
+
+    [lesson] = [row for row in day_schedule(conn, child, TUESDAY) if row.status == "moved-in"]
+    marks = marks_index(conn, child, MONDAY, TUESDAY)
+
+    assert lesson.origin_date == MONDAY.isoformat()
+    assert marks[(lesson.origin_date, lesson.slot_id)][0]["text"] == "контрольная"
+
+
+def test_holidays_are_a_period_not_an_absence_of_one(school):
+    """Каникулы нельзя было отличить от незаполненного расписания ничем."""
+    conn, child = school["conn"], school["child_id"]
+    holidays = add_period(conn, child, "Осенние", "2026-11-02", "2026-11-08", kind="holiday")
+
+    assert period_on(conn, child, date(2026, 11, 3))["kind"] == "holiday"
+    assert period_on(conn, child, date(2026, 10, 20)) is None
+    with pytest.raises(Invalid, match="каникулы"):
+        add_slot(conn, holidays, 1, 1, school["math"])
+
+
+def test_a_period_can_be_copied_into_the_next_one(school):
+    """Новая четверть отличается парой уроков, а вбивать приходилось всю сетку."""
+    from app.schedule.store import copy_period, list_slots
+
+    conn, child = school["conn"], school["child_id"]
+    add_slot(conn, school["period_id"], 1, 1, school["math"], room="211")
+    add_slot(conn, school["period_id"], 2, 1, school["russian"])
+    cancel_lesson(conn, child, 1, MONDAY)
+
+    fresh = copy_period(conn, school["period_id"], "Октябрь", "2026-10-01", "2026-10-31")
+
+    copied = list_slots(conn, fresh)
+    assert [(row["weekday"], row["lesson_no"], row["room"]) for row in copied] == [
+        (1, 1, "211"),
+        (2, 1, None),
+    ]
+    # Разовые отмены привязаны к датам прошлой четверти и не копируются.
+    assert list_overrides(conn, child, "2026-10-01", "2026-10-31") == []
+    assert len(list_slots(conn, school["period_id"])) == 2, "старый период не тронут"

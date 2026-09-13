@@ -203,6 +203,65 @@ def update_period(
         )
 
 
+def copy_period(
+    conn: sqlite3.Connection,
+    period_id: int,
+    name: str,
+    date_from: str | date,
+    date_to: str | date,
+    parity_anchor_date: str | date | None = None,
+) -> int:
+    """Новый период на основе этого: та же сетка, свои даты. Старый не меняется.
+
+    При смене четверти обычно меняется два-три урока, а сетку приходилось
+    вбивать заново — три десятка строк. Править старый период вместо этого
+    нельзя: он держит историю и уже заведённые отмены.
+
+    Копируется ТОЛЬКО базовая сетка. Разовые отмены, переносы и контрольные
+    привязаны к конкретным датам прошлой четверти и в новой не значат ничего.
+
+    Предметы сопоставляются по названию с предметами текущего учебного года:
+    после перехода на новый год прошлогодняя «Математика» — это другая строка,
+    и сетка, скопированная как есть, ссылалась бы на неё.
+    """
+    source = conn.execute(
+        "SELECT * FROM schedule_period WHERE id = ?", (period_id,)
+    ).fetchone()
+    if source is None:
+        raise NotFound("Такого периода нет.")
+
+    child_id = source["child_id"]
+    fresh = add_period(
+        conn, child_id, name, date_from, date_to, parity_anchor_date, source["kind"]
+    )
+    from app.profile.store import list_subjects
+
+    current = {row["name"]: row["id"] for row in list_subjects(conn, child_id)}
+    with conn:
+        for slot in list_slots(conn, period_id):
+            subject_name = conn.execute(
+                "SELECT name FROM subject WHERE id = ?", (slot["subject_id"],)
+            ).fetchone()["name"]
+            conn.execute(
+                "INSERT INTO schedule_slot (period_id, weekday, lesson_no, subject_id,"
+                " teacher_id, time_from, time_to, week_parity, room, note)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    fresh,
+                    slot["weekday"],
+                    slot["lesson_no"],
+                    current.get(subject_name, slot["subject_id"]),
+                    slot["teacher_id"],
+                    slot["time_from"],
+                    slot["time_to"],
+                    slot["week_parity"],
+                    slot["room"],
+                    slot["note"],
+                ),
+            )
+    return fresh
+
+
 def list_periods(conn: sqlite3.Connection, child_id: int) -> list[sqlite3.Row]:
     return list(
         conn.execute(

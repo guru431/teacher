@@ -262,3 +262,116 @@ def test_isbn_is_the_first_rung_of_the_search_ladder():
 
     assert ladder[0] == "9785091025385"
     assert ladder[1].endswith("Виленкин")
+
+
+def test_a_broken_pdf_does_not_destroy_the_working_one(conn, subject_id, tmp_path):
+    """Ручная загрузка проверяла только расширение.
+
+    Воспроизведено: `bad.pdf` с непохожим на PDF содержимым менял путь книги,
+    стирал прежний файл и падал внутри разборщика — книга оставалась и без
+    старого файла, и с мусором вместо нового.
+    """
+    from app.errors import Invalid
+    from app.textbooks.store import attach_file
+
+    book = add_textbook(conn, subject_id, "Математика 5")
+    good = tmp_path / "good.pdf"
+    good.write_bytes(PDF_BYTES)
+    root = tmp_path / "files"
+    kept = attach_file(conn, book, good, root, NOW)
+
+    bad = tmp_path / "bad.pdf"
+    bad.write_bytes("%PDF-1.4 но дальше мусор".encode() + b"\x00" * 4096)
+    with pytest.raises(Invalid, match="приложить нельзя"):
+        attach_file(conn, book, bad, root, datetime(2026, 9, 1, 12, 0, tzinfo=UTC))
+
+    assert kept.exists(), "прежний файл остался на месте"
+    assert conn.execute(
+        "SELECT file_path FROM textbook WHERE id = ?", (book,)
+    ).fetchone()["file_path"] == str(kept)
+
+
+def test_chapters_with_the_same_title_stay_apart(conn, subject_id):
+    """«Повторение» стоит и после первой главы, и после десятой.
+
+    Оба парсера строили сверку только по названию: первая глава оставалась без
+    текста, вторая последовательно получала оба фрагмента и хранила последний.
+    """
+    from app.textbooks.pdf import Piece
+    from app.textbooks.store import _store_pieces, list_chapters
+
+    book = add_textbook(conn, subject_id, "Математика 5")
+    _store_pieces(
+        conn,
+        book,
+        [
+            Piece(number="1", title="Повторение", text="первое", page_from=1, page_to=2),
+            Piece(number="10", title="Повторение", text="второе", page_from=20, page_to=21),
+        ],
+    )
+
+    assert [(row["number"], row["text"]) for row in list_chapters(conn, book)] == [
+        ("1", "первое"),
+        ("10", "второе"),
+    ]
+
+
+def test_ocr_that_read_nothing_is_a_failure_not_a_done_book(conn, subject_id, tmp_path, monkeypatch):
+    """`read_page` превращал недоступную модель в пустую строку.
+
+    Успешные страницы не считались, статус ставился `done` безусловно: пустая
+    глава «Весь учебник» объявлялась готовым учебником.
+    """
+    from app.errors import Invalid
+    from app.llm import LLMUnavailable
+    from app.textbooks import ocr
+
+    book = add_textbook(conn, subject_id, "География 5-6")
+    scan = tmp_path / "scan.pdf"
+    scan.write_bytes(PDF_BYTES)
+    conn.execute("UPDATE textbook SET file_path = ? WHERE id = ?", (str(scan), book))
+    conn.commit()
+
+    monkeypatch.setattr(ocr, "render_page", lambda pdf, number, workdir: scan)
+
+    def silent(*args, **kwargs):
+        raise LLMUnavailable("Ollama лежит")
+
+    monkeypatch.setattr(ocr, "ask", silent)
+
+    with pytest.raises(Invalid, match="Ни одной страницы"):
+        ocr.recognise(conn, book)
+
+    row = conn.execute(
+        "SELECT parse_status, pages_read FROM textbook WHERE id = ?", (book,)
+    ).fetchone()
+    assert (row["parse_status"], row["pages_read"]) == ("failed", 0)
+    assert conn.execute("SELECT COUNT(*) FROM chapter").fetchone()[0] == 0
+
+
+def test_a_multi_year_book_can_be_continued_without_ocr_again(conn, subject_id):
+    """Исключение из «книги не копируются»: издание на два класса.
+
+    Заводить его заново значит ещё раз ждать распознавание всех страниц.
+    """
+    from app.textbooks.store import continue_book, list_chapters
+
+    child_id = conn.execute("SELECT child_id FROM subject WHERE id = ?", (subject_id,)).fetchone()[0]
+    next_year = add_subject(conn, child_id, "География", year=2027)
+    book = add_textbook(conn, subject_id, "География 5—6 классы")
+    conn.execute("UPDATE textbook SET file_path = '/шара/geo.pdf' WHERE id = ?", (book,))
+    conn.execute(
+        "INSERT INTO chapter (textbook_id, number, title, text, is_current)"
+        " VALUES (?, '1', 'Земля', 'Текст про Землю', 1)",
+        (book,),
+    )
+    conn.commit()
+
+    fresh = continue_book(conn, book, next_year)
+
+    kept = conn.execute("SELECT file_path, subject_id FROM textbook WHERE id = ?", (fresh,)).fetchone()
+    assert kept["file_path"] == "/шара/geo.pdf", "файл один на две записи"
+    assert kept["subject_id"] == next_year
+    [chapter] = list_chapters(conn, fresh)
+    assert chapter["text"] == "Текст про Землю"
+    assert chapter["is_current"] == 0, "новый год начинается с другой главы"

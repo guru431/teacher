@@ -349,3 +349,162 @@ def test_pages_load_the_only_script_from_our_own_address(client, child_login):
 
     assert "/static/app.js?v=" in page
     assert "<script>" not in page, "inline-скрипт политика не исполнит"
+
+
+def test_a_recognised_draft_survives_a_closed_tab(client, child_login, conn_factory, monkeypatch):
+    """Разбора у черновика нет, поэтому история его не показывала.
+
+    Ребёнок закрывал экран подтверждения — и повторная загрузка того же снимка
+    заставляла ещё раз ждать распознавание, плодя незавершённые задачи.
+    """
+    monkeypatch.setattr(
+        "app.vision.store.ask",
+        lambda *a, **k: Reply("В корзине 24 яблока. Сколько это?", "m", 5, 5, 0.0),
+    )
+    child_login()
+    client.post(
+        "/child/1/ask",
+        files={"files": ("task.jpg", b"\xff\xd8\xff\xe0" + b"0" * 200, "image/jpeg")},
+        follow_redirects=False,
+    )
+
+    page = client.get("/child/1/ask")
+    assert "Прочитано, но не разобрано" in page.text
+    assert "В корзине 24 яблока" in page.text
+
+    with conn_factory() as conn:
+        draft = conn.execute("SELECT id FROM task WHERE status = 'draft'").fetchone()["id"]
+    dropped = client.post(f"/task/{draft}/drop", follow_redirects=False)
+
+    assert dropped.status_code == 303
+    with conn_factory() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM task").fetchone()[0] == 0
+
+
+def test_confirming_the_same_draft_twice_gives_one_session(client, child_login, conn_factory, monkeypatch):
+    """Распознавание идёт до полутора минут — ответ формы успевает оборваться.
+
+    Повторное нажатие приходило на ту же задачу, а проверка «сессии ещё нет» и
+    вставка расходились между собой.
+    """
+    monkeypatch.setattr(
+        "app.vision.store.ask",
+        lambda *a, **k: Reply("В корзине 24 яблока. Сколько это?", "m", 5, 5, 0.0),
+    )
+    child_login()
+    client.post(
+        "/child/1/ask",
+        files={"files": ("task.jpg", b"\xff\xd8\xff\xe0" + b"0" * 200, "image/jpeg")},
+        follow_redirects=False,
+    )
+    with conn_factory() as conn:
+        draft = conn.execute("SELECT id FROM task WHERE status = 'draft'").fetchone()["id"]
+
+    for _ in range(2):
+        client.post(f"/task/{draft}/start", data={"text": "Условие"}, follow_redirects=False)
+
+    with conn_factory() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM session").fetchone()[0] == 1
+
+
+def test_a_parent_answer_is_marked_new_until_the_child_opens_it(
+    client, child_login, parent_login, conn_factory
+):
+    """Взрослый отвечает позже, когда ребёнок уже закрыл разбор.
+
+    Без отдельного признака ответ обнаруживался только при повторном открытии
+    истории — и родитель не знал, вернулся ли ребёнок к объяснению.
+    """
+    child_login()
+    created = client.post(
+        "/child/1/ask", data={"text": "Найди 3/4 от 20"}, follow_redirects=False
+    )
+    session = created.headers["location"].rsplit("/", 1)[-1]
+    client.post(f"/session/{session}/finish", data={"outcome": "gave_up"}, follow_redirects=False)
+
+    parent_login()
+    client.post(f"/session/{session}/reply", data={"note": "Посмотри первое действие"})
+
+    child_login()
+    assert "Взрослый ответил" in client.get("/child/1").text
+
+    client.get(f"/session/{session}")
+    assert "Взрослый ответил" not in client.get("/child/1").text
+
+
+def test_the_card_collects_what_to_do_today(client, child_login, conn_factory):
+    """Сроки домашки, метки «принести» и темы лежали по разным экранам."""
+    from app.profile.store import add_subject
+    from app.tutor.homework import add_homework
+
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Математика", 2026)
+        add_homework(conn, 1, subject, "2026-01-10", "Упражнение 45", NOW)
+
+    child_login()
+    page = client.get("/child/1").text
+
+    assert "Что сделать сегодня" in page
+    assert "Упражнение 45" in page
+    assert "просрочено" in page, "невыполненное вчера — не «мимо»"
+
+
+def test_a_search_result_opens_the_chapter_itself(client, child_login, conn_factory):
+    """Поиск находил главу, но открыть её было негде.
+
+    Ребёнку приходилось запоминать название и искать книгу заново, а у книги
+    без PDF прочитать текст главы было нельзя вовсе.
+    """
+    from app.profile.store import add_subject
+    from app.textbooks.store import add_textbook
+
+    with conn_factory() as conn:
+        book = add_textbook(conn, add_subject(conn, 1, "Математика", 2026), "Математика 5")
+        chapter = conn.execute(
+            "INSERT INTO chapter (textbook_id, number, title, text)"
+            " VALUES (?, '4', 'Площадь прямоугольника', 'Площадь равна произведению сторон.')"
+            " RETURNING id",
+            (book,),
+        ).fetchone()[0]
+        conn.commit()
+
+    child_login()
+    found = client.get("/child/1/search", params={"q": "площадь"})
+    assert f"/child/1/chapter/{chapter}" in found.text
+
+    page = client.get(f"/child/1/chapter/{chapter}")
+    assert page.status_code == 200
+    assert "Площадь равна произведению сторон" in page.text
+
+
+def test_someone_elses_chapter_is_absent_not_forbidden(client, child_login, conn_factory):
+    from app.profile.store import add_child, add_subject
+    from app.textbooks.store import add_chapter, add_textbook
+
+    with conn_factory() as conn:
+        other = add_child(conn, "Другой", grade=3, login="drug2", password="пароль", now=NOW)
+        book = add_textbook(conn, add_subject(conn, other, "Чтение", 2026), "Букварь")
+        theirs = add_chapter(conn, book, "Буква А")
+
+    child_login()
+
+    assert client.get(f"/child/1/chapter/{theirs}").status_code == 404
+
+
+def test_last_years_subjects_leave_the_working_lists(client, parent_login, conn_factory):
+    """Переход заводил новые предметы, а `list_subjects` выбирал все годы.
+
+    В каждой форме стояли две «Математики» без года в подписи — выбрать нужную
+    было невозможно.
+    """
+    from app.profile.store import add_subject
+
+    with conn_factory() as conn:
+        add_subject(conn, 1, "Математика", 2026)
+        add_subject(conn, 1, "Математика", 2027)
+
+    parent_login()
+    assert client.get("/child/1/ask").text.count(">Математика<") == 1
+    # В настройках видны обе — там и история, и удаление прошлогодней записи.
+    setup = client.get("/parent/child/1").text
+    assert "прошлый год" in setup

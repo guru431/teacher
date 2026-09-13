@@ -27,13 +27,15 @@
   <ul class="session-list">
     {% for row in found %}
     <li>
-      <div class="session-link">
+      {# Результат — ссылка на саму главу: иначе ребёнок запоминал название и
+         искал книгу заново, а у книги без PDF прочитать главу было негде. #}
+      <a class="session-link" href="{{ base }}/child/{{ child['id'] }}/chapter/{{ row['id'] }}">
         <span class="session-text">
           <strong>{% if row['number'] %}{{ row['number'] }} · {% endif %}{{ row['title'] }}</strong>
           <small>{{ row['subject_name'] }} · {{ row['textbook_title'] }}</small>
           {% if row['excerpt'] %}<small class="muted">{{ row['excerpt'] }}</small>{% endif %}
         </span>
-      </div>
+      </a>
     </li>
     {% endfor %}
   </ul>

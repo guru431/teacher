@@ -721,6 +721,18 @@ select { cursor: pointer; }
 .session-meta { display: flex; flex: none; align-items: center; gap: 10px; color: var(--muted); }
 .session-meta small { white-space: nowrap; }
 
+/* Кнопка-действие рядом со строкой списка: «удалить черновик», «повторить»,
+   «разобрать это задание». Форма нужна потому, что это POST, а не ссылка —
+   JavaScript'а на страницах нет, — но выглядеть она должна кнопкой, а не
+   блоком, отодвигающим строку вниз. */
+.inline-form { display: inline-flex; margin: 4px 0 0; align-items: center; }
+
+/* Текст главы целиком — то, ради чего экран главы и заведён: у книги без PDF
+   прочитать правило было негде. Длинные строки распознанного текста рвутся по
+   словам, иначе страница едет вбок. */
+.chapter-text { max-width: 68ch; overflow-wrap: break-word; }
+.chapter-text p { margin: 0 0 12px; line-height: 1.55; }
+
 /* Schedule */
 .week-switch { display: flex; margin-bottom: 16px; flex-wrap: wrap; gap: 9px; }
 /* Семь дней: на телефоне колонкой, на планшете и шире — сеткой. Суббота с

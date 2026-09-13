@@ -247,3 +247,143 @@ def test_child_cannot_see_another_childs_homework(client, child_login, conn_fact
     child_login()
 
     assert client.get(f"/child/{other}/homework").status_code == 404
+
+
+def _with_chapter(conn, subject, title, text, current=1):
+    from app.textbooks.store import add_textbook
+
+    book = add_textbook(conn, subject, f"Книга «{title}»")
+    chapter = conn.execute(
+        "INSERT INTO chapter (textbook_id, title, text, is_current) VALUES (?, ?, ?, ?)"
+        " RETURNING id",
+        (book, title, text, current),
+    ).fetchone()[0]
+    conn.commit()
+    return chapter
+
+
+def test_quiz_is_asked_by_the_text_of_the_chapter(school, monkeypatch):
+    """В запрос уходило только НАЗВАНИЕ главы — вопросы составлялись «по теме вообще».
+
+    Содержание учебника не передавалось вовсе, поэтому «тест по главе» ею не был.
+    """
+    conn, subject = school["conn"], school["subject"]
+    _with_chapter(conn, subject, "Дроби", "Числитель показывает, сколько долей взяли.")
+
+    seen = []
+
+    def fake_ask(conn_, role, messages, **kwargs):
+        seen.append(messages[0]["content"])
+        return Reply('[{"statement": "Что такое числитель?", "answer": "верх"}]', "m", 1, 1, 0.0)
+
+    monkeypatch.setattr("app.tutor.homework.ask", fake_ask)
+    make_quiz(conn, 1, subject, NOW)
+
+    assert "Числитель показывает" in seen[0], "текст главы не уехал в запрос"
+
+
+def test_two_current_chapters_are_not_merged_into_one_topic(school, monkeypatch):
+    """Названия склеивались строкой, а все вопросы приписывались первой главе.
+
+    Ответы по второй главе двигали мастерство первой, и «Где буксует»
+    показывала не ту тему.
+    """
+    conn, subject = school["conn"], school["subject"]
+    _with_chapter(conn, subject, "Дроби", "Про дроби.")
+    second = _with_chapter(conn, subject, "Проценты", "Про проценты.")
+    monkeypatch.setattr(
+        "app.tutor.homework.ask",
+        lambda *a, **k: Reply('[{"statement": "1 % от 100?", "answer": "1"}]', "m", 1, 1, 0.0),
+    )
+
+    with pytest.raises(Invalid, match="несколько текущих глав"):
+        make_quiz(conn, 1, subject, NOW)
+
+    quiz = make_quiz(conn, 1, subject, NOW, chapter_id=second)
+    topic = conn.execute(
+        "SELECT t.chapter_id FROM quiz_item qi JOIN topic t ON t.id = qi.topic_id"
+        " WHERE qi.quiz_id = ?",
+        (quiz,),
+    ).fetchone()
+
+    assert topic["chapter_id"] == second
+
+
+def test_answering_a_quiz_question_twice_changes_nothing(school, monkeypatch):
+    """Форма исчезает после ответа, но POST сервер принимал сколько угодно раз.
+
+    Четыре одинаковых верных ответа давали серию 4 и откладывали повторение на
+    месяц; после ошибки экран показывает эталон — и его можно было отправить
+    ещё раз, заменив неверный результат верным.
+    """
+    conn, subject = school["conn"], school["subject"]
+    _with_chapter(conn, subject, "Дроби", "Про дроби.")
+    monkeypatch.setattr(
+        "app.tutor.homework.ask",
+        lambda *a, **k: Reply('[{"statement": "2+2", "answer": "4"}]', "m", 1, 1, 0.0),
+    )
+    [item] = quiz_items(conn, make_quiz(conn, 1, subject, NOW))
+
+    assert answer_quiz_item(conn, item["id"], 1, "7", TODAY) is False
+    # Тот же вопрос, теперь верным ответом: результат уже записан.
+    assert answer_quiz_item(conn, item["id"], 1, "4", TODAY) is False
+    assert answer_quiz_item(conn, item["id"], 1, "4", TODAY) is False
+
+    row = conn.execute("SELECT given, correct FROM quiz_item WHERE id = ?", (item["id"],)).fetchone()
+    assert (row["given"], row["correct"]) == ("7", 0)
+    assert conn.execute("SELECT streak FROM mastery").fetchone()["streak"] == 0
+
+
+def test_a_due_topic_can_actually_be_repeated(client, school, child_login, monkeypatch):
+    """«Повторить сегодня» был списком названий без единого действия.
+
+    `make_quiz` умел только текущую главу, а не ту, которую пора освежить, —
+    цикл «задание по старой теме → повторить → следующий срок» не замыкался.
+    """
+    from app.tutor.store import ensure_topic, update_mastery
+
+    conn, subject = school["conn"], school["subject"]
+    chapter = _with_chapter(conn, subject, "Дроби", "Про дроби.", current=0)
+    topic = ensure_topic(conn, subject, chapter)
+    update_mastery(conn, 1, topic, correct=False, today=date(2026, 9, 1))
+    monkeypatch.setattr(
+        "app.tutor.homework.ask",
+        lambda *a, **k: Reply('[{"statement": "2+2", "answer": "4"}]', "m", 1, 1, 0.0),
+    )
+
+    child_login()
+    answer = client.post(f"/child/1/repeat/{topic}", follow_redirects=False)
+
+    assert answer.status_code == 303
+    assert "/quiz/" in answer.headers["location"]
+
+
+def test_homework_can_be_corrected_and_cancelled(school):
+    """Опечатку в сроке и снятое учителем задание нечем было выразить.
+
+    Отменённое приходилось записывать как выполненное — неправда о работе
+    ребёнка.
+    """
+    from app.tutor.homework import update_homework
+
+    conn, subject = school["conn"], school["subject"]
+    task = add_homework(conn, 1, subject, "2026-09-10", "Упражнение 45", NOW)
+
+    update_homework(conn, task, 1, "2026-09-12", "Упражнение 46")
+    set_homework_status(conn, task, 1, "cancelled")
+
+    row = conn.execute("SELECT due_date, text, status FROM homework WHERE id = ?", (task,)).fetchone()
+    assert (row["due_date"], row["text"], row["status"]) == ("2026-09-12", "Упражнение 46", "cancelled")
+    assert list_homework(conn, 1, only_open=True) == []
+
+
+def test_homework_of_another_child_is_refused(school, conn_factory):
+    """Подставленный в форму чужой `subject_id` показывал чужой предмет."""
+    from app.profile.store import add_child, add_subject
+
+    conn = school["conn"]
+    other = add_child(conn, "Младший", grade=1, login="ml", password="пароль", now=NOW)
+    theirs = add_subject(conn, other, "Чтение", 2026)
+
+    with pytest.raises(NotFound):
+        add_homework(conn, 1, theirs, "2026-09-10", "Читать", NOW)

@@ -417,3 +417,106 @@ def test_practice_attempts_run_out(lesson, monkeypatch):
 )
 def test_guard_catches_the_answer_and_lets_hints_through(reply, answer, leaks):
     assert guard.leaks_answer(reply, answer) is leaks
+
+
+def test_a_foreign_subject_does_not_open_another_childs_chapter(
+    client, conn_factory, accounts
+):
+    """Изоляция контуров ломалась через связанную запись, а не через адрес.
+
+    Внешний ключ подтверждает, что предмет существует, а не что он этого
+    ребёнка. Подставленный в форму `subject_id` второго ученика проходил
+    насквозь, и текст ЕГО текущей главы уезжал в контекст модели.
+    """
+    from app.profile.store import add_child, add_subject
+
+    with conn_factory() as conn:
+        other = add_child(conn, "Младший", grade=2, login="mlad", password="пароль", now=NOW)
+        theirs = add_subject(conn, other, "Математика", 2026)
+
+        with pytest.raises(NotFound):
+            add_task(conn, 1, "Задача", NOW, subject_id=theirs)
+
+        assert conn.execute("SELECT COUNT(*) FROM task").fetchone()[0] == 0
+
+
+def test_a_foreign_chapter_is_refused_too(client, conn_factory, accounts):
+    """Глава проверяется цепочкой `chapter → textbook → subject`."""
+    from app.profile.store import add_child, add_subject
+    from app.textbooks.store import add_chapter, add_textbook
+
+    with conn_factory() as conn:
+        mine = add_subject(conn, 1, "Математика", 2026)
+        other = add_child(conn, "Младший", grade=2, login="mlad2", password="пароль", now=NOW)
+        book = add_textbook(conn, add_subject(conn, other, "Математика", 2026), "Их учебник")
+        theirs = add_chapter(conn, book, "Дроби")
+
+        with pytest.raises(NotFound):
+            add_task(conn, 1, "Задача", NOW, subject_id=mine, chapter_id=theirs)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '[{"statement": 42, "answer": "15"}]',
+        '[{"statement": "2+2"}]',
+        '{"statement": "2+2", "answer": "4"}',
+        '["2+2"]',
+    ],
+)
+def test_broken_model_json_does_not_crash_practice(lesson, monkeypatch, body):
+    """Формально корректный JSON ещё не значит подходящий.
+
+    Проверялся только truthy `statement`, после чего его резали как строку и
+    звали `int()` на сложности: `TypeError`, `ValueError` и пустой эталон
+    приходили от модели, а выглядели как пятисотка сервиса.
+    """
+    monkeypatch.setattr(
+        "app.tutor.store.ask", lambda *a, **k: Reply(body, "gemma4:12b", 1, 1, 0.0)
+    )
+    conn = lesson["conn"]
+
+    assert make_practice(conn, lesson["task"], NOW) == []
+    assert conn.execute("SELECT COUNT(*) FROM practice_item").fetchone()[0] == 0
+
+
+def test_a_wordy_difficulty_does_not_lose_the_task(lesson, monkeypatch):
+    """Сложность «средняя» — не повод выбросить годное задание.
+
+    Прежде она давала `ValueError` внутри `int()` и роняла запрос целиком.
+    """
+    monkeypatch.setattr(
+        "app.tutor.store.ask",
+        lambda *a, **k: Reply(
+            '[{"statement": "2+2", "answer": 4, "difficulty": "средняя"}]', "m", 1, 1, 0.0
+        ),
+    )
+
+    [item] = make_practice(lesson["conn"], lesson["task"], NOW)
+
+    assert (item["statement"], item["answer"], item["difficulty"]) == ("2+2", "4", 1)
+
+
+def test_a_practice_item_can_be_discussed_on_its_own(lesson, spy):
+    """«Разбери это задание с помощником» стало переходом, а не надписью.
+
+    Открытый диалог относится к исходной задаче, а ребёнок застрял на другом
+    примере: перепечатывание условия теряло связь с практикой.
+    """
+    from app.tutor.store import task_for_practice_item
+
+    conn = lesson["conn"]
+    item = conn.execute(
+        "INSERT INTO practice_item (task_id, statement, answer, difficulty, created_at)"
+        " VALUES (?, 'Найди 3/4 от 40', '30', 1, ?) RETURNING id",
+        (lesson["task"], NOW.isoformat()),
+    ).fetchone()[0]
+    conn.commit()
+
+    task_id = task_for_practice_item(conn, item, 1, NOW)
+    again = task_for_practice_item(conn, item, 1, NOW)
+
+    assert task_id == again, "повторное нажатие открывает тот же разбор"
+    row = conn.execute("SELECT text, answer FROM task WHERE id = ?", (task_id,)).fetchone()
+    # Эталон уже известен — модель придумала его вместе с условием.
+    assert (row["text"], row["answer"]) == ("Найди 3/4 от 40", "30")

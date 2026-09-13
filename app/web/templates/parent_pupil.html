@@ -53,9 +53,13 @@
           <strong>{{ textbook['title'] }}</strong>
           {% if textbook['authors'] %}<small>{{ textbook['authors'] }}</small>{% endif %}
         </div>
+        {# Частично распознанная книга так и называется: прежде `recognise`
+           ставил «готово» даже при нуле прочитанных страниц. #}
         <span class="badge-soft">
           {% if textbook['parse_status'] == 'done' %}разобран, {{ textbook['page_count'] or '?' }} с.
+          {% elif textbook['parse_status'] == 'partial' %}распознан частично: {{ textbook['pages_read'] or 0 }} из {{ textbook['page_count'] or '?' }} с.
           {% elif textbook['parse_status'] == 'failed' %}скан без текста
+          {% elif textbook['parse_status'] == 'pending' and textbook['file_path'] %}разбирается
           {% elif textbook['file_path'] %}файл приложен
           {% else %}только описание{% endif %}
         </span>
@@ -104,6 +108,37 @@
             <button class="button button-soft" type="submit">Завести главы</button>
           </form>
         </details>
+
+        {# Книги при переходе на новый год не копируются: шестикласснику
+           учебник пятого класса не нужен. Издание на два класса («География.
+           5—6 классы») — единственное исключение, и делается оно руками, по
+           одной книге. Файл при этом один на две записи: копировать двести
+           мегабайт по шаре ради строки в справочнике незачем, а удаление
+           стирает файл только без оставшихся ссылок. #}
+        {% if other_subjects %}
+        <details class="setup-card">
+          <summary>
+            <span class="setup-number">↪</span>
+            <span><strong>Продолжить в другом году</strong><small>Для изданий на два класса</small></span>
+            <span class="summary-arrow" aria-hidden="true">⌄</span>
+          </summary>
+          <form class="compact-form" method="post" action="{{ base }}/parent/textbooks/{{ textbook['id'] }}/continue">
+            <input type="hidden" name="child_id" value="{{ child['id'] }}">
+            <label class="field">
+              <span class="field-label">К какому предмету <small>текст и главы переедут вместе с книгой</small></span>
+              <select name="subject_id" required>
+                <option value="" selected disabled>Выберите предмет</option>
+                {% for other in other_subjects %}
+                {% if other['id'] != subject['id'] %}
+                <option value="{{ other['id'] }}">{{ other['name'] }} · {{ other['year'] }}/{{ (other['year'] + 1) % 100 }}</option>
+                {% endif %}
+                {% endfor %}
+              </select>
+            </label>
+            <button class="button button-soft" type="submit">Продолжить книгу</button>
+          </form>
+        </details>
+        {% endif %}
 
         <details class="setup-card">
           <summary>

@@ -263,3 +263,136 @@ def test_the_subject_form_offers_the_year_from_the_clock(client, parent_login, m
 
     monkeypatch.setattr(routes, "now", lambda: datetime(2027, 10, 1, tzinfo=UTC))
     assert 'value="2027"' in client.get("/parent/child/1").text
+
+
+def test_deleting_one_session_keeps_the_files_of_a_shared_task(
+    client, conn_factory, accounts, parent_login, settings_env
+):
+    """`_task_left_alone` оставлял задачу, а `_files_of` стирал её файлы.
+
+    Воспроизведены две сессии одной задачи: удаление первой стирало снимок, а
+    вложение со старым путём и второй разбор оставались.
+    """
+    from datetime import UTC, datetime
+
+    from app.deletion import delete_record
+    from app.tutor.store import add_task
+    from app.vision.store import add_attachment
+
+    now = datetime(2026, 9, 13, 10, 0, tzinfo=UTC)
+    snapshot = settings_env / "files" / "снимок.jpg"
+    snapshot.parent.mkdir(parents=True, exist_ok=True)
+    snapshot.write_bytes(b"jpeg")
+
+    with conn_factory() as conn:
+        task = add_task(conn, 1, "Найди 3/4 от 20", now)
+        add_attachment(
+            conn, task, kind="image", filename="p.jpg", text="условие",
+            path=str(snapshot), moment=now,
+        )
+        first = conn.execute(
+            "INSERT INTO session (child_id, task_id, started_at) VALUES (1, ?, ?) RETURNING id",
+            (task, now.isoformat()),
+        ).fetchone()[0]
+        conn.execute(
+            "INSERT INTO session (child_id, task_id, started_at) VALUES (1, ?, ?)",
+            (task, now.isoformat()),
+        )
+        conn.commit()
+
+        delete_record(conn, "session", first)
+
+        assert conn.execute("SELECT COUNT(*) FROM task").fetchone()[0] == 1
+    assert snapshot.exists(), "файл ещё нужен второму разбору"
+
+
+def test_a_file_that_would_not_erase_stays_in_the_queue(
+    client, conn_factory, accounts, settings_env, monkeypatch
+):
+    """`OSError` только писался в журнал, а путь терялся навсегда.
+
+    Строк, из которых его можно узнать снова, уже не было: файл оставался на
+    шаре, и `purge_media` его не находил.
+    """
+    from datetime import UTC, datetime
+    from pathlib import Path
+
+    from app.deletion import delete_record, erase_pending, pending_erasures
+    from app.tutor.store import add_task
+    from app.vision.store import add_attachment
+
+    now = datetime(2026, 9, 13, 10, 0, tzinfo=UTC)
+    snapshot = settings_env / "files" / "занят.jpg"
+    snapshot.parent.mkdir(parents=True, exist_ok=True)
+    snapshot.write_bytes(b"jpeg")
+
+    real_unlink = Path.unlink
+
+    def refuses(self, missing_ok=False):
+        if self.name == "занят.jpg":
+            raise PermissionError("файл занят")
+        return real_unlink(self, missing_ok=missing_ok)
+
+    with conn_factory() as conn:
+        task = add_task(conn, 1, "Задача", now)
+        add_attachment(
+            conn, task, kind="image", filename="p.jpg", text="условие",
+            path=str(snapshot), moment=now,
+        )
+        session = conn.execute(
+            "INSERT INTO session (child_id, task_id, started_at) VALUES (1, ?, ?) RETURNING id",
+            (task, now.isoformat()),
+        ).fetchone()[0]
+        conn.commit()
+
+        monkeypatch.setattr(Path, "unlink", refuses)
+        delete_record(conn, "session", session)
+
+        assert snapshot.exists()
+        assert pending_erasures(conn) == 1, "путь не потерян — он в очереди"
+
+        # Помеха ушла: следующая уборка доделывает работу.
+        monkeypatch.setattr(Path, "unlink", real_unlink)
+        assert erase_pending(conn) == 1
+        assert pending_erasures(conn) == 0
+    assert not snapshot.exists()
+
+
+def test_two_parallel_deletions_leave_a_parent_behind(client, conn_factory, accounts):
+    """`with conn` не начинает транзакцию на предшествующих SELECT.
+
+    Оба запроса успевали увидеть второго родителя до первого DELETE, и
+    родителей в базе оставалось ноль — а заводится первая запись только
+    командой на сервере.
+    """
+    import threading
+    from datetime import UTC, datetime
+
+    from app.accounts import create_account
+    from app.deletion import delete_record
+
+    now = datetime(2026, 9, 13, 10, 0, tzinfo=UTC)
+    with conn_factory() as conn:
+        second = create_account(conn, "papa", "секрет-родителя", role="parent", child_id=None, now=now)
+
+    failures = []
+    ready = threading.Barrier(2)
+
+    def remove(account_id):
+        with conn_factory() as own:
+            ready.wait(timeout=5)
+            try:
+                delete_record(own, "account", account_id)
+            except Exception as error:  # noqa: BLE001 — нам важен сам факт отказа
+                failures.append(error)
+
+    threads = [threading.Thread(target=remove, args=(account,)) for account in (1, second)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    with conn_factory() as conn:
+        left = conn.execute("SELECT COUNT(*) FROM account WHERE role = 'parent'").fetchone()[0]
+    assert left >= 1, "семья осталась без входа в настройки"
+    assert failures, "одно из двух удалений обязано было отказать"

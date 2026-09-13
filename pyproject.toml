@@ -21,7 +21,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.3", "httpx>=0.28"]
+# `TestClient` у Starlette 1.6 работает на httpx2; с прежним httpx он ещё
+# работает, но предупреждает об устаревании — и это не косметика, а первая
+# половина будущей поломки. Документация Starlette называет httpx2 прямо
+# («Required if you want to use the TestClient»), проверено на всём наборе.
+dev = ["pytest>=8.3", "httpx2>=2.12"]
 
 [tool.setuptools.packages.find]
 include = ["app*"]

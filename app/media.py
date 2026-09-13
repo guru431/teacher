@@ -12,9 +12,10 @@ import sys
 
 
 def _main() -> None:
-    from app.clock import now, today
+    from app.clock import today
     from app.config import get_settings
     from app.db import connect
+    from app.deletion import erase_pending, pending_erasures
     from app.vision.store import purge_media
 
     if "--purge" not in sys.argv:
@@ -23,6 +24,11 @@ def _main() -> None:
     conn = connect(get_settings().db_path)
     try:
         purged = purge_media(conn, today())
+        # Файлы, которые не стёрлись вместе со своими записями (не было прав,
+        # отваливалась шара). Путь лежит в очереди, и ночная уборка — как раз то
+        # место, где её надо разгребать: в запросном пути ждать шару нельзя.
+        erased = erase_pending(conn)
+        left = pending_erasures(conn)
     except sqlite3.OperationalError as error:
         # Схема ещё старая: сервис не перезапускался после выкладки. Это не
         # поломка уборки — она подождёт до следующего запуска.
@@ -30,6 +36,7 @@ def _main() -> None:
     finally:
         conn.close()
     print(f"удалено снимков по сроку хранения: {purged}")
+    print(f"дочищено файлов из очереди: {erased}, осталось: {left}")
 
 
 if __name__ == "__main__":

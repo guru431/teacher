@@ -14,7 +14,7 @@
     <div><strong>{{ standing.points }}</strong><span>очков</span></div>
     <div><strong>{{ standing.level }}</strong><span>уровень</span></div>
     {% else %}
-    <div><strong>{{ standing.solved }}</strong><span>решено самим</span></div>
+    <div><strong>{{ standing.solved }}</strong><span>решено с проверкой</span></div>
     {% endif %}
     <div><strong>{{ standing.streak }}</strong><span>дней подряд</span></div>
     <div><strong>{{ standing.family_done }}/{{ standing.family_goal }}</strong><span>семейная цель</span></div>
@@ -33,14 +33,15 @@
   <ul class="session-list">
     {% for item in homework %}
     <li>
-      <div class="session-link{% if item['status'] == 'done' %} is-done{% endif %}">
+      <div class="session-link{% if item['status'] != 'open' %} is-done{% endif %}">
         <span class="session-text">
           <strong>{{ item['subject_name'] }} · до {{ item['due_date'] }}</strong>
           <small>{{ item['text'] }}</small>
         </span>
         <span class="session-meta">
-          {% if item['status'] == 'done' %}<span class="badge-ok">сделано</span>{% endif %}
-          {% if item['status'] != 'done' %}
+          {% if item['status'] == 'done' %}<span class="badge-ok">сделано</span>
+          {% elif item['status'] == 'cancelled' %}<span class="badge-soft">отменено</span>{% endif %}
+          {% if item['status'] == 'open' %}
           <form method="post" action="{{ base }}/homework/{{ item['id'] }}/discuss">
             <input type="hidden" name="child_id" value="{{ child['id'] }}">
             <button class="button button-primary button-tiny" type="submit">Разобрать</button>
@@ -48,13 +49,44 @@
           {% endif %}
           <form method="post" action="{{ base }}/homework/{{ item['id'] }}/status">
             <input type="hidden" name="child_id" value="{{ child['id'] }}">
-            <input type="hidden" name="status" value="{% if item['status'] == 'done' %}open{% else %}done{% endif %}">
+            <input type="hidden" name="status" value="{% if item['status'] == 'open' %}done{% else %}open{% endif %}">
             <button class="button button-soft button-tiny" type="submit">
-              {% if item['status'] == 'done' %}Вернуть{% else %}Готово{% endif %}
+              {% if item['status'] == 'open' %}Готово{% else %}Вернуть{% endif %}
             </button>
           </form>
+          {% if item['status'] == 'open' %}
+          {# Учитель снял задание — это не «сделано» и не «висит». Записывать
+             отменённое как выполненное значило бы неправду о работе ребёнка. #}
+          <form method="post" action="{{ base }}/homework/{{ item['id'] }}/status">
+            <input type="hidden" name="child_id" value="{{ child['id'] }}">
+            <input type="hidden" name="status" value="cancelled">
+            <button class="button button-soft button-tiny" type="submit">Отменили</button>
+          </form>
+          {% endif %}
         </span>
       </div>
+      {# Срок переносят, а текст записывают на слух: без правки опечатка в
+         задании жила до самого конца. История при этом не теряется —
+         связанный разбор остаётся на месте. #}
+      <details class="setup-card">
+        <summary>
+          <span class="setup-number">✎</span>
+          <span><strong>Поправить</strong><small>срок или текст задания</small></span>
+          <span class="summary-arrow" aria-hidden="true">⌄</span>
+        </summary>
+        <form class="compact-form" method="post" action="{{ base }}/homework/{{ item['id'] }}/edit">
+          <input type="hidden" name="child_id" value="{{ child['id'] }}">
+          <label class="field field-small">
+            <span class="field-label">Сдать до</span>
+            <input name="due_date" type="date" value="{{ item['due_date'] }}" required>
+          </label>
+          <label class="field field-wide">
+            <span class="field-label">Что задали</span>
+            <textarea name="text" rows="2" maxlength="2000" required>{{ item['text'] }}</textarea>
+          </label>
+          <button class="button button-soft" type="submit">Сохранить</button>
+        </form>
+      </details>
     </li>
     {% endfor %}
   </ul>
@@ -113,16 +145,32 @@
   {% endif %}
 
   {% if subjects %}
+  {# Тест составляется по ОДНОЙ главе и по её тексту. Пока глава у предмета
+     одна, выбирать нечего; при двух отмеченных родитель называет её сам —
+     иначе названия склеивались в строку, а результаты всех вопросов
+     приписывались первой главе. #}
+  {% for subject in subjects %}
   <form class="compact-form" method="post" action="{{ base }}/child/{{ child['id'] }}/quiz">
+    <input type="hidden" name="subject_id" value="{{ subject['id'] }}">
+    <span class="field-label">{{ subject['name'] }}</span>
+    {% set chapters = chapters_of[subject['id']] %}
+    {% if chapters|length > 1 %}
     <label class="field">
-      <span class="field-label">Составить тест по предмету</span>
-      <select name="subject_id" required>
-        <option value="" selected disabled>Выберите предмет</option>
-        {% for subject in subjects %}<option value="{{ subject['id'] }}">{{ subject['name'] }}</option>{% endfor %}
+      <span class="field-label">По какой главе</span>
+      <select name="chapter_id" required>
+        {% for chapter in chapters %}
+        <option value="{{ chapter['id'] }}">{{ chapter['title'] }} · {{ chapter['book_title'] }}</option>
+        {% endfor %}
       </select>
     </label>
+    {% elif chapters %}
+    <span class="muted">глава «{{ chapters[0]['title'] }}»</span>
+    {% else %}
+    <span class="muted">текущая глава не отмечена — вопросы будут по предмету вообще</span>
+    {% endif %}
     <button class="button button-soft" type="submit">Составить тест</button>
   </form>
+  {% endfor %}
   <p class="muted">Вопросы — по главе, которую проходите сейчас, а не по всему учебнику.</p>
   {% endif %}
 </section>

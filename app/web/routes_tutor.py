@@ -17,7 +17,7 @@ from fastapi.templating import Jinja2Templates
 
 from app.clock import now, today as local_today
 from app.config import get_settings
-from app.deletion import _remember_to_erase, delete_record, erase_pending
+from app.deletion import _remember_to_erase, erase_pending
 from app.errors import Invalid
 from app.profile.store import list_subjects, view_classes
 from app.tutor import dialog
@@ -66,8 +66,8 @@ from app.tutor.store import (
     session_of,
     solve,
     start_session,
+    task_for_practice_item,
     topic_of,
-    unread_parent_replies,
 )
 from app.validation import clip_text
 from app.web.auth import current_account, require_parent
@@ -80,6 +80,10 @@ router = APIRouter()
 # без предела каждое вложение — это ещё до полутора минут распознавания подряд,
 # и ответ формы обрывался раньше, чем заканчивалась серверная работа.
 MAX_ATTACHMENTS = 5
+# И сколько всего байт. Отдельные пределы на файл (20 МБ снимок, 25 МБ запись)
+# не ограничивали пакет: пять записей по 25 МБ — это 125 МБ на диске ВМ, где
+# свободно около гигабайта, и до шести минут ожидания Whisper подряд.
+MAX_ATTACHMENTS_BYTES = 40 * 1024 * 1024
 
 
 def _child_or_404(conn: sqlite3.Connection, account: dict, child_id: int) -> sqlite3.Row:
@@ -181,9 +185,12 @@ def create_task(
     # вложений в базе не возникало, а первый файл оставался на шаре — штатная
     # уборка ходит по строкам и таких файлов не видит.
     pieces: list[_Piece] = []
+    budget = MAX_ATTACHMENTS_BYTES
     try:
         for item in sent:
-            pieces.append(_read_upload(conn, item))
+            piece, spent = _read_upload(conn, item, budget)
+            budget -= spent
+            pieces.append(piece)
 
         # Текст из поля и из каждого вложения — одно условие: страница
         # учебника, снимок тетради и присланный файл рассказывают про одну и ту
@@ -419,8 +426,10 @@ class _Piece:
         return None
 
 
-def _read_upload(conn: sqlite3.Connection, file: UploadFile) -> _Piece:
-    """Прочитать вложение тем, чем положено его виду.
+def _read_upload(
+    conn: sqlite3.Connection, file: UploadFile, budget: int
+) -> tuple[_Piece, int]:
+    """Прочитать вложение тем, чем положено его виду. Возвращает (кусок, байты).
 
     Снимок читает модель на storage-host, запись — Whisper там же, документ
     разбирается без модели вовсе. Наружу не уходит ничего.
@@ -435,12 +444,18 @@ def _read_upload(conn: sqlite3.Connection, file: UploadFile) -> _Piece:
     """
     name = file.filename or ""
     kind = kind_of(name)
+    data = file.file.read()
+    if len(data) > budget:
+        raise Invalid(
+            f"Вместе вложения тяжелее {MAX_ATTACHMENTS_BYTES // (1024 * 1024)} МБ —"
+            " приложи меньше файлов или сними страницу покрупнее."
+        )
     staging = get_settings().db_path.parent / "incoming"
-    saved = store_upload(file.file.read(), name, staging, kind=kind)
+    saved = store_upload(data, name, staging, kind=kind)
 
     if kind == "audio":
         try:
-            return _Piece("audio", name, transcribe(saved), None)
+            return _Piece("audio", name, transcribe(saved), None), len(data)
         finally:
             drop_original(saved)
 
@@ -449,7 +464,7 @@ def _read_upload(conn: sqlite3.Connection, file: UploadFile) -> _Piece:
     except Exception:
         drop_original(saved)
         raise
-    return _Piece(kind, name, text, saved)
+    return _Piece(kind, name, text, saved), len(data)
 
 
 @router.get("/session/{session_id}")
@@ -861,3 +876,25 @@ def answer_one(
 ) -> RedirectResponse:
     answer_practice(conn, item_id, _session_owner(conn, session_id, account), given, local_today())
     return _back_to_session(session_id)
+
+
+@router.post("/practice/{item_id}/discuss")
+def discuss_one(
+    item_id: int,
+    session_id: int = Form(...),
+    account: dict = Depends(current_account),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    """Разобрать именно это похожее задание, а не исходную задачу.
+
+    Эталон уже известен — модель придумала его вместе с условием, — поэтому
+    `solve` здесь не нужен, и проверка ответа работает с первой реплики.
+    Повторное нажатие открывает тот же разбор, а не заводит второй.
+    """
+    child_id = _session_owner(conn, session_id, account)
+    moment = now()
+    task_id = task_for_practice_item(conn, item_id, child_id, moment)
+    started = start_session(conn, child_id, task_id, moment)
+    if not history(conn, started):
+        hint(conn, started, child_id, moment)
+    return _back_to_session(started)

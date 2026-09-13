@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}{{ chapter['title'] }} · {{ chapter['book_title'] }}{% endblock %}
+{% block content %}
+<section class="section-block" aria-labelledby="chapter-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">{{ chapter['subject_name'] }} · {{ chapter['book_title'] }}</p>
+      <h2 id="chapter-title">{% if chapter['number'] %}{{ chapter['number'] }} · {% endif %}{{ chapter['title'] }}</h2>
+    </div>
+    {# Страница открывается новой вкладкой: `frame-ancestors 'none'` запрещает
+       кадр и со своего origin, поэтому встроенного окна у книги нет. #}
+    {% if chapter['file_path'] %}
+    <a class="button button-soft button-tiny" target="_blank" rel="noopener"
+       href="{{ base }}/child/{{ child['id'] }}/book/{{ chapter['book_id'] }}/file{% if chapter['page_from'] %}#page={{ chapter['page_from'] }}{% endif %}">
+      Открыть страницу{% if chapter['page_from'] %} {{ chapter['page_from'] }}{% endif %}
+    </a>
+    {% endif %}
+  </div>
+
+  {% if chapter['text'] %}
+  <article class="chapter-text">
+    {% for paragraph in chapter['text'].split('\n') %}{% if paragraph.strip() %}<p>{{ paragraph }}</p>{% endif %}{% endfor %}
+  </article>
+  {% else %}
+  <p class="muted">
+    У этой главы есть только название: текст появится, когда к книге приложат
+    файл и разберут его.
+  </p>
+  {% endif %}
+</section>
+
+<a class="back-link" href="{{ base }}/child/{{ child['id'] }}/book/{{ chapter['book_id'] }}"><span aria-hidden="true">←</span> К книге</a>
+{% endblock %}

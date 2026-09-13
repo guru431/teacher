@@ -50,6 +50,13 @@ ALTER TABLE session ADD COLUMN parent_reply_seen_at TEXT;
 ALTER TABLE practice_item ADD COLUMN answered_at TEXT;
 ALTER TABLE quiz_item ADD COLUMN answered_at TEXT;
 
+-- 5a. Разбор конкретного похожего задания. Экран предлагал «разбери это
+--     задание с помощником», но перехода не было: открытый диалог относится к
+--     исходной задаче, а ребёнок застрял на другом примере — и перепечатывать
+--     его условие значило терять связь с практикой и добавлять ошибки ввода.
+ALTER TABLE practice_item ADD COLUMN discussion_task_id INTEGER
+    REFERENCES task(id) ON DELETE SET NULL;
+
 -- 6. Тест составляется по одной главе, а не по строке из склеенных названий:
 --    результаты второй главы записывались в первую.
 ALTER TABLE quiz ADD COLUMN chapter_id INTEGER REFERENCES chapter(id) ON DELETE SET NULL;

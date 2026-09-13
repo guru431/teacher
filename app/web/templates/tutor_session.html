@@ -145,7 +145,13 @@
         <small class="muted">попыток осталось: {{ practice_attempts_max - item['attempts'] }}</small>
       </form>
       {% else %}
-      <span class="badge-soft">попытки закончились — разбери это задание с помощником</span>
+      {# Не надпись, а переход: раньше здесь было «разбери это задание с
+         помощником», а открытый диалог относился к исходной задаче —
+         перепечатывать условие значило терять связь с практикой. #}
+      <form class="inline-form" method="post" action="{{ base }}/practice/{{ item['id'] }}/discuss">
+        <input type="hidden" name="session_id" value="{{ session['id'] }}">
+        <button class="button button-primary button-tiny" type="submit">Разобрать это задание</button>
+      </form>
       {% endif %}
       {% endif %}
     </li>

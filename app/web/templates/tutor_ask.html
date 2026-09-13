@@ -87,6 +87,34 @@
   </p>
 </section>
 
+{% if drafts %}
+{# Распознанное условие уже сохранено, но разбор ещё не начат. Без этого блока
+   закрытая после распознавания вкладка теряла работу модели: обычная история
+   показывает только разборы, а разбора у черновика нет — и ребёнок загружал
+   тот же снимок заново, снова ожидая полторы минуты. #}
+<section class="section-block" aria-labelledby="draft-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Не начато</p>
+      <h2 id="draft-title">Прочитано, но не разобрано</h2>
+    </div>
+  </div>
+  <ul class="session-list">
+    {% for row in drafts %}
+    <li>
+      <a class="session-link" href="{{ base }}/task/{{ row['id'] }}">
+        <span class="session-text">{{ row['text'][:120] }}</span>
+        <span class="session-meta"><span class="badge-soft">продолжить</span></span>
+      </a>
+      <form class="inline-form" method="post" action="{{ base }}/task/{{ row['id'] }}/drop">
+        <button class="button button-soft button-tiny" type="submit">Удалить черновик</button>
+      </form>
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+
 {% if sessions %}
 <section class="section-block" aria-labelledby="past-title">
   <div class="section-heading">

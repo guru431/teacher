@@ -438,3 +438,103 @@ def test_a_single_session_can_be_deleted_with_its_snapshot(
     assert left == ["Обычная задача"], "остальная история на месте"
     assert attachments == 0
     assert not kept.exists(), "снимок удалённого разбора остался на шаре"
+
+
+def test_retention_applies_to_kept_originals_too(client, child_login, conn_factory, seen_photo):
+    """Уборка выбирала только `original_kept = 0` — то есть уже удалённое.
+
+    При выключенном сохранении оригинал стирался сразу, при включённом лежал
+    вечно: обещанные родителю 90 дней не участвовали в новом пути загрузки.
+    """
+    with conn_factory() as conn:
+        set_retention(conn, media_days=1, keep_originals=True, moment=NOW)
+    child_login()
+    client.post(
+        "/child/1/ask", files={"files": ("task.jpg", JPEG, "image/jpeg")}, follow_redirects=False
+    )
+
+    kept = list((seen_photo / "photos").glob("*"))
+    assert kept, "родитель просил сохранить оригинал"
+
+    with conn_factory() as conn:
+        # Состариваем вложение на неделю и запускаем штатную уборку.
+        conn.execute("UPDATE attachment SET created_at = '2026-08-01T10:00:00'")
+        conn.commit()
+        assert purge_media(conn, TODAY) == 1
+
+    assert list((seen_photo / "photos").glob("*")) == []
+
+
+def test_a_bad_file_in_the_batch_leaves_nothing_behind(
+    client, child_login, conn_factory, seen_photo
+):
+    """Каждое вложение переезжало в хранилище ещё до проверки остальных.
+
+    Воспроизведено: корректный файл и неподдерживаемый `.exe` — ответ 400,
+    задач и вложений в базе нет, а первый файл остаётся на шаре. Штатная уборка
+    ходит по строкам и таких файлов не видит.
+    """
+    with conn_factory() as conn:
+        set_retention(conn, media_days=90, keep_originals=True, moment=NOW)
+    child_login()
+
+    refused = client.post(
+        "/child/1/ask",
+        files=[
+            ("files", ("task.jpg", JPEG, "image/jpeg")),
+            ("files", ("virus.exe", b"MZ", "application/octet-stream")),
+        ],
+    )
+
+    assert refused.status_code == 400
+    with conn_factory() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM task").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM attachment").fetchone()[0] == 0
+    assert list((seen_photo / "photos").glob("*")) == [], "файл остался на шаре без строки"
+
+
+def test_too_many_attachments_are_refused_before_any_recognition(
+    client, child_login, seen_photo
+):
+    """Пять файлов — это до полутора минут распознавания каждый.
+
+    Ответ формы обрывался раньше серверной работы, и повтор запускал всё снова.
+    """
+    child_login()
+
+    refused = client.post(
+        "/child/1/ask",
+        files=[("files", (f"p{number}.jpg", JPEG, "image/jpeg")) for number in range(6)],
+    )
+
+    assert refused.status_code == 400
+    assert "не больше 5 файлов" in refused.text
+
+
+def test_export_carries_the_records_its_rows_point_at(client, conn_factory, accounts):
+    """Выгрузка отдавала числовые ссылки в пустоту.
+
+    Главы, темы, учителя и события в файл не попадали вовсе: «выгрузить всё» на
+    деле означало «выгрузить таблицы с колонкой child_id».
+    """
+    from app.profile.store import add_subject, add_teacher, update_subject
+    from app.textbooks.store import add_chapter, add_textbook
+
+    with conn_factory() as conn:
+        teacher = add_teacher(conn, "Пашкова Анна Ивановна")
+        subject = add_subject(conn, 1, "Математика", 2026)
+        update_subject(conn, subject, "Математика", 2026, teacher)
+        add_chapter(conn, add_textbook(conn, subject, "Математика 5"), "Обыкновенные дроби")
+        conn.execute(
+            "INSERT INTO event (child_id, type, payload, created_at)"
+            " VALUES (1, 'login', '{}', ?)",
+            (NOW.isoformat(),),
+        )
+        conn.commit()
+        payload = export_child_data(conn, 1)
+
+    assert [row["title"] for row in payload["главы"]] == ["Обыкновенные дроби"]
+    assert [row["full_name"] for row in payload["учителя"]] == ["Пашкова Анна Ивановна"]
+    assert len(payload["события"]) == 1
+    # Файлы в JSON не влезают, и об этом сказано прямо, а не умолчано.
+    assert "пояснение" in payload["файлы"]

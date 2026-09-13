@@ -21,6 +21,7 @@ from app.schedule.store import (
     period_on,
     week_schedule,
 )
+from app.tutor.homework import list_homework
 from app.tutor.store import due_topics, unread_parent_replies
 from app.textbooks.store import (
     get_current_chapter,
@@ -161,6 +162,49 @@ def book_file(
     )
 
 
+@router.get("/child/{child_id}/chapter/{chapter_id}")
+def chapter_screen(
+    request: Request,
+    child_id: int,
+    chapter_id: int,
+    account: dict = Depends(current_account),
+    conn: sqlite3.Connection = Depends(get_conn),
+):
+    """Глава целиком: текст правила, книга и страница.
+
+    Поиск находил нужную главу, но открыть её было негде: результат был
+    неинтерактивным `<div>` с коротким отрывком, и ребёнку приходилось
+    запоминать название и искать книгу заново. У книги без PDF распознанный
+    текст главы вообще нельзя было прочитать целиком.
+    """
+    child = _visible_child(conn, account, child_id)
+    chapter = conn.execute(
+        "SELECT ch.*, b.title AS book_title, b.id AS book_id, b.file_path,"
+        " s.name AS subject_name"
+        " FROM chapter ch JOIN textbook b ON b.id = ch.textbook_id"
+        " JOIN subject s ON s.id = b.subject_id"
+        " WHERE ch.id = ? AND s.child_id = ?",
+        (chapter_id, child_id),
+    ).fetchone()
+    if chapter is None:
+        # Чужая глава — 404, как и чужая карточка: 403 подтвердил бы, что она есть.
+        raise HTTPException(status_code=404, detail="Такой главы нет.")
+
+    return templates.TemplateResponse(
+        request,
+        "child_chapter.html",
+        {
+            "child": child,
+            "chapter": chapter,
+            "view_classes": view_classes(child),
+            "authenticated": True,
+            "is_parent": account["role"] == "parent",
+            "active_page": "child",
+            **template_globals(),
+        },
+    )
+
+
 @router.get("/child/{child_id}/search")
 def search_screen(
     request: Request,
@@ -284,6 +328,45 @@ def _next_school_day(conn: sqlite3.Connection, child_id: int, today: date) -> di
     }
 
 
+def _plan_for_today(
+    conn: sqlite3.Connection, child_id: int, today: date, ahead: dict
+) -> dict:
+    """Что сделать сегодня — из того, что сервис уже знает.
+
+    Сроки домашки, ближайший учебный день, метки «принести» и темы к повторению
+    лежали по разным экранам, и собрать из них вечер приходилось человеку.
+    План детерминированный: ничего не придумывается, всё выводится из записей, —
+    поэтому он не спорит с самими экранами и не заводит новых обязательств.
+
+    Ручной перестановки пунктов здесь нет намеренно: пунктов три-пять, они
+    упорядочены по сроку, а состояние «отложено» на каждый пункт — это больше
+    механики, чем стоит экран.
+    """
+    horizon = ahead["next_date"] or today
+    steps = []
+    for task in list_homework(conn, child_id, only_open=True):
+        if task["due_date"] > horizon.isoformat():
+            continue
+        steps.append(
+            {
+                "what": f"{task['subject_name']}: {task['text']}",
+                "when": task["due_date"],
+                # Просроченное не исчезает и не прячется: невыполненное вчера —
+                # не «мимо», а первое, что надо сделать.
+                "late": task["due_date"] < today.isoformat(),
+                "link": f"/child/{child_id}/homework",
+            }
+        )
+
+    # Вещи, которые нужно взять, — отдельным списком: это не задание, а сборы.
+    bring = []
+    if ahead["next_date"] is not None:
+        marks = marks_index(conn, child_id, today, ahead["next_date"])
+        for rows in marks.values():
+            bring += [row for row in rows if row["kind"] in ("bring", "test")]
+    return {"steps": steps, "bring": bring}
+
+
 @router.get("/child/{child_id}")
 def child_card(
     request: Request,
@@ -298,6 +381,7 @@ def child_card(
     # называлось каникулами, и при первичной настройке или забытом новом
     # полугодии ребёнок читал «Каникулы» в обычный учебный день.
     today_period = period_on(conn, child_id, today)
+    ahead = _next_school_day(conn, child_id, today)
     # Два списка, а не один с фильтром в шаблоне: раздельный учёт — это то, что
     # видит родитель, и решаться он должен запросом, а не разметкой.
     textbooks = {row["id"]: list_textbooks(conn, row["id"], kind="textbook") for row in subjects}
@@ -329,7 +413,11 @@ def child_card(
             "today_holiday": today_period is not None and today_period["kind"] == "holiday",
             "today_unplanned": today_period is None,
             "holiday_name": today_period["name"] if today_period is not None else None,
-            **_next_school_day(conn, child_id, today),
+            **ahead,
+            # Один список вместо четырёх экранов: срочное задание, вещи на
+            # ближайший учебный день и тема к повторению.
+            "plan": _plan_for_today(conn, child_id, today, ahead),
+            "mark_title": MARK_KINDS.get,
             # Ответ взрослого в разборе, который ребёнок ещё не открывал.
             # Без этой метки ответ, написанный после того как вкладка закрыта,
             # обнаруживался только случайным открытием истории.

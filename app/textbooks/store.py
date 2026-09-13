@@ -367,6 +367,57 @@ def _store_pieces(conn: sqlite3.Connection, textbook_id: int, pieces: list) -> N
             have[(piece.number, title)] = fresh
 
 
+def continue_book(
+    conn: sqlite3.Connection, textbook_id: int, subject_id: int
+) -> int:
+    """Продолжить эту книгу в другом предмете (следующий год). Возвращает новую.
+
+    Исключение из общего правила «книги не копируются»: у изданий на два класса
+    («География. 5—6 классы») та же книга нужна и в следующем году, а завести
+    её заново значит ещё раз ждать распознавание всех страниц. Копируется
+    только эта книга и по явной просьбе родителя — не весь список.
+
+    Файл при этом ОДИН на две записи, физической копии на шаре не делается:
+    двести мегабайт по CIFS в запросном пути — это не то, что делают ради
+    записи в справочнике. Владение решается при удалении: файл стирается
+    только тогда, когда на него не осталось других ссылок (см. `app/deletion.py`).
+    """
+    book = conn.execute(
+        "SELECT b.*, s.child_id FROM textbook b JOIN subject s ON s.id = b.subject_id"
+        " WHERE b.id = ?",
+        (textbook_id,),
+    ).fetchone()
+    if book is None:
+        raise NotFound("Такой книги нет.")
+    target = conn.execute(
+        "SELECT id, child_id, year FROM subject WHERE id = ?", (subject_id,)
+    ).fetchone()
+    if target is None:
+        raise NotFound("Такого предмета нет.")
+    if target["child_id"] != book["child_id"]:
+        raise Invalid("Это предмет другого ученика.")
+    if target["id"] == book["subject_id"]:
+        raise Invalid("Эта книга уже относится к этому предмету.")
+
+    with conn:
+        fresh = conn.execute(
+            "INSERT INTO textbook (subject_id, title, authors, edition, year, kind,"
+            " isbn, file_path, parse_status, page_count, pages_read)"
+            " SELECT ?, title, authors, edition, year, kind, isbn, file_path,"
+            " parse_status, page_count, pages_read FROM textbook WHERE id = ?",
+            (subject_id, textbook_id),
+        ).lastrowid
+        # Главы с текстом переезжают вместе с книгой — ради них всё и делается.
+        # Отметка текущей главы не копируется: новый год начинается с другой.
+        conn.execute(
+            "INSERT INTO chapter (textbook_id, number, title, text, page_from, page_to)"
+            " SELECT ?, number, title, text, page_from, page_to FROM chapter"
+            " WHERE textbook_id = ? ORDER BY id",
+            (fresh, textbook_id),
+        )
+    return int(fresh)
+
+
 def search_chapters(
     conn: sqlite3.Connection, child_id: int, query: str, limit: int = 10
 ) -> list[sqlite3.Row]:

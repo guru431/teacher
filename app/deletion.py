@@ -82,7 +82,12 @@ KINDS: dict[str, Kind] = {
         " WHERE t.child_id = ? AND a.path IS NOT NULL"
         " UNION ALL"
         " SELECT b.file_path FROM textbook b JOIN subject s ON s.id = b.subject_id"
-        " WHERE s.child_id = ? AND b.file_path IS NOT NULL",
+        " WHERE s.child_id = ? AND b.file_path IS NOT NULL"
+        # Книгу, продолженную в следующем году, держат две записи с одним
+        # файлом. Стираем его только тогда, когда ни одна оставшаяся строка на
+        # него не ссылается.
+        " AND NOT EXISTS (SELECT 1 FROM textbook o JOIN subject os ON os.id = o.subject_id"
+        "  WHERE o.file_path = b.file_path AND os.child_id <> s.child_id)",
     ),
     # Учитель — единственный, чьё удаление ничего не уносит: `ON DELETE SET NULL`
     # оставляет предметы на месте, но без учителя. Так и написано.
@@ -110,8 +115,10 @@ KINDS: dict[str, Kind] = {
             ),
             ("уроков в расписании", "SELECT COUNT(*) FROM schedule_slot WHERE subject_id = ?"),
         ),
-        files_sql="SELECT file_path FROM textbook"
-        " WHERE subject_id = ? AND file_path IS NOT NULL",
+        files_sql="SELECT b.file_path FROM textbook b"
+        " WHERE b.subject_id = ? AND b.file_path IS NOT NULL"
+        " AND NOT EXISTS (SELECT 1 FROM textbook o WHERE o.file_path = b.file_path"
+        "  AND o.subject_id <> b.subject_id)",
     ),
     "period": Kind(
         what="период расписания",
@@ -142,7 +149,12 @@ KINDS: dict[str, Kind] = {
         table="textbook",
         title_sql="SELECT title FROM textbook WHERE id = ?",
         dependants=(("глав", "SELECT COUNT(*) FROM chapter WHERE textbook_id = ?"),),
-        files_sql="SELECT file_path FROM textbook WHERE id = ? AND file_path IS NOT NULL",
+        files_sql="SELECT b.file_path FROM textbook b"
+        " WHERE b.id = ? AND b.file_path IS NOT NULL"
+        # Та же книга, продолженная в следующем году, делит файл с этой
+        # записью: стираем его только без оставшихся ссылок.
+        " AND NOT EXISTS (SELECT 1 FROM textbook o WHERE o.file_path = b.file_path"
+        "  AND o.id <> b.id)",
     ),
     # Та же таблица, другое слово: «Удалить учебник?» над рабочей тетрадью
     # родитель читает как ошибку и жмёт «отмена».
@@ -151,7 +163,12 @@ KINDS: dict[str, Kind] = {
         table="textbook",
         title_sql="SELECT title FROM textbook WHERE id = ?",
         dependants=(("глав", "SELECT COUNT(*) FROM chapter WHERE textbook_id = ?"),),
-        files_sql="SELECT file_path FROM textbook WHERE id = ? AND file_path IS NOT NULL",
+        files_sql="SELECT b.file_path FROM textbook b"
+        " WHERE b.id = ? AND b.file_path IS NOT NULL"
+        # Та же книга, продолженная в следующем году, делит файл с этой
+        # записью: стираем его только без оставшихся ссылок.
+        " AND NOT EXISTS (SELECT 1 FROM textbook o WHERE o.file_path = b.file_path"
+        "  AND o.id <> b.id)",
     ),
     "chapter": Kind(
         what="главу",
@@ -353,9 +370,11 @@ def erase_pending(conn: sqlite3.Connection, *, limit: int = 200) -> int:
     успели — задания остаются в очереди, и их подберёт ночная уборка
     (`python -m app.media --purge`) или следующее удаление.
 
-    Имя пробы своё на каждый вызов. С общим именем вторая одновременная уборка
-    молча пропускалась целиком, пока висела первая, — и её файлы не стирались
-    даже при живой шаре.
+    Имя пробы — по первому заданию очереди, а не общее «delete-files». С общим
+    вторая одновременная уборка молча пропускалась целиком, пока висела первая,
+    и её файлы не стирались даже при живой шаре. С именем по заданию блокируется
+    ровно повторный заход на ту же зависшую пачку — чего и хотели, — а список
+    имён не растёт без границы: успешные задания из очереди уходят.
     """
     from app.health import with_deadline
 
@@ -379,7 +398,7 @@ def erase_pending(conn: sqlite3.Connection, *, limit: int = 200) -> int:
                 log.warning("файл удалённой записи не стёрся, останется в очереди")
         return done
 
-    erased = with_deadline(f"delete-files-{id(jobs)}", unlink_all, [])
+    erased = with_deadline(f"delete-files-{jobs[0]['id']}", unlink_all, [])
     with conn:
         if erased:
             marks = ", ".join("?" * len(erased))

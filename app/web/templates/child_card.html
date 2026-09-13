@@ -48,6 +48,66 @@
   <a class="button button-soft button-tiny" href="{{ base }}/child/{{ child['id'] }}/search">Поиск в учебниках</a>
 </nav>
 
+{% if answered %}
+{# Взрослый ответил, пока вкладка была закрыта. Без этой метки ответ
+   обнаруживался только случайным открытием истории разборов. #}
+<section class="section-block" aria-labelledby="answered-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Тебе ответили</p>
+      <h2 id="answered-title">Взрослый ответил</h2>
+    </div>
+  </div>
+  <ul class="session-list">
+    {% for row in answered %}
+    <li>
+      <a class="session-link" href="{{ base }}/session/{{ row['id'] }}">
+        <span class="session-text">{{ row['task_text'][:120] }}</span>
+        <span class="session-meta"><span class="badge-ok">новое</span></span>
+      </a>
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+{% if plan['steps'] or plan['bring'] or due %}
+{# План вечера собирается из того, что уже записано: сроки домашки, метки
+   «принести» и темы к повторению лежали по разным экранам, и складывать их
+   приходилось человеку. Ничего не придумывается — только сводится вместе. #}
+<section class="section-block" aria-labelledby="plan-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">План</p>
+      <h2 id="plan-title">Что сделать сегодня</h2>
+    </div>
+  </div>
+  {% if plan['steps'] %}
+  <ol class="lesson-list">
+    {% for step in plan['steps'] %}
+    <li class="lesson{% if step['late'] %} lesson-cancelled{% endif %}">
+      <span class="lesson-body">
+        <a href="{{ base }}{{ step['link'] }}">{{ step['what'] }}</a>
+        <small>{% if step['late'] %}просрочено, срок был {{ step['when'] }}{% else %}до {{ step['when'] }}{% endif %}</small>
+      </span>
+    </li>
+    {% endfor %}
+  </ol>
+  {% endif %}
+  {% if due %}
+  <p class="muted">Пять минут на повторение: {{ due[0]['topic_name'] }} ({{ due[0]['subject_name'] }}).</p>
+  {% endif %}
+  {% if plan['bring'] %}
+  <p class="card-note"><strong>Взять с собой:</strong>
+    {% for mark in plan['bring'] %}{{ mark['text'] or mark_title(mark['kind']) }}{% if not loop.last %}, {% endif %}{% endfor %}
+  </p>
+  {% endif %}
+  {% if not plan['steps'] and not plan['bring'] and not due %}
+  <p class="muted">На сегодня ничего не записано.</p>
+  {% endif %}
+</section>
+{% endif %}
+
 {# Поиск по учебникам этого ребёнка: «где это объясняется» закрывает FTS5,
    без эмбеддингов и без обращения к модели. #}
 <section class="section-block" aria-labelledby="search-title">
@@ -145,6 +205,12 @@
       <strong>{{ row['topic_name'] }}</strong>
       <small>{{ row['subject_name'] }}</small>
       {% if row['level'] == 'shaky' %}<span class="badge-soft">шатко</span>{% endif %}
+      {# Список сроков без действия повторением не был: запустить задание по
+         просроченной теме было нечем, `make_quiz` умел только текущую главу. #}
+      <form class="inline-form" method="post"
+            action="{{ base }}/child/{{ child['id'] }}/repeat/{{ row['topic_id'] }}">
+        <button class="button button-soft button-tiny" type="submit">Повторить</button>
+      </form>
     </li>
     {% endfor %}
   </ul>

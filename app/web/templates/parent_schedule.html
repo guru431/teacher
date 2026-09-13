@@ -195,6 +195,37 @@
         <a class="link-quiet" href="{{ base }}/parent/delete/period/{{ row['id'] }}">Удалить период</a>
       </form>
     </details>
+
+    {# Новая четверть обычно отличается от прошлой парой уроков, а вбивать
+       приходилось всю сетку. Править старый период вместо этого нельзя: он
+       держит историю и уже заведённые отмены. #}
+    <details class="setup-card">
+      <summary>
+        <span class="setup-number">⧉</span>
+        <span><strong>Создать следующий на основе этого</strong><small>Копируется только сетка, без отмен и контрольных</small></span>
+        <span class="summary-arrow" aria-hidden="true">⌄</span>
+      </summary>
+      <form class="compact-form" method="post" action="{{ base }}/parent/schedule/periods/copy">
+        <input type="hidden" name="period_id" value="{{ row['id'] }}">
+        <label class="field">
+          <span class="field-label">Название</span>
+          <input name="name" maxlength="100" placeholder="Вторая четверть" required>
+        </label>
+        <label class="field field-small">
+          <span class="field-label">С</span>
+          <input name="date_from" type="date" required>
+        </label>
+        <label class="field field-small">
+          <span class="field-label">По</span>
+          <input name="date_to" type="date" required>
+        </label>
+        <label class="field field-small">
+          <span class="field-label">Нечётная неделя с <small>необязательно</small></span>
+          <input name="parity_anchor_date" type="date">
+        </label>
+        <button class="button button-soft" type="submit">Создать копию</button>
+      </form>
+    </details>
   </article>
   {% endfor %}
 

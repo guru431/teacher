@@ -14,7 +14,12 @@ from app.backup import DEFAULT_KEEP_DAYS
 from app.books.search import attach_from_url, find, look_at
 from app.clock import now, today as local_today
 from app.config import get_settings
-from app.deletion import delete_record, describe_deletion, last_parent_account
+from app.deletion import (
+    delete_record,
+    describe_deletion,
+    last_parent_account,
+    pending_erasures,
+)
 from app.errors import Invalid, NotFound
 from app.health import BACKUP_MAX_AGE_HOURS, backup_state, readiness_problems
 from app.profile.store import (
@@ -39,6 +44,7 @@ from app.schedule.store import (
     add_period,
     add_slot,
     cancel_lesson,
+    copy_period,
     list_overrides,
     list_periods,
     list_slots,
@@ -51,6 +57,7 @@ from app.textbooks.store import (
     add_textbook,
     attach_file,
     clear_current_chapter,
+    continue_book,
     import_outline,
     list_chapters,
     list_textbooks,
@@ -206,6 +213,8 @@ def pupil_setup(
         {
             "child": child,
             "subjects": subjects,
+            # Куда можно продолжить книгу: любой другой предмет этого ученика.
+            "other_subjects": [entry["row"] for entry in subjects],
             "teachers": list(
                 conn.execute("SELECT id, full_name FROM teacher ORDER BY full_name")
             ),
@@ -726,6 +735,10 @@ def system_screen(request: Request, conn: sqlite3.Connection = Depends(get_conn)
             # Порог один и тот же для экрана и для /ready: иначе «Система»
             # показывала бы зелёное там, где монитор уже отдаёт 503.
             "backup_max_age_hours": BACKUP_MAX_AGE_HOURS,
+            # Файлы, которые не удалось стереть вместе с записью. Показывать
+            # безусловный успех удаления, когда файл остался на шаре, — значит
+            # обещать родителю то, чего не произошло.
+            "pending_erasures": pending_erasures(conn),
             "authenticated": True,
             "is_parent": True,
             "active_page": "parent",
@@ -867,6 +880,23 @@ def attach_book_by_url(
     return _back_to_pupil(child_id)
 
 
+@router.post("/textbooks/{textbook_id}/continue")
+def continue_textbook(
+    textbook_id: int,
+    subject_id: int = Form(...),
+    child_id: int | None = Form(None),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    """Продолжить книгу в предмете следующего года — вместе с распознанным текстом.
+
+    Исключение из правила «книги не копируются», и только по явной просьбе:
+    издание на два класса («География. 5—6 классы») нужно и в следующем году, а
+    заводить его заново значит ещё раз ждать распознавание всех страниц.
+    """
+    continue_book(conn, textbook_id, subject_id)
+    return _back_to_pupil(child_id)
+
+
 @router.post("/textbooks/{textbook_id}/outline")
 def add_outline(
     textbook_id: int,
@@ -986,6 +1016,20 @@ def edit_period(
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
     update_period(conn, period_id, name, date_from, date_to, parity_anchor_date or None, kind)
+    return _back_to_schedule()
+
+
+@router.post("/schedule/periods/copy")
+def clone_period(
+    period_id: int = Form(...),
+    name: str = Form(...),
+    date_from: str = Form(...),
+    date_to: str = Form(...),
+    parity_anchor_date: str | None = Form(None),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    """Следующая четверть на основе этой: сетка копируется, даты свои."""
+    copy_period(conn, period_id, name, date_from, date_to, parity_anchor_date or None)
     return _back_to_schedule()
 
 
