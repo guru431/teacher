@@ -36,7 +36,9 @@ def test_uploads_are_staged_next_to_the_database_not_on_the_share():
     Писать его по CIFS только затем, чтобы через мгновение удалить, — две
     сетевые операции впустую в запросном пути ребёнка.
     """
-    source = inspect.getsource(routes_tutor._read_upload)
-
-    assert "db_path.parent" in source
-    assert "files_root" in source and "keep_original" in source
+    assert "db_path.parent" in inspect.getsource(routes_tutor._read_upload)
+    # На шару оригинал переезжает отдельным шагом и только после того, как
+    # задача заведена: до этого весь пакет лежит в staging на локальном диске,
+    # и ошибка на втором файле не оставляет первый на шаре без строки.
+    settling = inspect.getsource(routes_tutor._Piece.settle)
+    assert "files_root" in settling and "keep_original" in settling

@@ -10,16 +10,25 @@
   </div>
 
   {% if candidates %}
-  {# Файл добыть не удалось: на этих сайтах он за регистрацией. Найденное всё
-     равно показывается — выбросить его значило бы выбросить уже сделанную
-     работу и заставить родителя искать то же самое руками. #}
-  <p class="muted">Сам файл скачать не вышло — он за регистрацией. Вот что нашлось:
-     откройте страницу, скачайте файл и приложите его формой в карточке, либо
-     вставьте прямую ссылку на PDF.</p>
+  {# Сам сервис прикладывает книгу только при совпавшем ISBN: по названию
+     вёрстку не отличить, а в чужой вёрстке «упражнение 12» — другая задача.
+     Найденное показывается целиком — выбросить его значило бы выбросить уже
+     сделанную работу и заставить родителя искать то же самое руками. #}
+  <p class="muted">{{ why }} Откройте страницу, проверьте издание — и приложите
+     файл кнопкой или прямой ссылкой на PDF.</p>
   <ul class="books-list">
     {% for candidate in candidates %}
     <li>
-      <a href="{{ candidate.url }}" target="_blank" rel="noopener noreferrer">{{ candidate.title }}</a>
+      <a href="{{ candidate.row.url }}" target="_blank" rel="noopener noreferrer">{{ candidate.row.title }}</a>
+      {% if candidate.file_url %}
+      <form class="inline-form" method="post" action="{{ base }}/parent/books/{{ book['id'] }}/attach-url">
+        <input type="hidden" name="child_id" value="{{ child_id or '' }}">
+        <input type="hidden" name="url" value="{{ candidate.file_url }}">
+        <button class="button" type="submit">Это она — приложить</button>
+      </form>
+      {% else %}
+      <span class="muted">файл за регистрацией</span>
+      {% endif %}
     </li>
     {% endfor %}
   </ul>

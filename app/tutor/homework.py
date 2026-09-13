@@ -11,10 +11,21 @@ from datetime import date, datetime
 from app.errors import Invalid, NotFound
 from app.llm import LLMUnavailable, ask
 from app.tutor import numbers
-from app.tutor.store import UNREADABLE, _parse_items, ensure_topic, update_mastery
+from app.tutor.store import (
+    UNREADABLE,
+    _parse_items,
+    ensure_topic,
+    own_subject,
+    update_mastery,
+)
 from app.validation import TITLE_MAX, clean_date, clean_multiline_text
 
 HOMEWORK_TEXT_MAX = 2000
+HOMEWORK_STATES = ("open", "done", "cancelled")
+# Столько текста главы уходит в запрос теста. Целая глава распознанного
+# учебника — это десятки тысяч знаков, и локальная модель на 12B столько не
+# держит; берётся начало главы, и это прямо сказано на экране.
+CHAPTER_EXCERPT_MAX = 3000
 
 
 def add_homework(
@@ -25,6 +36,10 @@ def add_homework(
     text: str,
     moment: datetime,
 ) -> int:
+    # Предмет проверяется на принадлежность ребёнку: внешний ключ подтверждает
+    # только существование, и подставленный в форму чужой `subject_id` выводил
+    # название чужого предмета на собственный экран домашки.
+    own_subject(conn, child_id, subject_id)
     cursor = conn.execute(
         "INSERT INTO homework (child_id, subject_id, due_date, text, created_at)"
         " VALUES (?, ?, ?, ?, ?)",
@@ -38,6 +53,33 @@ def add_homework(
     )
     conn.commit()
     return int(cursor.lastrowid)
+
+
+def update_homework(
+    conn: sqlite3.Connection,
+    homework_id: int,
+    child_id: int,
+    due_date: str | date,
+    text: str,
+) -> None:
+    """Поправить срок и текст задания.
+
+    Опечатку в сроке и «учитель перенёс на среду» нечем было исправить штатной
+    формой: задание заводилось один раз и жило как есть. История при этом не
+    теряется — связанный разбор остаётся на месте, меняются только срок и текст.
+    """
+    updated = conn.execute(
+        "UPDATE homework SET due_date = ?, text = ? WHERE id = ? AND child_id = ?",
+        (
+            clean_date(due_date, field="Срок"),
+            clean_multiline_text(text, field="Задание", max_length=HOMEWORK_TEXT_MAX),
+            homework_id,
+            child_id,
+        ),
+    )
+    conn.commit()
+    if updated.rowcount != 1:
+        raise NotFound("Такого задания нет.")
 
 
 def list_homework(
@@ -56,7 +98,12 @@ def list_homework(
 def set_homework_status(
     conn: sqlite3.Connection, homework_id: int, child_id: int, status: str
 ) -> None:
-    if status not in ("open", "done"):
+    """Состояние задания. `cancelled` — учитель снял его, а не ребёнок сделал.
+
+    Отменённое нельзя было выразить ничем, кроме «выполнено»: список оставался
+    честным только ценой неправды о том, что ребёнок это сделал.
+    """
+    if status not in HOMEWORK_STATES:
         raise Invalid("Неизвестное состояние задания.")
     updated = conn.execute(
         "UPDATE homework SET status = ? WHERE id = ? AND child_id = ?",
@@ -80,68 +127,105 @@ def link_homework_to_task(
         raise NotFound("Такого задания нет.")
 
 
+def current_chapters(conn: sqlite3.Connection, subject_id: int) -> list[sqlite3.Row]:
+    """Отмеченные текущими главы предмета — по одной на книгу."""
+    return list(
+        conn.execute(
+            "SELECT ch.id, ch.title, ch.text, b.title AS book_title"
+            " FROM chapter ch JOIN textbook b ON b.id = ch.textbook_id"
+            " WHERE b.subject_id = ? AND ch.is_current = 1 ORDER BY ch.id",
+            (subject_id,),
+        )
+    )
+
+
 def make_quiz(
     conn: sqlite3.Connection,
     child_id: int,
     subject_id: int,
     moment: datetime,
     *,
+    chapter_id: int | None = None,
+    pick_current: bool = True,
     count: int = 5,
 ) -> int:
-    """Тест по темам, которые проходят сейчас, а не по программе вообще.
+    """Тест по ОДНОЙ главе, а не по строке из склеенных названий.
 
-    Темы берутся из отмеченной главы учебника: спрашивать пятиклассника о том,
-    что будет в мае, бессмысленно, а «вообще по предмету» — это викторина, а не
-    проверка понимания.
+    Глава берётся отмеченная текущей или названная явно — так повторяется и
+    просроченная тема, а не только то, что проходят на этой неделе.
+
+    Две вещи, которых здесь не было и из-за которых тест «по главе» ею не был.
+    Первое: в запрос уходили только НАЗВАНИЯ глав, а содержание учебника — нет,
+    поэтому вопросы составлялись по знанию модели о теме вообще. Второе: при
+    двух книгах названия склеивались в одну строку, а всем вопросам
+    приписывалась `chapters[0]` — ответы по второй главе двигали мастерство
+    первой, и «Где буксует» показывала не ту тему.
     """
-    chapters = list(
-        conn.execute(
-            "SELECT ch.id, ch.title FROM chapter ch JOIN textbook b ON b.id = ch.textbook_id"
-            " WHERE b.subject_id = ? AND ch.is_current = 1",
-            (subject_id,),
+    subject = own_subject(conn, child_id, subject_id)
+    chapters = current_chapters(conn, subject_id)
+    if chapter_id is not None:
+        chosen = conn.execute(
+            "SELECT ch.id, ch.title, ch.text FROM chapter ch"
+            " JOIN textbook b ON b.id = ch.textbook_id"
+            " WHERE ch.id = ? AND b.subject_id = ?",
+            (chapter_id, subject_id),
+        ).fetchone()
+        if chosen is None:
+            raise NotFound("Такой главы нет.")
+    elif not pick_current:
+        # Повторение темы, у которой главы нет вовсе («Общие задачи»):
+        # спрашивать по предмету — единственное, что здесь осмысленно.
+        chosen = None
+    elif len(chapters) > 1:
+        raise Invalid(
+            "У этого предмета отмечено несколько текущих глав — выберите, по"
+            " какой из них составить тест."
         )
-    )
-    subject = conn.execute(
-        "SELECT name FROM subject WHERE id = ? AND child_id = ?", (subject_id, child_id)
-    ).fetchone()
-    if subject is None:
-        raise NotFound("Такого предмета нет.")
+    else:
+        chosen = chapters[0] if chapters else None
 
     grade = conn.execute("SELECT grade FROM child WHERE id = ?", (child_id,)).fetchone()["grade"]
-    topics = ", ".join(row["title"] for row in chapters) or subject["name"]
+    topic = chosen["title"] if chosen is not None else subject["name"]
     prompt = (
-        f"Составь {count} коротких вопросов для проверки понимания по теме «{topics}»"
+        f"Составь {count} коротких вопросов для проверки понимания по теме «{topic}»"
         f" для ученика {grade} класса, предмет «{subject['name']}».\n"
         "Вопросы должны требовать одного короткого ответа — числа или слова.\n"
         'Ответь ТОЛЬКО массивом JSON вида [{"statement": "...", "answer": "..."}].'
     )
+    excerpt = (chosen["text"] or "").strip() if chosen is not None else ""
+    if excerpt:
+        prompt += (
+            "\n\nСпрашивай по этому тексту главы учебника, а не по теме вообще:\n"
+            f"{excerpt[:CHAPTER_EXCERPT_MAX]}"
+        )
     try:
         reply = ask(conn, "quiz", [{"role": "user", "content": prompt}], max_tokens=900)
     except LLMUnavailable as error:
         raise Invalid("Помощник сейчас не отвечает — тест не составлен.") from error
 
-    items = _parse_items(reply.text)[:count]
+    items = _parse_items(reply.text, max_statement=HOMEWORK_TEXT_MAX)[:count]
     if not items:
         raise Invalid("Не получилось составить тест. Попробуйте ещё раз.")
 
-    # Тема вопросов — та же отмеченная глава, из которой они и составлены:
-    # иначе результат теста некуда записать, и «Где буксует» оставалась пустой.
-    topic_id = ensure_topic(conn, subject_id, chapters[0]["id"] if chapters else None)
+    # Тема вопросов — та самая глава, по тексту которой они составлены: иначе
+    # результат теста некуда записать, и «Где буксует» оставалась пустой.
+    topic_id = ensure_topic(conn, subject_id, chosen["id"] if chosen is not None else None)
     with conn:
         quiz_id = conn.execute(
-            "INSERT INTO quiz (child_id, subject_id, created_at) VALUES (?, ?, ?)",
-            (child_id, subject_id, moment.isoformat()),
+            "INSERT INTO quiz (child_id, subject_id, chapter_id, created_at)"
+            " VALUES (?, ?, ?, ?)",
+            (
+                child_id,
+                subject_id,
+                chosen["id"] if chosen is not None else None,
+                moment.isoformat(),
+            ),
         ).lastrowid
         for item in items:
             conn.execute(
                 "INSERT INTO quiz_item (quiz_id, topic_id, statement, answer)"
                 " VALUES (?, ?, ?, ?)",
-                (
-                    quiz_id,
-                    topic_id,
-                    item["statement"][:HOMEWORK_TEXT_MAX],
-                    str(item.get("answer", ""))[:TITLE_MAX],
-                ),
+                (quiz_id, topic_id, item["statement"], item["answer"][:TITLE_MAX]),
             )
     return int(quiz_id)
 
@@ -155,7 +239,18 @@ def quiz_items(conn: sqlite3.Connection, quiz_id: int) -> list[sqlite3.Row]:
 def answer_quiz_item(
     conn: sqlite3.Connection, item_id: int, child_id: int, given: str, today: date
 ) -> bool:
-    """Ответ на вопрос теста. Результат идёт в мастерство темы, если она есть."""
+    """Ответ на вопрос теста. Записывается один раз, мастерство — тоже один раз.
+
+    Форма исчезает после ответа, но POST к тому же вопросу сервер принимал
+    сколько угодно раз и каждый раз двигал мастерство: четыре одинаковых
+    верных ответа давали серию 4 и откладывали повторение на месяц. Хуже
+    другое — после ошибки экран показывает эталон, и его можно было отправить
+    ещё раз, заменив неверный результат верным. Повтор запроса после сетевого
+    сбоя делал то же самое молча.
+
+    Поэтому результат фиксируется условным `UPDATE`: меняется только
+    неотвеченный вопрос, а повтор возвращает прежний результат без начисления.
+    """
     item = conn.execute(
         "SELECT qi.*, q.child_id FROM quiz_item qi JOIN quiz q ON q.id = qi.quiz_id"
         " WHERE qi.id = ?",
@@ -163,15 +258,26 @@ def answer_quiz_item(
     ).fetchone()
     if item is None or item["child_id"] != child_id:
         raise NotFound("Такого вопроса нет.")
+    if item["answered_at"] is not None:
+        return bool(item["correct"])
 
     correct = numbers.same_answer(given, item["answer"])
     if correct is None:
         raise Invalid(UNREADABLE)
-    conn.execute(
-        "UPDATE quiz_item SET given = ?, correct = ? WHERE id = ?",
-        (given.strip()[:TITLE_MAX], int(correct), item_id),
+    recorded = conn.execute(
+        "UPDATE quiz_item SET given = ?, correct = ?, answered_at = ?"
+        " WHERE id = ? AND answered_at IS NULL",
+        (given.strip()[:TITLE_MAX], int(correct), today.isoformat(), item_id),
     )
     conn.commit()
+    if recorded.rowcount != 1:
+        # Кто-то успел ответить между чтением и записью: результат уже есть, и
+        # второй раз он не начисляется.
+        return bool(
+            conn.execute(
+                "SELECT correct FROM quiz_item WHERE id = ?", (item_id,)
+            ).fetchone()["correct"]
+        )
     if item["topic_id"] is not None:
         update_mastery(conn, child_id, item["topic_id"], correct=correct, today=today)
     return correct

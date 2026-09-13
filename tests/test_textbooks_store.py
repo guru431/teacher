@@ -5,6 +5,7 @@ import pytest
 
 from app.db import connect, migrate
 from app.profile.store import add_child, add_subject
+from tests.conftest import PDF_BYTES
 from app.textbooks.store import (
     add_chapter,
     add_textbook,
@@ -124,7 +125,7 @@ def test_scanned_textbook_is_recognised_page_by_page(
         book = add_textbook(conn, subject, "Математика 5")
         import_outline(conn, book, [("27", "Сравнение дробей")])
         scan = tmp_path / "scan.pdf"
-        scan.write_bytes(b"%PDF-1.4")
+        scan.write_bytes(PDF_BYTES)
         conn.execute("UPDATE textbook SET file_path = ? WHERE id = ?", (str(scan), book))
         conn.commit()
 
@@ -228,7 +229,7 @@ def test_reattaching_a_file_does_not_leave_the_old_one_on_the_share(conn, subjec
 
     book = add_textbook(conn, subject_id, "Математика 5 класс")
     source = tmp_path / "book.pdf"
-    source.write_bytes(b"%PDF-1.4")
+    source.write_bytes(PDF_BYTES)
     root = tmp_path / "files"
 
     first = attach_file(conn, book, source, root, datetime(2026, 9, 1, 10, 0, tzinfo=UTC))

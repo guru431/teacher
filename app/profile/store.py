@@ -290,12 +290,48 @@ def update_subject(
         raise NotFound("Такого предмета нет.")
 
 
-def list_subjects(conn: sqlite3.Connection, child_id: int) -> list[sqlite3.Row]:
+def active_year(conn: sqlite3.Connection, child_id: int) -> int | None:
+    """Учебный год, по которому ребёнок учится сейчас. None — предметов нет.
+
+    Самый поздний год среди его предметов, а не год по часам: семья может не
+    нажать «начать учебный год» до октября, и тогда календарь объявил бы
+    активным год, которого в базе нет вовсе, — списки стали бы пустыми.
+    """
+    row = conn.execute(
+        "SELECT MAX(year) AS year FROM subject WHERE child_id = ?", (child_id,)
+    ).fetchone()
+    return row["year"] if row and row["year"] is not None else None
+
+
+def list_subjects(
+    conn: sqlite3.Connection, child_id: int, *, all_years: bool = False
+) -> list[sqlite3.Row]:
+    """Предметы ребёнка. По умолчанию — только текущего учебного года.
+
+    Переход на новый год заводит новые строки, а прошлогодние остаются: так и
+    задумано, история никуда не девается. Но выбирались они все и без года в
+    подписи — после перехода 2026→2027 в каждой форме стояли две «Математики»,
+    неразличимые на вид, каждая со своими книгами и своей текущей главой.
+
+    `all_years=True` — выгрузке, удалению и поиску год безразличен.
+    """
+    if all_years:
+        return list(
+            conn.execute(
+                "SELECT s.*, t.full_name AS teacher_name"
+                " FROM subject s LEFT JOIN teacher t ON t.id = s.teacher_id"
+                " WHERE s.child_id = ? ORDER BY s.year DESC, s.name",
+                (child_id,),
+            )
+        )
+    year = active_year(conn, child_id)
+    if year is None:
+        return []
     return list(
         conn.execute(
             "SELECT s.*, t.full_name AS teacher_name"
             " FROM subject s LEFT JOIN teacher t ON t.id = s.teacher_id"
-            " WHERE s.child_id = ? ORDER BY s.name",
-            (child_id,),
+            " WHERE s.child_id = ? AND s.year = ? ORDER BY s.name",
+            (child_id, year),
         )
     )

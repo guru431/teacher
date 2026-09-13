@@ -61,7 +61,7 @@ def migrate(
             Path(conn.execute("PRAGMA database_list").fetchone()["file"]),
             backup_dir,
             now(),
-            name=f"before-{pending[0].name}.db",
+            label=f"before-{pending[0].stem}",
         )
 
     fresh: list[str] = []

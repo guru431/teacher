@@ -348,24 +348,34 @@ def purge_media(conn: sqlite3.Connection, today: date) -> int:
     без задачи — нет. `secure_delete` перезаписывает страницы в базе, но не в
     журнале, поэтому после массового удаления вызывается checkpoint и `VACUUM`
     (см. чек-лист в docs/data-lifecycle.md).
+
+    Срок действует на ВСЕ оригиналы, включая сохранённые. Прежде уборка брала
+    только `original_kept = 0`, то есть ровно то, что и так удалялось сразу
+    после распознавания: при выключенном сохранении оригинал стирался тут же, а
+    при включённом лежал вечно — обещанные родителю 90 дней не участвовали в
+    новом пути загрузки вовсе. «Сохранить оригинал» означает «оставить после
+    распознавания», а не «хранить бессрочно».
     """
     edge = (today - timedelta(days=retention_of(conn).media_days)).isoformat()
     rows = list(
         conn.execute(
             "SELECT id, image_path FROM task"
-            " WHERE image_path IS NOT NULL AND original_kept = 0 AND created_at < ?",
+            " WHERE image_path IS NOT NULL AND created_at < ?",
             (edge,),
         )
     )
     for row in rows:
         Path(row["image_path"]).unlink(missing_ok=True)
-        conn.execute("UPDATE task SET image_path = NULL WHERE id = ?", (row["id"],))
+        conn.execute(
+            "UPDATE task SET image_path = NULL, original_kept = 0 WHERE id = ?",
+            (row["id"],),
+        )
 
     # Вложения живут по тому же сроку: текст остаётся, файл уходит.
     kept = list(
         conn.execute(
             "SELECT a.id, a.path FROM attachment a JOIN task t ON t.id = a.task_id"
-            " WHERE a.path IS NOT NULL AND t.original_kept = 0 AND a.created_at < ?",
+            " WHERE a.path IS NOT NULL AND a.created_at < ?",
             (edge,),
         )
     )
@@ -422,16 +432,45 @@ def forget_child_media(conn: sqlite3.Connection, child_id: int) -> int:
 
 
 def export_child_data(conn: sqlite3.Connection, child_id: int) -> dict:
-    """Всё, что хранится о ребёнке, одним файлом — право родителя из документа."""
-    def rows(query: str) -> list[dict]:
-        return [dict(row) for row in conn.execute(query, (child_id,))]
+    """Все текстовые данные о ребёнке одним файлом — право родителя из документа.
+
+    Именно текстовые: сами файлы (снимки, PDF учебников) в JSON не влезают и
+    заменены путями — так и написано на экране и в ключе `файлы`. Отдельно
+    файл книги родитель забирает ссылкой с её экрана.
+
+    Справочники, на которые ссылаются выгруженные строки, идут вместе с ними:
+    главы, темы и учителя. Без них половина файла была числовыми ссылками в
+    пустоту — `chapter_id` у задачи, `topic_id` у мастерства, `teacher_id` у
+    предмета, — и «выгрузить всё» на деле означало «выгрузить то, что лежит в
+    таблицах с колонкой child_id».
+    """
+    def rows(query: str, *extra: int) -> list[dict]:
+        return [dict(row) for row in conn.execute(query, (child_id, *extra))]
 
     child = conn.execute("SELECT * FROM child WHERE id = ?", (child_id,)).fetchone()
     return {
         "ребёнок": dict(child) if child else None,
         "предметы": rows("SELECT * FROM subject WHERE child_id = ?"),
+        "учителя": rows(
+            "SELECT DISTINCT t.* FROM teacher t"
+            " LEFT JOIN subject s ON s.teacher_id = t.id"
+            " LEFT JOIN schedule_slot sl ON sl.teacher_id = t.id"
+            " LEFT JOIN schedule_period p ON p.id = sl.period_id"
+            " WHERE s.child_id = ? OR p.child_id = ?",
+            child_id,
+        ),
         "учебники": rows(
             "SELECT b.* FROM textbook b JOIN subject s ON s.id = b.subject_id"
+            " WHERE s.child_id = ?"
+        ),
+        # Главы — это и оглавление книги, и распознанный текст: на них
+        # ссылаются и задачи, и темы, и тесты.
+        "главы": rows(
+            "SELECT ch.* FROM chapter ch JOIN textbook b ON b.id = ch.textbook_id"
+            " JOIN subject s ON s.id = b.subject_id WHERE s.child_id = ?"
+        ),
+        "темы": rows(
+            "SELECT t.* FROM topic t JOIN subject s ON s.id = t.subject_id"
             " WHERE s.child_id = ?"
         ),
         "задачи": rows("SELECT * FROM task WHERE child_id = ?"),
@@ -465,6 +504,28 @@ def export_child_data(conn: sqlite3.Connection, child_id: int) -> dict:
         ),
         "замены_в_расписании": rows("SELECT * FROM schedule_override WHERE child_id = ?"),
         "метки_на_уроках": rows("SELECT * FROM lesson_mark WHERE child_id = ?"),
+        "события": rows("SELECT * FROM event WHERE child_id = ?"),
         # Пароль в выгрузку не идёт: это не данные о ребёнке, а ключ от них.
         "вход": rows("SELECT id, login, role, created_at FROM account WHERE child_id = ?"),
+        "файлы": {
+            "пояснение": (
+                "Сами снимки, записи и PDF учебников в этот файл не входят — в"
+                " JSON они не помещаются. Здесь их пути на сервере; книгу можно"
+                " скачать с её экрана, а снимки удаляются по сроку хранения."
+            ),
+            "пути": [
+                row["path"]
+                for row in conn.execute(
+                    "SELECT a.path AS path FROM attachment a JOIN task t ON t.id = a.task_id"
+                    " WHERE t.child_id = ? AND a.path IS NOT NULL"
+                    " UNION ALL"
+                    " SELECT image_path FROM task"
+                    " WHERE child_id = ? AND image_path IS NOT NULL"
+                    " UNION ALL"
+                    " SELECT b.file_path FROM textbook b JOIN subject s ON s.id = b.subject_id"
+                    " WHERE s.child_id = ? AND b.file_path IS NOT NULL",
+                    (child_id, child_id, child_id),
+                )
+            ],
+        },
     }

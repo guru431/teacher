@@ -127,31 +127,65 @@ def test_quiz_without_a_model_is_a_readable_error(school, monkeypatch):
         make_quiz(school["conn"], 1, school["subject"], NOW)
 
 
+def _worked_on(conn, child_id, days):
+    """Учебное действие ребёнка в каждый из этих дней — реплика в разборе."""
+    task = add_task(conn, child_id, "Задача", NOW)
+    session = conn.execute(
+        "INSERT INTO session (child_id, task_id, started_at) VALUES (?, ?, ?)",
+        (child_id, task, f"{days[0]}T09:00:00"),
+    ).lastrowid
+    for day in days:
+        conn.execute(
+            "INSERT INTO message (session_id, role, content, created_at)"
+            " VALUES (?, 'child', 'Мой ответ: 15', ?)",
+            (session, f"{day}T10:00:00"),
+        )
+    conn.commit()
+    return task
+
+
 def test_streak_survives_a_day_that_has_not_started_yet(school):
     """Сегодняшнее утро без занятий не обнуляет вчерашнюю серию."""
     conn = school["conn"]
-    task = add_task(conn, 1, "Задача", NOW)
-    for day in ("2026-09-04", "2026-09-05"):
-        conn.execute(
-            "INSERT INTO session (child_id, task_id, started_at) VALUES (1, ?, ?)",
-            (task, f"{day}T10:00:00"),
-        )
-    conn.commit()
+    _worked_on(conn, 1, ("2026-09-04", "2026-09-05"))
 
     assert streak_of(conn, 1, TODAY) == 2, "серия считается от вчера, если сегодня ещё не занимались"
 
 
 def test_streak_breaks_on_a_skipped_day(school):
     conn = school["conn"]
-    task = add_task(conn, 1, "Задача", NOW)
-    for day in ("2026-09-01", "2026-09-05"):
-        conn.execute(
-            "INSERT INTO session (child_id, task_id, started_at) VALUES (1, ?, ?)",
-            (task, f"{day}T10:00:00"),
-        )
-    conn.commit()
+    _worked_on(conn, 1, ("2026-09-01", "2026-09-05"))
 
     assert streak_of(conn, 1, TODAY) == 1
+
+
+def test_streak_counts_learning_not_opened_screens(school):
+    """День активности — это учебное действие, а не открытый пустой разбор.
+
+    Счёт по датам НАЧАЛА разборов врал в обе стороны: открыл экран и закрыл —
+    день засчитан; провёл вечер за тестами — не засчитан ни одного.
+    """
+    conn = school["conn"]
+    task = add_task(conn, 1, "Задача", NOW)
+    conn.execute(
+        "INSERT INTO session (child_id, task_id, started_at)"
+        " VALUES (1, ?, '2026-09-05T10:00:00')",
+        (task,),
+    )
+    conn.commit()
+    assert streak_of(conn, 1, TODAY) == 0, "пустой открытый разбор — не занятие"
+
+    quiz = conn.execute(
+        "INSERT INTO quiz (child_id, subject_id, created_at) VALUES (1, ?, ?)",
+        (school["subject"], NOW.isoformat()),
+    ).lastrowid
+    conn.execute(
+        "INSERT INTO quiz_item (quiz_id, statement, answer, given, correct, answered_at)"
+        " VALUES (?, '2+2', '4', '4', 1, '2026-09-05')",
+        (quiz,),
+    )
+    conn.commit()
+    assert streak_of(conn, 1, TODAY) == 1, "вечер за тестами — учебный день"
 
 
 def test_family_goal_counts_everyone_not_one_child(school, conn_factory):
@@ -163,13 +197,35 @@ def test_family_goal_counts_everyone_not_one_child(school, conn_factory):
     for child in (1, other):
         task = add_task(conn, child, "Задача", NOW)
         conn.execute(
-            "INSERT INTO session (child_id, task_id, started_at, outcome)"
-            " VALUES (?, ?, '2026-09-06T10:00:00', 'solved')",
+            "INSERT INTO session (child_id, task_id, started_at, ended_at, outcome,"
+            " outcome_source) VALUES (?, ?, '2026-09-06T10:00:00', '2026-09-06T10:30:00',"
+            " 'solved', 'checked')",
             (child, task),
         )
     conn.commit()
 
     assert standing(conn, 1, TODAY).family_done == 2
+
+
+def test_self_reported_solving_is_counted_apart_from_checked(school):
+    """«Я решил сам» — полезное действие, но не измеренный результат.
+
+    Прежде самоотчёт и проверенный ответ писались одним `outcome = 'solved'`,
+    и родитель видел их одной цифрой «решено самим».
+    """
+    conn = school["conn"]
+    for source in ("checked", "self_report"):
+        task = add_task(conn, 1, "Задача", NOW)
+        conn.execute(
+            "INSERT INTO session (child_id, task_id, started_at, ended_at, outcome,"
+            " outcome_source) VALUES (1, ?, '2026-09-06T10:00:00', '2026-09-06T10:30:00',"
+            " 'solved', ?)",
+            (task, source),
+        )
+    conn.commit()
+
+    result = standing(conn, 1, TODAY)
+    assert (result.solved, result.self_reported) == (1, 1)
 
 
 def test_homework_screen_shows_tasks_and_streak(client, child_login, school):

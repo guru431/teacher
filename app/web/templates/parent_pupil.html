@@ -35,7 +35,10 @@
     <header class="subject-card-header">
       <span class="subject-icon" aria-hidden="true">{{ subject['name'][:1] }}</span>
       <div>
-        <p>{{ subject['teacher_name'] or 'учитель не указан' }} · {{ subject['year'] }}/{{ (subject['year'] + 1) % 100 }}</p>
+        {# Прошлогодний предмет остаётся видимым здесь и только здесь: в
+           рабочих списках его нет, иначе после перехода на новый год в каждой
+           форме стоят две «Математики», неразличимые на вид. #}
+        <p>{{ subject['teacher_name'] or 'учитель не указан' }} · {{ subject['year'] }}/{{ (subject['year'] + 1) % 100 }}{% if entry['past'] %} · прошлый год{% endif %}</p>
         <h3>{{ subject['name'] }}</h3>
       </div>
     </header>

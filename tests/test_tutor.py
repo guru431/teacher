@@ -196,8 +196,10 @@ def test_mistake_moves_the_topic_closer_but_does_not_reset_it(client, conn_facto
         ).fetchone()[0]
         conn.commit()
 
-        for _ in range(3):
-            update_mastery(conn, 1, topic, correct=True, today=TODAY)
+        # Дни разные: серия измеряет воспроизведение через день и через
+        # неделю, а не три верных ответа за один вечер.
+        for shift in range(3):
+            update_mastery(conn, 1, topic, correct=True, today=TODAY - timedelta(days=shift))
         assert conn.execute("SELECT level FROM mastery").fetchone()[0] == "known"
 
         update_mastery(conn, 1, topic, correct=False, today=TODAY)
@@ -205,6 +207,29 @@ def test_mistake_moves_the_topic_closer_but_does_not_reset_it(client, conn_facto
 
     assert row["streak"] == 2, "серия откатилась на шаг, а не в ноль"
     assert row["level"] == "shaky"
+
+
+def test_a_streak_grows_once_a_day_not_once_an_answer(client, conn_factory, accounts):
+    """Пять верных ответов за вечер — это один успешный день, а не пять.
+
+    Иначе одна серия заданий сразу отодвигала тему на месяц: «интервальное
+    повторение» переставало измерять воспроизведение через день и через неделю.
+    """
+    from app.profile.store import add_subject
+
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Математика", 2026)
+        topic = conn.execute(
+            "INSERT INTO topic (subject_id, name) VALUES (?, 'Дроби') RETURNING id", (subject,)
+        ).fetchone()[0]
+        conn.commit()
+
+        for _ in range(5):
+            update_mastery(conn, 1, topic, correct=True, today=TODAY)
+        row = conn.execute("SELECT streak, due_date FROM mastery").fetchone()
+
+    assert row["streak"] == 1
+    assert row["due_date"] == (TODAY + timedelta(days=3)).isoformat()
 
 
 def test_due_topics_are_the_ones_to_repeat_today(client, conn_factory, accounts):
@@ -295,14 +320,39 @@ def test_task_without_a_reference_says_so_instead_of_staying_silent(
 
 
 def test_guessing_is_stopped_after_a_few_tries(lesson):
-    """Сверка мгновенная и бесплатная — без границы ответ подбирается перебором."""
+    """Сверка мгновенная и бесплатная — без границы ответ подбирается перебором.
+
+    Проверяется именно отказ сверять, а не формулировка реплики: прежний
+    счётчик только менял текст, а восьмой ответ сверялся как первый — верный
+    ответ после перебора засчитывался, и разбор объявлялся решённым.
+    """
     conn, session = lesson["conn"], lesson["session"]
 
     for attempt in range(ANSWER_ATTEMPTS_MAX):
-        check_answer(conn, session, 1, str(attempt), NOW)
-    last = history(conn, session)[-1]
+        assert check_answer(conn, session, 1, str(attempt), NOW) is False
 
-    assert "не угадывать" in last["content"]
+    # Эталон этой задачи — «15», и он больше не засчитывается.
+    assert check_answer(conn, session, 1, "15", NOW) is None
+    assert conn.execute(
+        "SELECT outcome FROM session WHERE id = ?", (session,)
+    ).fetchone()["outcome"] is None
+    assert "сверять я их больше не буду" in history(conn, session)[-1]["content"]
+
+
+def test_telling_how_you_counted_opens_the_check_again(lesson, spy):
+    """Рассказ о ходе решения — путь продолжения после исчерпанного перебора.
+
+    Без него единственным выходом из разбора оставалась бы кнопка «я застрял»:
+    ребёнок, который действительно решил задачу с шестой попытки, не мог этого
+    показать ничем.
+    """
+    conn, session = lesson["conn"], lesson["session"]
+    for attempt in range(ANSWER_ATTEMPTS_MAX):
+        check_answer(conn, session, 1, str(attempt), NOW)
+
+    hint(conn, session, 1, NOW, child_note="Я делил столбиком и потерял ноль")
+
+    assert check_answer(conn, session, 1, "15", NOW) is True
 
 
 def test_a_solved_task_puts_its_topic_into_mastery(client, conn_factory, accounts):

@@ -21,7 +21,7 @@ from app.schedule.store import (
     period_on,
     week_schedule,
 )
-from app.tutor.store import due_topics
+from app.tutor.store import due_topics, unread_parent_replies
 from app.textbooks.store import (
     get_current_chapter,
     list_chapters,
@@ -235,7 +235,12 @@ def child_schedule(
         {
             "child": child,
             "days": days,
-            "marks_on": lambda day, slot_id: marks.get((day.isoformat(), slot_id), []),
+            # Метка ищется по дню, к которому урок привязан в сетке: у
+            # перенесённого это исходная дата, иначе контрольная пропадала с
+            # экрана ровно в тот день, когда её пишут.
+            "marks_on": lambda lesson, day: marks.get(
+                (lesson.origin_date or day.isoformat(), lesson.slot_id), []
+            ),
             "mark_title": MARK_KINDS.get,
             "monday": monday,
             "previous_week": (monday - timedelta(days=7)).isoformat(),
@@ -289,6 +294,10 @@ def child_card(
     child = _visible_child(conn, account, child_id)
     today = local_today()
     subjects = list_subjects(conn, child_id)
+    # Отсутствие периода доказывает только отсутствие данных. Прежде оно прямо
+    # называлось каникулами, и при первичной настройке или забытом новом
+    # полугодии ребёнок читал «Каникулы» в обычный учебный день.
+    today_period = period_on(conn, child_id, today)
     # Два списка, а не один с фильтром в шаблоне: раздельный учёт — это то, что
     # видит родитель, и решаться он должен запросом, а не разметкой.
     textbooks = {row["id"]: list_textbooks(conn, row["id"], kind="textbook") for row in subjects}
@@ -317,8 +326,14 @@ def child_card(
             # утром и вечером. Отменённое здесь не показывается: это ответ на
             # вопрос «что брать с собой», а не летопись изменений.
             "today_lessons": day_schedule(conn, child_id, today, with_cancelled=False),
-            "today_holiday": period_on(conn, child_id, today) is None,
+            "today_holiday": today_period is not None and today_period["kind"] == "holiday",
+            "today_unplanned": today_period is None,
+            "holiday_name": today_period["name"] if today_period is not None else None,
             **_next_school_day(conn, child_id, today),
+            # Ответ взрослого в разборе, который ребёнок ещё не открывал.
+            # Без этой метки ответ, написанный после того как вкладка закрыта,
+            # обнаруживался только случайным открытием истории.
+            "answered": unread_parent_replies(conn, child_id),
             # Пятиминутное повторение: темы, которые пора освежить. Пусто —
             # блока нет вовсе: обещать «здесь появятся темы» на экране ребёнка
             # незачем, это забота родителя.

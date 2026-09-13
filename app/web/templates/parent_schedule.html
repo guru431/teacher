@@ -53,6 +53,15 @@
         <span class="field-label">Нечётная неделя с <small>необязательно</small></span>
         <input name="parity_anchor_date" type="date">
       </label>
+      {# Каникулы заводятся периодом, а не отсутствием периода: иначе «уроков
+         нет, потому что каникулы» неотличимо от незаполненного расписания. #}
+      <label class="field field-small">
+        <span class="field-label">Что это</span>
+        <select name="kind">
+          <option value="study">Учебный период</option>
+          <option value="holiday">Каникулы</option>
+        </select>
+      </label>
       <button class="button button-primary" type="submit">Добавить период</button>
     </form>
   </details>
@@ -63,7 +72,7 @@
     <header class="subject-card-header">
       <span class="subject-icon" aria-hidden="true">▦</span>
       <div>
-        <p>{% if period['current'] %}Действует сейчас{% else %}Период{% endif %}</p>
+        <p>{% if row['kind'] == 'holiday' %}Каникулы{% elif period['current'] %}Действует сейчас{% else %}Период{% endif %}</p>
         <h3>{{ row['name'] }} <small>{{ row['date_from'] }} — {{ row['date_to'] }}</small></h3>
       </div>
     </header>
@@ -174,6 +183,13 @@
         <label class="field field-small">
           <span class="field-label">Нечётная неделя с</span>
           <input name="parity_anchor_date" type="date" value="{{ row['parity_anchor_date'] }}">
+        </label>
+        <label class="field field-small">
+          <span class="field-label">Что это</span>
+          <select name="kind">
+            <option value="study"{% if row['kind'] != 'holiday' %} selected{% endif %}>Учебный период</option>
+            <option value="holiday"{% if row['kind'] == 'holiday' %} selected{% endif %}>Каникулы</option>
+          </select>
         </label>
         <button class="button button-soft" type="submit">Сохранить</button>
         <a class="link-quiet" href="{{ base }}/parent/delete/period/{{ row['id'] }}">Удалить период</a>

@@ -60,7 +60,13 @@ def render_page(pdf: Path, number: int, workdir: Path) -> Path:
     return made[0]
 
 
-def read_page(conn, image: Path) -> str:
+def read_page(conn, image: Path) -> str | None:
+    """Текст страницы. `None` — модель не ответила (это НЕ пустая страница).
+
+    Разница существенная: пустая строка означала и «на странице нет текста», и
+    «Ollama лежит», поэтому полностью провалившееся распознавание выглядело как
+    книга из пустых страниц — и объявлялось готовым.
+    """
     encoded = base64.b64encode(image.read_bytes()).decode()
     try:
         reply = ask(
@@ -74,13 +80,14 @@ def read_page(conn, image: Path) -> str:
     except LLMUnavailable:
         # Одна не прочитанная страница не должна ронять весь учебник: текст
         # соседних глав всё равно полезен.
-        return ""
+        return None
     return reply.text.strip()
 
 
 def recognise(conn, textbook_id: int, *, first: int = 1, last: int | None = None) -> int:
     """Распознать учебник и разложить по главам. Возвращает число глав."""
     from app.textbooks.pdf import split_into_chapters
+    from app.textbooks.store import _store_pieces
 
     book = conn.execute(
         "SELECT title, file_path FROM textbook WHERE id = ?", (textbook_id,)
@@ -107,7 +114,12 @@ def recognise(conn, textbook_id: int, *, first: int = 1, last: int | None = None
     # ctrl-c, перезагрузка. Прежде статус так и оставался `pending` навсегда, и
     # родитель неделями видел «разбираем». Теперь падение переводит книгу в
     # `failed`: неудача видна сразу и её можно повторить.
+    #
+    # `except BaseException` ловит ctrl-c и SystemExit, но не жёсткое убийство
+    # процесса и не перезагрузку: после них книга остаётся в `pending`, и это
+    # брошенное задание видно по статусу — вместе с `pages_read`.
     pages: list[str] = [""] * (first - 1)
+    read = 0
     try:
         with tempfile.TemporaryDirectory(prefix="ocr-") as tmp:
             workdir = Path(tmp)
@@ -115,39 +127,46 @@ def recognise(conn, textbook_id: int, *, first: int = 1, last: int | None = None
                 image = render_page(pdf, number, workdir)
                 text = read_page(conn, image)
                 image.unlink(missing_ok=True)
-                pages.append(text)
+                if text is not None:
+                    read += 1
+                pages.append(text or "")
                 if number % 10 == 0 or number == last:
                     print(f"  страница {number}/{last}", flush=True)
 
         pieces = split_into_chapters(pages, require_text_layer=False)
     except BaseException:
         conn.execute(
-            "UPDATE textbook SET parse_status = 'failed' WHERE id = ?", (textbook_id,)
+            "UPDATE textbook SET parse_status = 'failed', pages_read = ? WHERE id = ?",
+            (read, textbook_id),
         )
         conn.commit()
         raise
-    have = {row["title"]: row["id"] for row in conn.execute(
-        "SELECT id, title FROM chapter WHERE textbook_id = ?", (textbook_id,)
-    )}
-    with conn:
-        for piece in pieces:
-            if piece.title in have:
-                # Глава заведена из оглавления — дополняем её текстом, а не
-                # плодим двойник.
-                conn.execute(
-                    "UPDATE chapter SET text = ?, page_from = ?, page_to = ? WHERE id = ?",
-                    (piece.text, piece.page_from, piece.page_to, have[piece.title]),
-                )
-                continue
-            conn.execute(
-                "INSERT INTO chapter (textbook_id, number, title, text, page_from, page_to)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
-                (textbook_id, piece.number, piece.title[:200], piece.text,
-                 piece.page_from, piece.page_to),
-            )
+
+    # Ноль прочитанных страниц — это отказ, а не готовая книга. Прежде
+    # `read_page` превращал недоступную модель в пустую строку, `recognise`
+    # успешных страниц не считал и ставил `done` безусловно: полностью
+    # провалившееся распознавание заводило пустую главу «Весь учебник» и
+    # объявляло учебник разобранным.
+    if not read:
         conn.execute(
-            "UPDATE textbook SET parse_status = 'done' WHERE id = ?", (textbook_id,)
+            "UPDATE textbook SET parse_status = 'failed', pages_read = 0 WHERE id = ?",
+            (textbook_id,),
         )
+        conn.commit()
+        raise Invalid(
+            "Ни одной страницы распознать не удалось — проверьте, отвечает ли"
+            " модель на storage-host, и повторите."
+        )
+
+    _store_pieces(conn, textbook_id, pieces)
+    # Частичный результат называется частичным: прочитан диапазон, а не книга.
+    whole = read == total
+    conn.execute(
+        "UPDATE textbook SET parse_status = ?, pages_read = ? WHERE id = ?",
+        ("done" if whole else "partial", read, textbook_id),
+    )
+    conn.commit()
+    print(f"страниц прочитано: {read} из {total}")
     return len(pieces)
 
 

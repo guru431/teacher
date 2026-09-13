@@ -241,11 +241,21 @@ def attach_file(
     лежит на шаре (`TEACHER_FILES_ROOT`), а не в базе: PDF учебника — десятки
     мегабайт, и SQLite для этого не место.
     """
+    from app.textbooks.pdf import NotAPdf, verify_pdf
+
     book = conn.execute(
         "SELECT file_path FROM textbook WHERE id = ?", (textbook_id,)
     ).fetchone()
     if book is None:
         raise NotFound("Такого учебника нет.")
+
+    # Файл проверяется в staging, ДО того как он заменит прежний. Иначе
+    # повреждённый PDF уносил с собой работающую книгу: путь менялся, старый
+    # файл стирался, а разбор падал уже после этого.
+    try:
+        verify_pdf(source)
+    except NotAPdf as error:
+        raise Invalid(f"Этот файл приложить нельзя: {error}.") from None
 
     target_dir = files_root / "textbooks"
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -294,36 +304,67 @@ def parse_file(conn: sqlite3.Connection, textbook_id: int) -> int:
         conn.commit()
         raise Invalid(
             "В этом файле нет текстового слоя — это скан страниц. Разобрать его"
-            " можно будет распознаванием, когда оно появится."
+            " можно распознаванием: `python -m app.textbooks.ocr --textbook N`."
+        ) from None
+    except Exception as error:
+        # Структурная ошибка разборщика — это состояние файла, а не сервиса:
+        # наружу уходит 400 с честным статусом, а не пятисотка.
+        conn.execute(
+            "UPDATE textbook SET parse_status = 'failed' WHERE id = ?", (textbook_id,)
+        )
+        conn.commit()
+        raise Invalid(
+            f"Файл не разбирается ({type(error).__name__}) — похоже, он повреждён."
         ) from None
 
-    have = {row["title"]: row["id"] for row in list_chapters(conn, textbook_id)}
+    _store_pieces(conn, textbook_id, pieces)
+    conn.execute(
+        "UPDATE textbook SET parse_status = 'done', page_count = ?, pages_read = ?"
+        " WHERE id = ?",
+        (len(pages), len(pages), textbook_id),
+    )
+    conn.commit()
+    return len(pieces)
+
+
+def _store_pieces(conn: sqlite3.Connection, textbook_id: int, pieces: list) -> None:
+    """Разложить разобранные куски по главам книги.
+
+    Главы сверяются по паре «номер и название», как и ввоз оглавления. По
+    одному названию «Повторение» после первой главы и после десятой считались
+    одной главой: первая оставалась без текста, вторая получала оба фрагмента
+    подряд и сохраняла только последний.
+    """
+    have = {
+        (row["number"], row["title"]): row["id"]
+        for row in list_chapters(conn, textbook_id)
+    }
     with conn:
         for piece in pieces:
-            if piece.title in have:
+            title = piece.title[:TITLE_MAX]
+            found = have.get((piece.number, title))
+            if found is not None:
                 # Глава уже заведена руками — дополняем её текстом, а не плодим двойник.
                 conn.execute(
                     "UPDATE chapter SET text = ?, page_from = ?, page_to = ? WHERE id = ?",
-                    (piece.text, piece.page_from, piece.page_to, have[piece.title]),
+                    (piece.text, piece.page_from, piece.page_to, found),
                 )
                 continue
-            conn.execute(
+            fresh = conn.execute(
                 "INSERT INTO chapter (textbook_id, number, title, text, page_from, page_to)"
                 " VALUES (?, ?, ?, ?, ?, ?)",
                 (
                     textbook_id,
                     piece.number,
-                    piece.title[:TITLE_MAX],
+                    title,
                     piece.text,
                     piece.page_from,
                     piece.page_to,
                 ),
-            )
-        conn.execute(
-            "UPDATE textbook SET parse_status = 'done', page_count = ? WHERE id = ?",
-            (len(pages), textbook_id),
-        )
-    return len(pieces)
+            ).lastrowid
+            # Совпадающие и номером, и названием куски — это одна глава,
+            # распознанная дважды: второй дополняет первую, а не плодит двойник.
+            have[(piece.number, title)] = fresh
 
 
 def search_chapters(

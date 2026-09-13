@@ -7,15 +7,22 @@
     <h1>{{ child['name'] }}: что происходит</h1>
     <p>Что спрашивал, где буксует и сколько раз страж не дал выдать готовый ответ.</p>
   </div>
+  {# «Решено с проверкой» и «отмечено самим» — разные вещи, и раньше они
+     складывались в одну цифру «решено самим»: самоотчёт выдавался за
+     измеренный результат. #}
   <div class="parent-stats" aria-label="Сводка">
     <div><strong>{{ totals['sessions'] or 0 }}</strong><span>разборов</span></div>
-    <div><strong>{{ totals['solved'] or 0 }}</strong><span>решено самим</span></div>
+    <div><strong>{{ totals['solved'] or 0 }}</strong><span>решено с проверкой</span></div>
+    <div><strong>{{ totals['told'] or 0 }}</strong><span>отмечено самим</span></div>
     <div><strong>{{ totals['confusions'] or 0 }}</strong><span>«непонятно»</span></div>
   </div>
 </section>
 
-{# Обещание «помощник не выдаёт ответ» — не теорема, а измеряемое свойство.
-   Родитель должен видеть цифру, а не верить на слово. #}
+{# Что здесь измеряется — доля СРАБОТАВШИХ блокировок на сгенерированных
+   подсказках. Не «доля утечек»: убранная подсказка — это либо предотвращённая
+   утечка, либо ложное срабатывание, а пропущенный ответ система не видит вовсе
+   и измерить не может. Так и подписано — иначе цифра обещает больше, чем
+   значит. #}
 <section class="section-block" aria-labelledby="guard-title">
   <div class="section-heading">
     <div>
@@ -24,10 +31,19 @@
     </div>
   </div>
   <div class="parent-stats">
-    <div><strong>{{ guard['replies'] or 0 }}</strong><span>подсказок</span></div>
-    <div><strong>{{ guard['redacted'] or 0 }}</strong><span>убрано стражем</span></div>
-    <div><strong>{{ guard['errors'] or 0 }}</strong><span>модель молчала</span></div>
+    <div><strong>{{ guard['generated'] or 0 }}</strong><span>подсказок от модели</span></div>
+    <div>
+      <strong>{% if guard['generated'] %}{{ '%.1f'|format(100 * (guard['redacted'] or 0) / guard['generated']) }}%{% else %}—{% endif %}</strong>
+      <span>из них убрано стражем ({{ guard['redacted'] or 0 }})</span>
+    </div>
+    <div><strong>{{ guard['errors'] or 0 }}</strong><span>модель не ответила</span></div>
   </div>
+  <p class="muted">
+    Страж сверяет реплику модели с эталонным ответом и убирает похожую на готовое
+    решение. Это доля сработавших блокировок, а не доля утечек: сколько ответов
+    прошло мимо стража, сервис не знает — это видно только человеку, читающему
+    разбор.
+  </p>
   {# Расход считается по всей таблице `llm_usage`: у вызова модели нет ребёнка,
      и разложить его по детям нечем. Так и подписано — раньше эта же цифра
      стояла на странице одного ребёнка как будто про него. #}
@@ -87,7 +103,8 @@
       <a class="session-link" href="{{ base }}/session/{{ row['id'] }}">
         <span class="session-text">{{ row['task_text'][:140] }}</span>
         <span class="session-meta">
-          {% if row['outcome'] == 'solved' %}<span class="badge-ok">решено</span>
+          {% if row['outcome'] == 'solved' and row['outcome_source'] == 'checked' %}<span class="badge-ok">решено, проверено</span>
+          {% elif row['outcome'] == 'solved' %}<span class="badge-ok">отметил сам</span>
           {% elif row['outcome'] == 'gave_up' %}<span class="badge-soft">застрял</span>
           {% else %}<span class="badge-soft">в работе</span>{% endif %}
           <small>{{ plural(row['turns'], 'реплика', 'реплики', 'реплик') }}{% if row['redacted'] %}, стражем убрано {{ row['redacted'] }}{% endif %}</small>

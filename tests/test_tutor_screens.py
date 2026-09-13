@@ -113,7 +113,14 @@ def test_search_does_not_reach_another_childs_books(client, conn_factory, parent
     assert "Букварь" not in page.text
 
 
-def test_parent_dashboard_shows_guard_share(client, parent_login, child_login, conn_factory):
+def test_parent_dashboard_names_what_it_measures(client, parent_login, child_login, conn_factory):
+    """Экран показывает долю сработавших блокировок, а не «долю утечек».
+
+    Разница не в словах: пропущенный ответ система не видит вовсе, и называть
+    долю блокировок долей утечек — значит обещать измерение, которого нет.
+    В знаменателе только реплики модели: шаблонные ответы проверки стража не
+    проходят и раньше разбавляли его, занижая долю.
+    """
     child_login()
     client.post("/child/1/ask", data={"text": "Найди 3/4 от 20"}, follow_redirects=False)
 
@@ -122,7 +129,8 @@ def test_parent_dashboard_shows_guard_share(client, parent_login, child_login, c
 
     assert page.status_code == 200
     assert "Страж и модель" in page.text
-    assert "подсказок" in page.text
+    assert "подсказок от модели" in page.text
+    assert "доля сработавших блокировок, а не доля утечек" in page.text
 
 
 def test_dashboard_is_closed_to_the_child(client, child_login):

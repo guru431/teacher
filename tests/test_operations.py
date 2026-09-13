@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from app.backup import BackupBroken, backup_database, verify_backup
+from app.backup import BackupBroken, backup_database, stamp_of, verify_backup
 from app.db import connect, migrate
 from app.health import readiness_problems
 from app.profile.store import add_child
@@ -323,8 +323,13 @@ def test_migration_makes_a_copy_before_touching_a_filled_database(tmp_path):
     # именно копия, сделанная до первой применяемой.
     expected = sorted(path.name for path in MIGRATIONS.glob("*.sql"))[1:]
     assert fresh == expected
-    saved = tmp_path / "backups" / f"before-{expected[0]}.db"
-    assert verify_backup(saved) == 1
+    # Имя страховочной копии начинается с обычной метки времени, и хвост
+    # объясняет человеку, что это: без метки такая копия не попадала ни под
+    # один глоб уборки и хранила удалённое бессрочно.
+    made = list((tmp_path / "backups").glob(f"teacher-*-before-{expected[0][:-4]}.db"))
+    assert len(made) == 1
+    assert verify_backup(made[0]) == 1
+    assert stamp_of(made[0]) is not None, "уборка по сроку видит эту копию"
 
 
 def test_migration_normalises_logins_written_before_it(tmp_path):

@@ -10,8 +10,9 @@ from datetime import UTC, datetime
 import pytest
 
 NOW = datetime(2026, 9, 7, 12, 0, tzinfo=UTC)
-# Достаточно валидный PDF: читалка его только отдаёт, не разбирая.
-PDF = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n" + b"\x00" * 512
+# Настоящий PDF, а не первые байты: приложенный файл открывается разборщиком
+# ДО того, как заменит прежний, и подделка через эту проверку не проходит.
+from tests.conftest import PDF_BYTES as PDF
 
 
 @pytest.fixture

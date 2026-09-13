@@ -37,9 +37,18 @@ def test_the_streak_does_not_break_on_a_late_night_session(client, conn_factory,
 
     with conn_factory() as conn:
         task = add_task(conn, 1, "Задача", datetime(2026, 9, 6, 15, 0, tzinfo=UTC))
-        # Воскресенье, 18:00 по Москве.
-        start_session(conn, 1, task, datetime(2026, 9, 6, 15, 0, tzinfo=UTC))
-        # Понедельник, 00:30 по Москве — в UTC это ещё воскресенье.
-        start_session(conn, 1, task, datetime(2026, 9, 6, 21, 30, tzinfo=UTC))
+        session = start_session(conn, 1, task, datetime(2026, 9, 6, 15, 0, tzinfo=UTC))
+        for moment in (
+            # Воскресенье, 18:00 по Москве.
+            datetime(2026, 9, 6, 15, 0, tzinfo=UTC),
+            # Понедельник, 00:30 по Москве — в UTC это ещё воскресенье.
+            datetime(2026, 9, 6, 21, 30, tzinfo=UTC),
+        ):
+            conn.execute(
+                "INSERT INTO message (session_id, role, content, created_at)"
+                " VALUES (?, 'child', 'Мой ответ: 15', ?)",
+                (session, moment.isoformat()),
+            )
+        conn.commit()
 
         assert streak_of(conn, 1, date(2026, 9, 7)) == 2

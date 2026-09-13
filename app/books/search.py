@@ -160,6 +160,38 @@ def direct_file_on(page_url: str) -> str | None:
     return files[0] if files else None
 
 
+@dataclass(frozen=True)
+class Look:
+    """Что видно на странице кандидата: файл и подтверждение издания."""
+
+    file_url: str | None
+    isbn_matches: bool
+
+
+def look_at(page_url: str, isbn: str | None) -> Look:
+    """Открыть страницу кандидата: есть ли файл и та ли это книга.
+
+    Совпадение названия изданием не является. У одного учебника бывает
+    несколько вёрсток с разной нумерацией задач, и различает их только ISBN —
+    поэтому сам он и заведён отдельным полем. Заголовок «Математика. 5 класс»
+    одинаков у всех, размер и подпись `%PDF` про редакцию не говорят ничего.
+    """
+    page = _fetch_text(page_url)
+    files = direct_files(page)
+    return Look(
+        file_url=files[0] if files else None,
+        isbn_matches=bool(isbn) and _mentions_isbn(page, isbn),
+    )
+
+
+def _mentions_isbn(page: str, isbn: str) -> bool:
+    """ISBN со страницы, как бы он там ни был расставлен дефисами."""
+    wanted = re.sub(r"[^0-9Xx]", "", isbn or "").upper()
+    if len(wanted) not in (10, 13):
+        return False
+    return wanted in re.sub(r"[^0-9Xx]", "", page).upper()
+
+
 def is_public_url(url: str) -> bool:
     """Ссылка ведёт наружу, а не внутрь дома.
 

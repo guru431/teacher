@@ -176,17 +176,32 @@ KINDS: dict[str, Kind] = {
         " WHERE s.id = ?",
         dependants=(
             ("реплик", "SELECT COUNT(*) FROM message WHERE session_id = ?"),
+            # Снимки считаются только те, что действительно уйдут: задачу может
+            # держать другой разбор или домашка, и тогда её вложения остаются.
+            # Экран, обещавший удалить их безусловно, обещал не то.
             (
                 "снимков и записей",
                 "SELECT COUNT(*) FROM attachment a JOIN session s ON s.task_id = a.task_id"
+                " WHERE s.id = ?"
+                " AND (SELECT COUNT(*) FROM session o WHERE o.task_id = s.task_id) = 1"
+                " AND NOT EXISTS (SELECT 1 FROM homework h WHERE h.task_id = s.task_id)",
+            ),
+            # Что останется и почему: условие задачи переживает удаление
+            # разбора, если его держит второй разбор или домашка.
+            (
+                "других разборов этой задачи останется",
+                "SELECT COUNT(*) FROM session o JOIN session s ON s.task_id = o.task_id"
+                " WHERE s.id = ? AND o.id <> s.id",
+            ),
+            (
+                "домашних заданий ссылаются на эту задачу",
+                "SELECT COUNT(*) FROM homework h JOIN session s ON s.task_id = h.task_id"
                 " WHERE s.id = ?",
             ),
         ),
-        files_sql="SELECT a.path FROM attachment a JOIN session s ON s.task_id = a.task_id"
-        " WHERE s.id = ? AND a.path IS NOT NULL"
-        " UNION ALL"
-        " SELECT t.image_path FROM task t JOIN session s ON s.task_id = t.id"
-        " WHERE s.id = ? AND t.image_path IS NOT NULL",
+        # `files_sql` у разбора нет намеренно: снимок и распознанный документ
+        # принадлежат ЗАДАЧЕ, а её могут держать второй разбор или домашка.
+        # Файлы уходят только вместе с самой задачей — см. `_files_of`.
     ),
 }
 
@@ -226,14 +241,20 @@ def delete_record(conn: sqlite3.Connection, kind: str, record_id: int) -> None:
     командой на сервере.
     """
     described = _kind(kind)
-    # Пути собираются ДО удаления: после `DELETE` строк, из которых их можно
-    # прочитать, уже нет, и файл остался бы на шаре навсегда, ни на что не
-    # ссылаясь. Сами файлы стираются после успешной транзакции — удалённый
-    # файл при откате не вернуть, а строку вернуть можно.
-    doomed = _files_of(conn, described, record_id)
-    orphan_task = _task_left_alone(conn, record_id) if kind == "session" else None
 
     with conn:
+        # `BEGIN IMMEDIATE` — не украшение: `with conn` открывает транзакцию
+        # только на первой записи, поэтому оба одновременных удаления успевали
+        # прочитать «второй родитель ещё есть» до первого DELETE, и семья
+        # оставалась без единого родительского входа. Блокировка берётся ДО
+        # чтения и держится до фиксации.
+        conn.execute("BEGIN IMMEDIATE")
+        # Пути собираются ДО удаления: после `DELETE` строк, из которых их
+        # можно прочитать, уже нет, и файл остался бы на шаре навсегда, ни на
+        # что не ссылаясь. Сами файлы стираются после успешной транзакции —
+        # удалённый файл при откате не вернуть, а строку вернуть можно.
+        orphan_task = _task_left_alone(conn, record_id) if kind == "session" else None
+        doomed = _files_of(conn, described, record_id, orphan_task=orphan_task)
         if kind == "account":
             # Вход ученика — часть самого ученика, а не отдельная запись рядом с
             # ним: заводятся они вместе, и удалить вход отдельно значило бы
@@ -257,15 +278,60 @@ def delete_record(conn: sqlite3.Connection, kind: str, record_id: int) -> None:
         # каскад уносит её вложения и похожие задания.
         if orphan_task is not None:
             conn.execute("DELETE FROM task WHERE id = ?", (orphan_task,))
+        # Задание на стирание пишется в ТОЙ ЖЕ транзакции, что удаляет данные:
+        # файлы стираются после неё, и `OSError` (нет прав, отвалилась шара)
+        # прежде только уходил в журнал — строк, из которых путь можно узнать
+        # снова, уже не было, и файл оставался на шаре навсегда.
+        _remember_to_erase(conn, doomed)
 
-    _erase(doomed)
+    erase_pending(conn)
 
 
-def _files_of(conn: sqlite3.Connection, described: Kind, record_id: int) -> list[str]:
+def _files_of(
+    conn: sqlite3.Connection,
+    described: Kind,
+    record_id: int,
+    *,
+    orphan_task: int | None = None,
+) -> list[str]:
+    """Файлы, уходящие вместе с записью. Чужие файлы остаются на месте.
+
+    У разбора файлов нет собственных: снимок и распознанный документ висят на
+    ЗАДАЧЕ, а её могут держать второй разбор или домашка. Прежде `_files_of`
+    собирал их безусловно: удаление одного из двух разборов одной задачи стирало
+    снимок, а второй разбор и вложение со старым путём оставались.
+    """
+    if described.table == "session":
+        if orphan_task is None:
+            return []
+        return [
+            row[0]
+            for row in conn.execute(
+                "SELECT path FROM attachment WHERE task_id = ? AND path IS NOT NULL"
+                " UNION ALL"
+                " SELECT image_path FROM task WHERE id = ? AND image_path IS NOT NULL",
+                (orphan_task, orphan_task),
+            )
+            if row[0]
+        ]
     if described.files_sql is None:
         return []
     params = (record_id,) * described.files_sql.count("?")
     return [row[0] for row in conn.execute(described.files_sql, params) if row[0]]
+
+
+def _remember_to_erase(conn: sqlite3.Connection, paths: list[str]) -> None:
+    for path in paths:
+        conn.execute(
+            "INSERT OR IGNORE INTO pending_file_delete (path, created_at)"
+            " VALUES (?, datetime('now'))",
+            (path,),
+        )
+
+
+def pending_erasures(conn: sqlite3.Connection) -> int:
+    """Сколько файлов ждут повторной попытки стирания. Для экрана «Система»."""
+    return conn.execute("SELECT COUNT(*) FROM pending_file_delete").fetchone()[0]
 
 
 def _task_left_alone(conn: sqlite3.Connection, session_id: int) -> int | None:
@@ -279,32 +345,54 @@ def _task_left_alone(conn: sqlite3.Connection, session_id: int) -> int | None:
     return int(row["id"]) if row is not None else None
 
 
-def _erase(paths: list[str]) -> None:
-    """Стереть файлы удалённых записей. Шара — через ограничение ожидания.
+def erase_pending(conn: sqlite3.Connection, *, limit: int = 200) -> int:
+    """Стереть файлы из очереди. Возвращает число стёртых. Шара — с дедлайном.
 
     Файлы лежат на CIFS, а это запросный путь: недоступная шара висит
     бесконечно, и родитель, нажавший «удалить», ждал бы вместе с ней. Не
-    успели — строки всё равно удалены, а файлы подберёт следующая уборка.
-    """
-    if not paths:
-        return
+    успели — задания остаются в очереди, и их подберёт ночная уборка
+    (`python -m app.media --purge`) или следующее удаление.
 
+    Имя пробы своё на каждый вызов. С общим именем вторая одновременная уборка
+    молча пропускалась целиком, пока висела первая, — и её файлы не стирались
+    даже при живой шаре.
+    """
     from app.health import with_deadline
 
-    def unlink_all() -> int:
-        gone = 0
-        for path in paths:
-            # Каждый файл отдельно: один недоступный (права, полпути на мёртвой
-            # шаре) не должен оставить нетронутыми все следующие — а строк, из
-            # которых их можно найти снова, больше нет.
-            try:
-                Path(path).unlink(missing_ok=True)
-                gone += 1
-            except OSError:
-                log.warning("файл удалённой записи не стёрся")
-        return gone
+    jobs = list(
+        conn.execute(
+            "SELECT id, path FROM pending_file_delete ORDER BY id LIMIT ?", (limit,)
+        )
+    )
+    if not jobs:
+        return 0
 
-    with_deadline("delete-files", unlink_all, 0)
+    def unlink_all() -> list[int]:
+        done: list[int] = []
+        for job in jobs:
+            # Каждый файл отдельно: один недоступный (права, полпути на мёртвой
+            # шаре) не должен оставить нетронутыми все следующие.
+            try:
+                Path(job["path"]).unlink(missing_ok=True)
+                done.append(job["id"])
+            except OSError:
+                log.warning("файл удалённой записи не стёрся, останется в очереди")
+        return done
+
+    erased = with_deadline(f"delete-files-{id(jobs)}", unlink_all, [])
+    with conn:
+        if erased:
+            marks = ", ".join("?" * len(erased))
+            conn.execute(f"DELETE FROM pending_file_delete WHERE id IN ({marks})", erased)
+        left = [job["id"] for job in jobs if job["id"] not in set(erased)]
+        if left:
+            marks = ", ".join("?" * len(left))
+            conn.execute(
+                f"UPDATE pending_file_delete SET attempts = attempts + 1,"
+                f" last_try_at = datetime('now') WHERE id IN ({marks})",
+                left,
+            )
+    return len(erased)
 
 
 def _is_child_account(conn: sqlite3.Connection, account_id: int) -> bool:

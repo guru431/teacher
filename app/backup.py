@@ -57,10 +57,23 @@ def verify_backup(path: Path) -> int:
     return int(applied)
 
 
+STAMP_LENGTH = len("20260913-101500")
+
+
 def stamp_of(path: Path) -> datetime | None:
-    """Дата из имени копии. None — имя не наше, такой файл трогать нельзя."""
+    """Дата из имени копии. None — имя не наше, такой файл трогать нельзя.
+
+    Разбирается ровно метка после префикса, а хвост за ней игнорируется:
+    страховочная копия перед миграцией называется
+    `teacher-20260913-101500-before-014_findings.sql.db` — по этому хвосту
+    человек и понимает, что это, а живёт она по тому же сроку, что остальные.
+    """
+    if not path.name.startswith(PREFIX) or not path.name.endswith(SUFFIX):
+        return None
     try:
-        moment = datetime.strptime(path.name[len(PREFIX) : -len(SUFFIX)], STAMP_FORMAT)
+        moment = datetime.strptime(
+            path.name[len(PREFIX) : len(PREFIX) + STAMP_LENGTH], STAMP_FORMAT
+        )
     except ValueError:
         return None
     return moment.replace(tzinfo=UTC)
@@ -98,11 +111,19 @@ def backup_database(
     stamp: datetime,
     *,
     keep_days: int = DEFAULT_KEEP_DAYS,
-    name: str | None = None,
+    label: str | None = None,
 ) -> Path:
-    """Сделать проверенную копию и вернуть путь к ней."""
+    """Сделать проверенную копию и вернуть путь к ней.
+
+    `label` — человеческий хвост в имени («перед миграцией такой-то»). Имя всё
+    равно начинается с метки времени, и уборка по сроку видит эту копию так же,
+    как ежедневную. Прежде страховочные копии назывались `before-<миграция>.db`
+    и не попадали ни под один глоб: они хранили удалённые имена и реплики
+    бессрочно, хотя экран обещает родителю две недели.
+    """
     dest_dir.mkdir(parents=True, exist_ok=True)
-    target = dest_dir / (name or f"{PREFIX}{stamp.strftime(STAMP_FORMAT)}{SUFFIX}")
+    tail = f"-{label}" if label else ""
+    target = dest_dir / f"{PREFIX}{stamp.strftime(STAMP_FORMAT)}{tail}{SUFFIX}"
     partial = target.with_name(target.name + ".part")
     partial.unlink(missing_ok=True)
 
@@ -125,8 +146,7 @@ def backup_database(
         shutil.copyfile(staged, partial)
 
     partial.replace(target)
-    if name is None:
-        _prune(dest_dir, keep_days, stamp)
+    _prune(dest_dir, keep_days, stamp)
     return target
 
 

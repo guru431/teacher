@@ -10,12 +10,30 @@
 
 Разбор нарочно школьный, а не общематематический: десятичные с запятой и
 точкой, обыкновенные дроби `a/b`, проценты, числительные до ста и «половина —
-треть — четверть — полтора». Единицы измерения («150 см» против «1,5 м») сюда
-не входят: перевод величин — это отдельная система, и в спецификации она
-помечена как задуманная, а не готовая.
+треть — четверть — полтора».
+
+У числа, кроме значения, есть ещё три свойства, и без них сверка засчитывала
+математически разные ответы (аудит 2026-09-13):
+
+* **Точность приблизительная или точная.** Допуск округления нужен ровно там,
+  где эталон сам не записывается конечной дробью: «0,67» при эталоне «2/3» —
+  решённая задача. Между двумя точно записанными числами допуска нет вовсе,
+  иначе «0,1» сходилось с «0,14» — по общему числу знаков, которое выбирал сам
+  отвечающий.
+* **Единица измерения.** «15 см» и «15 м» — разные ответы. Перевода величин
+  здесь по-прежнему нет (это отдельная система), но явно несовместимые единицы
+  больше не объявляются одним ответом. Единицу, не названную ребёнком, сверка
+  прощает: эталон «15 см» засчитывает и «15».
+* **Обозначение величины.** «x=3, y=2» и «x=2, y=3» — разные ответы, хотя
+  множество чисел у них одно. Если обозначения есть с обеих сторон, они
+  обязаны совпасть.
+
+Процент читается однозначно: «50 %» — это 0,5. Прежде он имел сразу два
+значения (50 и 0,5), и «50 %» сходилось с «50».
 """
 
 import re
+from dataclasses import dataclass
 
 # Одно число: знак, цифры, дробная часть через запятую или точку.
 _NUMBER = re.compile(r"-?\d+(?:[.,]\d+)?")
@@ -23,8 +41,10 @@ _NUMBER = re.compile(r"-?\d+(?:[.,]\d+)?")
 _FRACTION = re.compile(r"(-?\d+(?:[.,]\d+)?)\s*/\s*(\d+(?:[.,]\d+)?)")
 # Процент сразу за числом — и знаком, и словом в любом падеже.
 _PERCENT = re.compile(r"^\s*(?:%|процент\w*)", re.IGNORECASE)
+# Обозначение величины перед числом: «x = 3», «S=12».
+_LABEL = re.compile(r"(\w{1,12})\s*=\s*$", re.UNICODE)
 
-_UNITS = {
+_UNITS_NUMERALS = {
     "ноль": 0, "нуль": 0,
     "один": 1, "одна": 1, "одно": 1,
     "два": 2, "две": 2,
@@ -38,18 +58,55 @@ _TENS = {
     "шестьдесят": 60, "семьдесят": 70, "восемьдесят": 80, "девяносто": 90,
     "сто": 100,
 }
-# Доли, которые школьник пишет словом, а не дробью.
+# Доли, которые школьник пишет словом, а не дробью. Второе значение — точная ли
+# это запись: «треть» не записывается конечной дробью, «четверть» записывается.
 _PARTS = {
-    "половина": 0.5, "половины": 0.5, "половину": 0.5, "пол": 0.5,
-    "полтора": 1.5, "полторы": 1.5,
-    "четверть": 0.25, "четверти": 0.25,
-    "треть": 1 / 3, "трети": 1 / 3,
+    "половина": (0.5, True), "половины": (0.5, True), "половину": (0.5, True),
+    "пол": (0.5, True),
+    "полтора": (1.5, True), "полторы": (1.5, True),
+    "четверть": (0.25, True), "четверти": (0.25, True),
+    "треть": (1 / 3, False), "трети": (1 / 3, False),
 }
-NUMERAL_WORDS = frozenset(_UNITS) | frozenset(_TENS) | frozenset(_PARTS)
+NUMERAL_WORDS = frozenset(_UNITS_NUMERALS) | frozenset(_TENS) | frozenset(_PARTS)
+
+# Единицы, которые школьник пишет после числа. Список закрытый и намеренно
+# короткий: обычное существительное («яблок», «груши») единицей не считается —
+# иначе «15 яблок» и «яблок 15» стали бы разными ответами. Значение — та
+# величина, к которой единица относится; сравниваются именно записи, перевода
+# между ними нет.
+_MEASURES = {
+    "мм": "мм", "см": "см", "дм": "дм", "м": "м", "км": "км",
+    "мг": "мг", "г": "г", "кг": "кг", "ц": "ц", "т": "т",
+    "мл": "мл", "л": "л",
+    "с": "с", "сек": "с", "секунд": "с", "секунды": "с", "секунда": "с",
+    "мин": "мин", "минут": "мин", "минуты": "мин", "минута": "мин",
+    "ч": "ч", "час": "ч", "часа": "ч", "часов": "ч",
+    "сут": "сут", "суток": "сут", "сутки": "сут",
+    "руб": "руб", "р": "руб", "₽": "руб", "рубль": "руб", "рубля": "руб",
+    "рублей": "руб", "коп": "коп", "копеек": "коп",
+    "%": "%",
+}
+# Единица сразу за числом: знак процента, градус или слово из списка.
+_UNIT_AFTER = re.compile(r"^\s*(%|°|[A-Za-zА-Яа-яЁё]{1,8}[²³]?)", re.UNICODE)
 
 # Точность округления, дальше которой сравнивать бессмысленно: 2/3 и 0,6667
 # различаются на уровне, где школьный ответ уже не пишут.
 _EXACT = 1e-9
+
+
+@dataclass(frozen=True)
+class Reading:
+    """Одно место с числом: что там написано и чем это число обставлено."""
+
+    values: frozenset[float]
+    digits: int
+    """Сколько знаков после запятой написал человек."""
+
+    exact: bool
+    """Запись точная (целое, конечная дробь) или приблизительная (2/3, треть)."""
+
+    unit: str | None = None
+    label: str | None = None
 
 
 def _as_float(token: str) -> float:
@@ -58,18 +115,33 @@ def _as_float(token: str) -> float:
 
 def _decimals(token: str) -> int:
     """Сколько знаков после запятой написал человек — с такой точностью и сверяем."""
-    head, _, tail = token.replace(",", ".").partition(".")
+    _, _, tail = token.replace(",", ".").partition(".")
     return len(tail)
 
 
-def readings(text: str) -> list[tuple[set[float], int]]:
-    """Числа текста по порядку: (допустимые прочтения, знаков после запятой).
+def _unit_after(tail: str) -> str | None:
+    """Единица измерения сразу за числом. Обычное существительное — не единица."""
+    found = _UNIT_AFTER.match(tail)
+    if found is None:
+        return None
+    word = found[1]
+    if word.endswith(("²", "³")):
+        base = _MEASURES.get(word[:-1].casefold())
+        return f"{base}{word[-1]}" if base else None
+    if word == "°":
+        return "°"
+    return _MEASURES.get(word.casefold())
 
-    Прочтений у одного места может быть несколько: «50 %» — это и 50, и 0,5, и
-    какое из двух имел в виду человек, по записи не видно. Поэтому место
-    хранит множество, а совпадением считается пересечение.
-    """
-    found: list[tuple[set[float], int]] = []
+
+def _label_before(text: str, position: int) -> str | None:
+    """Обозначение величины слева от числа: «x = 3» → «x»."""
+    found = _LABEL.search(text[:position])
+    return found[1].casefold() if found else None
+
+
+def readings(text: str) -> list[Reading]:
+    """Числа текста по порядку, вместе с точностью, единицей и обозначением."""
+    found: list[Reading] = []
     rest = text or ""
     consumed = 0
 
@@ -79,70 +151,103 @@ def readings(text: str) -> list[tuple[set[float], int]]:
         if fraction is not None and (number is None or fraction.start() <= number.start()):
             above, below = _as_float(fraction[1]), _as_float(fraction[2])
             if below:
-                found.append(({above / below}, 4))
+                value = above / below
+                # Дробь точна, когда делится нацело либо конечной дробью:
+                # «4/2» — это 2, а «2/3» записать конечной дробью нельзя.
+                exact = abs(round(value, 6) - value) < _EXACT
+                found.append(
+                    Reading(
+                        values=frozenset({value}),
+                        digits=6 if exact else 4,
+                        exact=exact,
+                        unit=_unit_after(rest[fraction.end() : fraction.end() + 12]),
+                        label=_label_before(rest, fraction.start()),
+                    )
+                )
             consumed = fraction.end()
             continue
         if number is None:
             break
+
         value = _as_float(number.group())
-        # Процент читается двояко: «50 %» при эталоне «0,5» — тот же ответ,
-        # записанный иначе, а при эталоне «50 %» — он же в лоб.
-        tail = rest[number.end() : number.end() + 12]
-        seen = {value, value / 100} if _PERCENT.match(tail) else {value}
-        found.append((seen, _decimals(number.group())))
+        unit = _unit_after(rest[number.end() : number.end() + 14])
+        # Процент читается однозначно: «50 %» — это 0,5. Двойное прочтение
+        # (50 и 0,5) объявляло «50 %» и «50» одним и тем же ответом.
+        if _PERCENT.match(rest[number.end() : number.end() + 12]):
+            value, unit = value / 100, "%"
+        found.append(
+            Reading(
+                values=frozenset({value}),
+                digits=_decimals(number.group()) + (2 if unit == "%" else 0),
+                exact=True,
+                unit=unit,
+                label=_label_before(rest, number.start()),
+            )
+        )
         consumed = number.end()
 
-    found.extend((values, 4) for values in _worded(rest))
+    found.extend(_worded(rest))
     return found
 
 
-def _worded(text: str) -> list[set[float]]:
+def _worded(text: str) -> list[Reading]:
     """Числа, написанные словами: «двадцать восемь», «полтора», «четверть».
 
     Соседние числительные складываются — до ста этого достаточно: «двадцать
     восемь» = 20 + 8, «сто» = 100. Любое другое слово закрывает число.
     """
-    values: list[set[float]] = []
+    values: list[Reading] = []
     running: float | None = None
+
+    def flush() -> None:
+        nonlocal running
+        if running is not None:
+            values.append(Reading(values=frozenset({running}), digits=0, exact=True))
+            running = None
+
     for word in re.split(r"[^\w-]+", (text or "").casefold()):
         if word in _PARTS:
-            if running is not None:
-                values.append({running})
-                running = None
-            values.append({_PARTS[word]})
+            flush()
+            amount, exact = _PARTS[word]
+            values.append(
+                Reading(values=frozenset({amount}), digits=4, exact=exact)
+            )
             continue
-        piece = _UNITS.get(word, _TENS.get(word))
+        piece = _UNITS_NUMERALS.get(word, _TENS.get(word))
         if piece is None:
-            if running is not None:
-                values.append({running})
-                running = None
+            flush()
             continue
         running = piece if running is None else running + piece
-    if running is not None:
-        values.append({running})
+    flush()
     return values
 
 
-def _match(mine: tuple[set[float], int], theirs: tuple[set[float], int]) -> bool:
+def _match(mine: Reading, theirs: Reading) -> bool:
     """Два места — про одно и то же число?
 
-    Точное совпадение либо совпадение с точностью, с которой ответ написан:
-    ребёнок, ответивший «0,67» на эталон «2/3», решил задачу, а не ошибся.
-    Целое сравнивается только точно — иначе «15» сходилось бы с «14,6».
+    Точное совпадение либо — когда хотя бы одна запись приблизительная —
+    совпадение с точностью, с которой записано менее точное из двух: ребёнок,
+    ответивший «0,67» на эталон «2/3», решил задачу, а не ошибся. Между двумя
+    точными записями допуска нет: «0,1» и «0,14» — разные ответы.
+
+    Несовпадающие единицы («15 см» против «15 м») разводят числа, даже если
+    сами значения равны. Единица, не названная одной из сторон, не мешает:
+    ребёнок сплошь и рядом пишет голое число.
     """
-    digits = min(mine[1], theirs[1])
-    for value in mine[0]:
-        for other in theirs[0]:
+    if mine.unit and theirs.unit and mine.unit != theirs.unit:
+        return False
+    if mine.label and theirs.label and mine.label != theirs.label:
+        return False
+
+    digits = min(mine.digits, theirs.digits)
+    approximate = not (mine.exact and theirs.exact)
+    for value in mine.values:
+        for other in theirs.values:
             if abs(value - other) < _EXACT:
                 return True
-            if digits and round(value, digits) == round(other, digits):
+            if approximate and digits and round(value, digits) == round(other, digits):
                 return True
     return False
-
-
-def values_of(text: str) -> list[set[float]]:
-    """Только прочтения, без точности — стражу большего не нужно."""
-    return [seen for seen, _ in readings(text)]
 
 
 def share_a_number(text: str, other: str) -> bool:
@@ -156,7 +261,9 @@ def same_answer(given: str, expected: str) -> bool | None:
 
     Сравниваются все числа, а не последнее: у эталона «15 яблок и 3 груши» их
     два, и ответ «15» — это половина решения, а не решение. Порядок не важен —
-    «x=2, y=3» и «y=3, x=2» одно и то же, — а вот количество важно.
+    «2 и 3» и «3 и 2» одно и то же, — а вот количество важно. Если же величины
+    названы с обеих сторон («x=2, y=3»), сходиться обязаны и обозначения: набор
+    чисел у «x=3, y=2» тот же самый, а ответ другой.
 
     `None` вместо «неверно», когда сверять нечем: эталон числовой, а в ответе
     чисел нет вовсе. «Неверно» на «не знаю» — это неправда о работе ребёнка.

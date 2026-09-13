@@ -243,14 +243,31 @@ def test_the_card_answers_about_the_next_school_day_not_about_saturday(
     assert "Математика" in ahead
 
 
-def test_a_day_without_a_period_says_it_is_a_holiday(client, child_login, week, monkeypatch):
-    """Каникулы и незаполненное расписание выглядели одинаково — «уроков нет»."""
+def test_a_day_without_a_period_is_not_called_a_holiday(
+    client, child_login, conn_factory, week, monkeypatch
+):
+    """Отсутствие периода доказывает только отсутствие данных.
+
+    Прежде оно прямо называлось каникулами: при первичной настройке и при
+    забытом новом полугодии ребёнок читал «Каникулы» в обычный учебный день, а
+    документ утверждал, что эти две ситуации сервис различает.
+    """
     monkeypatch.setattr("app.web.routes_child.local_today", lambda: date(2026, 11, 3))
     child_login()
 
     page = client.get("/child/1").text
+    today_card = page.split('class="day-card day-today"')[1].split("</article>")[0]
+    assert "Расписание на этот день не задано" in today_card
+    assert "аникул" not in today_card
 
-    assert "Каникулы" in page
+    # Каникулы — это заявленный период, и только тогда они так и называются.
+    from app.schedule.store import add_period
+
+    with conn_factory() as conn:
+        add_period(conn, 1, "Осенние", "2026-11-02", "2026-11-08", kind="holiday")
+
+    page = client.get("/child/1").text
+    assert "Осенние — каникулы" in page
 
 
 def test_a_mark_is_visible_in_the_week(client, parent_login, child_login, week):

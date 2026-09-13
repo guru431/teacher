@@ -152,13 +152,21 @@ def test_public_address_passes_the_check():
     assert is_public_url("https://11klasov.net/")
 
 
-def test_found_file_is_attached_without_asking(client, parent_login, conn_factory, monkeypatch):
-    """Нашёлся файл — сервис его кладёт и уводит родителя обратно к ученику."""
+def test_file_is_attached_only_when_the_edition_is_confirmed(
+    client, parent_login, conn_factory, monkeypatch
+):
+    """Сам сервис прикладывает книгу только при совпавшем ISBN.
+
+    Совпадения названия мало: у одного учебника бывает несколько вёрсток с
+    разной нумерацией задач, и «упражнение 12» в чужой вёрстке — другая задача.
+    """
+    from app.books.search import Look
     from app.profile.store import add_subject
     from app.textbooks.store import add_textbook
 
     with conn_factory() as conn:
-        book = add_textbook(conn, add_subject(conn, 1, "Математика", year=2026), "Математика 5")
+        subject = add_subject(conn, 1, "Математика", year=2026)
+        book = add_textbook(conn, subject, "Математика 5", isbn="978-5-09-102538-5")
 
     monkeypatch.setattr(
         "app.web.routes_parent.find",
@@ -166,22 +174,46 @@ def test_found_file_is_attached_without_asking(client, parent_login, conn_factor
             Candidate(title="Математика. 5 класс", url="https://example.org/1.html")
         ],
     )
-    monkeypatch.setattr(
-        "app.web.routes_parent.direct_file_on", lambda url: "https://example.org/1.pdf"
-    )
     attached = {}
     monkeypatch.setattr(
         "app.web.routes_parent.attach_from_url",
         lambda conn, book_id, url, root, moment: attached.update({"url": url, "book": book_id}),
     )
-
     parent_login()
+
+    # ISBN не совпал: файл есть, но прикладывать его сервис не вправе.
+    monkeypatch.setattr(
+        "app.web.routes_parent.look_at",
+        lambda url, isbn: Look(file_url="https://example.org/1.pdf", isbn_matches=False),
+    )
+    page = client.post(f"/parent/books/{book}/find", data={"child_id": "1"})
+
+    assert page.status_code == 200
+    assert not attached, "издание не подтверждено — выбирает родитель"
+    assert "https://example.org/1.pdf" in page.text, "кнопка «это она» всё равно есть"
+
+    # ISBN совпал — это та самая книга.
+    monkeypatch.setattr(
+        "app.web.routes_parent.look_at",
+        lambda url, isbn: Look(file_url="https://example.org/1.pdf", isbn_matches=True),
+    )
     answer = client.post(
         f"/parent/books/{book}/find", data={"child_id": "1"}, follow_redirects=False
     )
 
     assert answer.status_code == 303
     assert attached == {"url": "https://example.org/1.pdf", "book": book}
+
+
+def test_isbn_on_the_page_is_matched_whatever_the_hyphens(client):
+    """ISBN на странице каталога расставлен дефисами как попало."""
+    from app.books.search import _mentions_isbn
+
+    page = "<p>ISBN: 978-5-09-102538-5</p>"
+    assert _mentions_isbn(page, "9785091025385") is True
+    assert _mentions_isbn(page, "978-5-09-102538-5") is True
+    assert _mentions_isbn(page, "978-5-09-999999-9") is False
+    assert _mentions_isbn(page, None) is False
 
 
 def test_file_behind_registration_is_offered_as_a_link(
@@ -200,7 +232,12 @@ def test_file_behind_registration_is_offered_as_a_link(
             Candidate(title="Математика. 5 класс", url="https://example.org/1.html")
         ],
     )
-    monkeypatch.setattr("app.web.routes_parent.direct_file_on", lambda url: None)
+    from app.books.search import Look
+
+    monkeypatch.setattr(
+        "app.web.routes_parent.look_at",
+        lambda url, isbn: Look(file_url=None, isbn_matches=False),
+    )
 
     parent_login()
     page = client.post(f"/parent/books/{book}/find", data={"child_id": "1"})
@@ -208,6 +245,7 @@ def test_file_behind_registration_is_offered_as_a_link(
     assert page.status_code == 200
     assert "https://example.org/1.html" in page.text
     assert "Математика. 5 класс" in page.text
+    assert "за регистрацией" in page.text
 
 
 def test_search_finding_nothing_says_so(client, parent_login, conn_factory, monkeypatch):

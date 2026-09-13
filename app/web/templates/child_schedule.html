@@ -42,7 +42,7 @@
           {% elif lesson.status == 'moved-in' %}<span class="lesson-mark">перенесён сюда</span>
           {% elif lesson.status == 'moved' %}<span class="lesson-mark">перенесён в этом дне</span>
           {% elif lesson.status == 'added' %}<span class="lesson-mark">добавлен</span>{% endif %}
-          {% for mark in marks_on(day['date'], lesson.slot_id) %}
+          {% for mark in marks_on(lesson, day['date']) %}
           <span class="lesson-mark">{{ mark_title(mark['kind']) }}{% if mark['text'] %}: {{ mark['text'] }}{% endif %}</span>
           {% endfor %}
           {% if lesson.note %}<small class="muted">{{ lesson.note }}</small>{% endif %}

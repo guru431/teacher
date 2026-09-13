@@ -20,6 +20,10 @@ log = logging.getLogger("teacher.tutor")
 
 TASK_TEXT_MAX = 2000
 ANSWER_MAX = 200
+# Реплика ребёнка помощнику. В HTML стоит `maxlength`, но форму отправляет кто
+# угодно и чем угодно: без серверного предела размер реплики ограничивал только
+# лимит HTTP-тела, то есть мегабайты — и они уезжали в контекст модели.
+NOTE_TO_HELPER_MAX = 1000
 # Сколько раз можно ответить наугад, прежде чем помощник попросит рассказать
 # ход решения. Без границы проверка ответа превращается в перебор: сверка
 # бесплатная и мгновенная, и подобрать двузначное число — минута работы.
@@ -50,10 +54,21 @@ def add_task(
     answer: str | None = None,
     source: str = "text",
     image_path: str | None = None,
+    status: str = "ready",
 ) -> int:
+    """Завести задачу. `status='draft'` — условие ещё не подтверждено ребёнком.
+
+    Предмет и глава проверяются на принадлежность здесь, а не только в роуте:
+    внешние ключи подтверждают существование записи, но не то, что она этого
+    ребёнка. Подставленный в форму `subject_id` второго ребёнка давал 303 и
+    передавал модели текст ЕГО текущей главы — изоляция контуров обходилась
+    через связанную запись, а не через адрес.
+    """
+    own_subject(conn, child_id, subject_id)
+    own_chapter(conn, subject_id, chapter_id)
     cursor = conn.execute(
         "INSERT INTO task (child_id, subject_id, chapter_id, source, text, image_path,"
-        " answer, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        " answer, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             child_id,
             subject_id,
@@ -62,11 +77,50 @@ def add_task(
             clean_multiline_text(text, field="Задача", max_length=TASK_TEXT_MAX),
             image_path,
             (answer or "").strip()[:ANSWER_MAX] or None,
+            status,
             moment.isoformat(),
         ),
     )
     conn.commit()
     return int(cursor.lastrowid)
+
+
+def own_subject(
+    conn: sqlite3.Connection, child_id: int, subject_id: int | None
+) -> sqlite3.Row | None:
+    """Предмет этого ребёнка. Чужой — 404, как и чужая карточка.
+
+    404, а не 403: существование чужого предмета подтверждать незачем — по нему
+    видно и состав класса, и то, что у второго ребёнка вообще есть записи.
+    """
+    if subject_id is None:
+        return None
+    row = conn.execute(
+        "SELECT * FROM subject WHERE id = ? AND child_id = ?", (subject_id, child_id)
+    ).fetchone()
+    if row is None:
+        raise NotFound("Такого предмета нет.")
+    return row
+
+
+def own_chapter(
+    conn: sqlite3.Connection, subject_id: int | None, chapter_id: int | None
+) -> sqlite3.Row | None:
+    """Глава из книги этого предмета. Чужая — 404.
+
+    Цепочка та же, что у предмета: `chapter → textbook → subject`. Без неё
+    задача с чужой главой отдавала бы её текст в контекст модели.
+    """
+    if chapter_id is None:
+        return None
+    row = conn.execute(
+        "SELECT ch.* FROM chapter ch JOIN textbook b ON b.id = ch.textbook_id"
+        " WHERE ch.id = ? AND b.subject_id IS ?",
+        (chapter_id, subject_id),
+    ).fetchone()
+    if row is None:
+        raise NotFound("Такой главы нет.")
+    return row
 
 
 SOLVE = (
@@ -119,21 +173,79 @@ def solve(conn: sqlite3.Connection, task_id: int) -> str | None:
 def start_session(
     conn: sqlite3.Connection, child_id: int, task_id: int, moment: datetime
 ) -> int:
+    """Открыть разбор задачи. Один разбор на задачу: двойное нажатие — не два.
+
+    Задача и разбор заводятся под одной блокировкой записи (`BEGIN IMMEDIATE`):
+    проверка «разбора ещё нет» и вставка разошлись бы на двух одновременных
+    запросах — двойное нажатие на медленной форме или повтор после таймаута
+    давали два разбора одной задачи, каждый со своим вызовом модели.
+    """
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        task = conn.execute(
+            "SELECT child_id, status FROM task WHERE id = ?", (task_id,)
+        ).fetchone()
+        if task is None:
+            raise NotFound("Такой задачи нет.")
+        # Чужая задача — 404 снаружи: подтверждать её существование незачем.
+        if task["child_id"] != child_id:
+            raise NotFound("Такой задачи нет.")
+        if task["status"] == "draft":
+            raise Invalid("Условие этой задачи ещё не подтверждено.")
+
+        started = conn.execute(
+            "SELECT id FROM session WHERE task_id = ? ORDER BY id LIMIT 1", (task_id,)
+        ).fetchone()
+        if started is not None:
+            return int(started["id"])
+        cursor = conn.execute(
+            "INSERT INTO session (child_id, task_id, stage, started_at)"
+            " VALUES (?, ?, 1, ?)",
+            (child_id, task_id, moment.isoformat()),
+        )
+    return int(cursor.lastrowid)
+
+
+def confirm_draft(
+    conn: sqlite3.Connection, task_id: int, child_id: int, text: str
+) -> bool:
+    """Подтвердить распознанное условие: черновик становится задачей.
+
+    Возвращает `False`, если задача уже не черновик, — значит, разбор начал
+    кто-то другой (второе нажатие, повтор после таймаута формы). Переход
+    атомарен: `UPDATE ... WHERE status = 'draft'` либо меняет строку, либо нет,
+    и два одновременных подтверждения не превращаются в два разбора.
+    """
     task = conn.execute(
         "SELECT child_id FROM task WHERE id = ?", (task_id,)
     ).fetchone()
-    if task is None:
+    if task is None or task["child_id"] != child_id:
         raise NotFound("Такой задачи нет.")
-    # Чужая задача — 404 снаружи: подтверждать её существование незачем.
-    if task["child_id"] != child_id:
-        raise NotFound("Такой задачи нет.")
-
-    cursor = conn.execute(
-        "INSERT INTO session (child_id, task_id, stage, started_at) VALUES (?, ?, 1, ?)",
-        (child_id, task_id, moment.isoformat()),
+    changed = conn.execute(
+        "UPDATE task SET text = ?, status = 'ready' WHERE id = ? AND status = 'draft'",
+        (
+            clean_multiline_text(text, field="Задача", max_length=TASK_TEXT_MAX),
+            task_id,
+        ),
     )
     conn.commit()
-    return int(cursor.lastrowid)
+    return changed.rowcount == 1
+
+
+def drafts_of(conn: sqlite3.Connection, child_id: int, limit: int = 5) -> list[sqlite3.Row]:
+    """Распознанные, но не подтверждённые условия. Работа модели не теряется.
+
+    Закрытая после распознавания вкладка прежде оставляла задачу невидимой:
+    история показывает только разборы, а разбора у черновика нет. Повторная
+    загрузка того же снимка заставляла ждать распознавание заново.
+    """
+    return list(
+        conn.execute(
+            "SELECT * FROM task WHERE child_id = ? AND status = 'draft'"
+            " ORDER BY id DESC LIMIT ?",
+            (child_id, limit),
+        )
+    )
 
 
 def session_of(conn: sqlite3.Connection, session_id: int, child_id: int) -> sqlite3.Row:
@@ -198,6 +310,9 @@ def hint(
 
     stage = dialog.next_stage(session["stage"]) if advance else session["stage"]
     if child_note:
+        child_note = clean_multiline_text(
+            child_note, field="Сообщение", max_length=NOTE_TO_HELPER_MAX
+        )
         _remember(conn, session_id, "child", child_note, moment, stage=stage)
 
     chapter_text = None
@@ -260,13 +375,25 @@ def finish(
     child_id: int,
     outcome: str,
     moment: datetime,
+    *,
+    source: str = "self_report",
 ) -> None:
+    """Закончить разбор. `source` — откуда взялся исход.
+
+    Это не украшение отчёта. «Я решил сам» и ответ, сошедшийся с эталоном,
+    писались одинаковым `outcome = 'solved'`, и разницы между «проверено» и
+    «ребёнок сказал, что получилось» не оставалось нигде: обе записи одинаково
+    шли в очки, в серию дней и в семейную цель, а родителю показывались как
+    измеренный результат.
+    """
     if outcome not in ("solved", "gave_up", "abandoned"):
         raise Invalid("Неизвестный исход разбора.")
+    if source not in ("checked", "self_report", "parent"):
+        raise Invalid("Неизвестный источник исхода.")
     session_of(conn, session_id, child_id)
     conn.execute(
-        "UPDATE session SET ended_at = ?, outcome = ? WHERE id = ?",
-        (moment.isoformat(), outcome, session_id),
+        "UPDATE session SET ended_at = ?, outcome = ?, outcome_source = ? WHERE id = ?",
+        (moment.isoformat(), outcome, source, session_id),
     )
     conn.commit()
 
@@ -282,8 +409,9 @@ WRONG = (
     " последний шаг — где именно расходится?"
 )
 ENOUGH_GUESSING = (
-    "Мы перебрали уже много вариантов. Давай не угадывать: расскажи, как ты"
-    " считал, и найдём место, где сбилось."
+    "Мы перебрали уже много вариантов, и сверять я их больше не буду. Расскажи,"
+    " как ты считал, — напиши это в поле «сказать помощнику», и разберём место,"
+    " где сбилось. После твоего рассказа проверка снова откроется."
 )
 
 
@@ -298,12 +426,42 @@ def reopen_with_parent(
     """
     session_of(conn, session_id, child_id)
     _remember(conn, session_id, "parent", clean_multiline_text(
-        note, field="Сообщение", max_length=1000
+        note, field="Сообщение", max_length=NOTE_TO_HELPER_MAX
     ), moment)
+    # `parent_reply_at` без `parent_reply_seen_at` — это «ответ есть, ребёнок
+    # его ещё не видел». Иначе ответ, написанный после того как ребёнок закрыл
+    # вкладку, обнаруживался только случайным открытием истории.
     conn.execute(
-        "UPDATE session SET ended_at = NULL, outcome = NULL WHERE id = ?", (session_id,)
+        "UPDATE session SET ended_at = NULL, outcome = NULL, outcome_source = NULL,"
+        " parent_reply_at = ?, parent_reply_seen_at = NULL WHERE id = ?",
+        (moment.isoformat(), session_id),
     )
     conn.commit()
+
+
+def mark_parent_reply_seen(conn: sqlite3.Connection, session_id: int) -> None:
+    """Ребёнок открыл разбор после ответа взрослого — метка «новое» гаснет."""
+    conn.execute(
+        "UPDATE session SET parent_reply_seen_at = parent_reply_at"
+        " WHERE id = ? AND parent_reply_at IS NOT NULL",
+        (session_id,),
+    )
+    conn.commit()
+
+
+def unread_parent_replies(conn: sqlite3.Connection, child_id: int) -> list[sqlite3.Row]:
+    """Разборы, где взрослый ответил, а ребёнок ещё не заходил."""
+    return list(
+        conn.execute(
+            "SELECT s.id, s.parent_reply_at, t.text AS task_text"
+            " FROM session s JOIN task t ON t.id = s.task_id"
+            " WHERE s.child_id = ? AND s.parent_reply_at IS NOT NULL"
+            " AND (s.parent_reply_seen_at IS NULL"
+            "      OR s.parent_reply_seen_at < s.parent_reply_at)"
+            " ORDER BY s.id DESC",
+            (child_id,),
+        )
+    )
 
 
 def waiting_for_an_adult(conn: sqlite3.Connection) -> list[sqlite3.Row]:
@@ -341,31 +499,59 @@ def check_answer(
     if session["ended_at"]:
         raise Invalid("Этот разбор уже закончен.")
     expected = session["task_answer"]
-    _remember(conn, session_id, "child", f"Мой ответ: {given}", moment, stage=session["stage"])
+    given = clean_multiline_text(given, field="Ответ", max_length=ANSWER_MAX)
+    stage = session["stage"]
+
+    # Бюджет попыток проверяется ДО сверки, а не после. Прежде счётчик только
+    # менял текст реплики: восьмой ответ сверялся ровно так же, как первый, и
+    # задача засчитывалась решённой — «ограничение перебора» существовало
+    # только на словах, а тест проверял наличие фразы, а не отказ.
+    if _guesses_since_explaining(conn, session_id) >= ANSWER_ATTEMPTS_MAX:
+        _remember(conn, session_id, "child", f"Мой ответ: {given}", moment, stage=stage)
+        _remember(conn, session_id, "helper", ENOUGH_GUESSING, moment, stage=stage)
+        return None
+
+    _remember(conn, session_id, "child", f"Мой ответ: {given}", moment, stage=stage)
 
     if not expected:
-        _remember(conn, session_id, "helper", NO_REFERENCE, moment, stage=session["stage"])
+        _remember(conn, session_id, "helper", NO_REFERENCE, moment, stage=stage)
         return None
 
     correct = numbers.same_answer(given, expected)
     if correct is None:
-        _remember(conn, session_id, "helper", UNREADABLE, moment, stage=session["stage"])
+        _remember(conn, session_id, "helper", UNREADABLE, moment, stage=stage)
         return None
     if correct:
-        _remember(conn, session_id, "helper", RIGHT, moment, stage=session["stage"])
-        finish(conn, session_id, child_id, "solved", moment)
+        _remember(conn, session_id, "helper", RIGHT, moment, stage=stage)
+        finish(conn, session_id, child_id, "solved", moment, source="checked")
         _score_topic(conn, session, correct=True, today=local_date(moment))
         return True
 
     _score_topic(conn, session, correct=False, today=local_date(moment))
-    tried = conn.execute(
-        "SELECT COUNT(*) FROM message WHERE session_id = ? AND role = 'child'"
-        " AND content LIKE 'Мой ответ: %'",
-        (session_id,),
-    ).fetchone()[0]
-    spoken = ENOUGH_GUESSING if tried >= ANSWER_ATTEMPTS_MAX else WRONG
-    _remember(conn, session_id, "helper", spoken, moment, stage=session["stage"])
+    left = ANSWER_ATTEMPTS_MAX - _guesses_since_explaining(conn, session_id)
+    _remember(
+        conn, session_id, "helper", WRONG if left else ENOUGH_GUESSING, moment, stage=stage
+    )
     return False
+
+
+def _guesses_since_explaining(conn: sqlite3.Connection, session_id: int) -> int:
+    """Сколько ответов подряд ребёнок прислал, ничего не объяснив.
+
+    Счёт идёт от последней содержательной реплики — своей («я делил столбиком»)
+    или взрослого. Это и есть путь продолжения после исчерпанного бюджета:
+    перебор останавливается, а рассказ о ходе решения открывает проверку
+    заново. Без такого сброса единственным выходом из разбора оставалась бы
+    кнопка «я застрял».
+    """
+    return conn.execute(
+        "SELECT COUNT(*) FROM message WHERE session_id = ? AND role = 'child'"
+        " AND content LIKE 'Мой ответ: %' AND id > COALESCE("
+        "  (SELECT MAX(id) FROM message WHERE session_id = ?"
+        "   AND (role = 'parent' OR (role = 'child' AND content NOT LIKE 'Мой ответ: %'))"
+        " ), 0)",
+        (session_id, session_id),
+    ).fetchone()[0]
 
 
 def make_practice(
@@ -399,38 +585,76 @@ def make_practice(
     except LLMUnavailable:
         return []
 
-    for item in _parse_items(reply.text)[:count]:
-        conn.execute(
-            "INSERT INTO practice_item (task_id, statement, answer, difficulty, created_at)"
-            " VALUES (?, ?, ?, ?, ?)",
-            (
-                task_id,
-                item["statement"][:TASK_TEXT_MAX],
-                str(item.get("answer", ""))[:ANSWER_MAX],
-                min(max(int(item.get("difficulty", 1) or 1), 1), 3),
-                moment.isoformat(),
-            ),
-        )
-    conn.commit()
+    items = _parse_items(reply.text, max_statement=TASK_TEXT_MAX)[:count]
+    if not items:
+        return []
+    with conn:
+        for item in items:
+            conn.execute(
+                "INSERT INTO practice_item (task_id, statement, answer, difficulty,"
+                " created_at) VALUES (?, ?, ?, ?, ?)",
+                (
+                    task_id,
+                    item["statement"],
+                    item["answer"][:ANSWER_MAX],
+                    item["difficulty"],
+                    moment.isoformat(),
+                ),
+            )
     return list(
         conn.execute("SELECT * FROM practice_item WHERE task_id = ? ORDER BY difficulty", (task_id,))
     )
 
 
-def _parse_items(text: str) -> list[dict]:
-    """Достать JSON-массив из ответа модели.
+def _parse_items(text: str, *, max_statement: int = TASK_TEXT_MAX) -> list[dict]:
+    """Достать JSON-массив заданий из ответа модели. Битые записи отбрасываются.
 
     Модель охотно добавляет «Вот задания:» и обрамляет ответ ```json — поэтому
     берётся кусок от первой «[» до последней «]», а не весь текст целиком.
+
+    Формально корректный JSON ещё не значит подходящий: проверялся только
+    truthy `statement`, после чего его резали как строку и звали `int()` на
+    сложности. Ответ `[{"statement": 42, ...}]` давал `TypeError`, сложность
+    «средняя» — `ValueError`, а отсутствующий `answer` — пустой эталон, из-за
+    которого задание нельзя было ни проверить, ни решить. Всё это приходило от
+    модели, а выглядело как пятисотка сервиса, поэтому типы проверяются здесь,
+    до единой записи в базу.
     """
     start, end = text.find("["), text.rfind("]")
     if start < 0 or end < start:
         return []
     try:
         items = json.loads(text[start : end + 1])
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, ValueError):
         return []
-    return [item for item in items if isinstance(item, dict) and item.get("statement")]
+    if not isinstance(items, list):
+        return []
+
+    clean: list[dict] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        statement = item.get("statement")
+        answer = item.get("answer")
+        if not isinstance(statement, str) or not statement.strip():
+            continue
+        # Ответ приходит и числом: это не ошибка модели, а нормальный JSON.
+        if isinstance(answer, bool) or not isinstance(answer, (str, int, float)):
+            continue
+        if not str(answer).strip():
+            continue
+        try:
+            level = min(max(int(item.get("difficulty", 1) or 1), 1), 3)
+        except (TypeError, ValueError):
+            level = 1
+        clean.append(
+            {
+                "statement": statement.strip()[:max_statement],
+                "answer": str(answer).strip(),
+                "difficulty": level,
+            }
+        )
+    return clean
 
 
 PRACTICE_ATTEMPTS_MAX = 3
@@ -464,9 +688,9 @@ def answer_practice(
         raise Invalid(UNREADABLE)
 
     conn.execute(
-        "UPDATE practice_item SET given = ?, correct = ?, attempts = attempts + 1"
-        " WHERE id = ?",
-        (given.strip()[:ANSWER_MAX], int(correct), item_id),
+        "UPDATE practice_item SET given = ?, correct = ?, attempts = attempts + 1,"
+        " answered_at = ? WHERE id = ?",
+        (given.strip()[:ANSWER_MAX], int(correct), today.isoformat(), item_id),
     )
     conn.commit()
     _score_topic(conn, item, correct=correct, today=today)
@@ -544,10 +768,19 @@ def update_mastery(
     что действительно шатко.
     """
     row = conn.execute(
-        "SELECT streak FROM mastery WHERE child_id = ? AND topic_id = ?",
+        "SELECT streak, updated_at FROM mastery WHERE child_id = ? AND topic_id = ?",
         (child_id, topic_id),
     ).fetchone()
-    streak = (row["streak"] if row else 0) + 1 if correct else max((row["streak"] if row else 0) - 1, 0)
+    was = row["streak"] if row else 0
+    # Серия растёт не больше раза в сутки. Интервальное повторение измеряет
+    # воспроизведение через день и через неделю, а пять верных ответов за один
+    # вечер — это один успешный день: прежде они одни отодвигали тему на месяц,
+    # и «повторить» она не просила уже никогда.
+    scored_today = row is not None and row["updated_at"] == today.isoformat()
+    if correct:
+        streak = was if scored_today else was + 1
+    else:
+        streak = max(was - 1, 0)
     level = "known" if streak >= 3 else ("shaky" if streak else "unknown")
     due = today + timedelta(days=INTERVALS[min(streak, len(INTERVALS) - 1)])
 
@@ -563,10 +796,16 @@ def update_mastery(
 
 
 def due_topics(conn: sqlite3.Connection, child_id: int, today: date) -> list[sqlite3.Row]:
-    """Темы на сегодняшнее пятиминутное повторение: шаткие и просроченные."""
+    """Темы на сегодняшнее пятиминутное повторение: шаткие и просроченные.
+
+    Вместе с темой отдаются предмет и глава: без них список оставался списком —
+    запустить повторение по просроченной теме было нечем, `make_quiz` умел
+    только текущую главу.
+    """
     return list(
         conn.execute(
-            "SELECT m.*, t.name AS topic_name, s.name AS subject_name"
+            "SELECT m.*, t.name AS topic_name, t.chapter_id AS chapter_id,"
+            " t.subject_id AS subject_id, s.name AS subject_name"
             " FROM mastery m JOIN topic t ON t.id = m.topic_id"
             " JOIN subject s ON s.id = t.subject_id"
             " WHERE m.child_id = ? AND (m.due_date IS NULL OR m.due_date <= ?)"
@@ -574,6 +813,19 @@ def due_topics(conn: sqlite3.Connection, child_id: int, today: date) -> list[sql
             (child_id, today.isoformat()),
         )
     )
+
+
+def topic_of(conn: sqlite3.Connection, child_id: int, topic_id: int) -> sqlite3.Row:
+    """Тема ребёнка по её идентификатору. Чужая — 404, как и чужая карточка."""
+    row = conn.execute(
+        "SELECT t.*, s.name AS subject_name FROM topic t"
+        " JOIN subject s ON s.id = t.subject_id"
+        " WHERE t.id = ? AND s.child_id = ?",
+        (topic_id, child_id),
+    ).fetchone()
+    if row is None:
+        raise NotFound("Такой темы нет.")
+    return row
 
 
 def recent_sessions(conn: sqlite3.Connection, child_id: int, limit: int = 20) -> list[sqlite3.Row]:

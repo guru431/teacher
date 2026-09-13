@@ -7,6 +7,41 @@ from fastapi.testclient import TestClient
 MIGRATIONS = Path(__file__).resolve().parent.parent / "migrations"
 
 
+def _minimal_pdf() -> bytes:
+    """Настоящий PDF из одной пустой страницы — 419 байт.
+
+    Именно настоящий, а не «%PDF-1.4» и дальше что угодно: приложенный файл
+    теперь открывается разборщиком ДО того, как заменит прежний (иначе
+    повреждённый PDF уносил с собой работающую книгу), и подделка через эту
+    проверку не проходит — как и не должна.
+
+    Текстового слоя в нём нет, поэтому он же годится тестам про скан.
+    """
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>",
+        b"<< /Length 8 >>\nstream\nBT ET\nendstream",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % number + body + b"\nendobj\n"
+    table = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+    for offset in offsets:
+        out += b"%010d 00000 n \n" % offset
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (
+        len(objects) + 1,
+        table,
+    )
+    return bytes(out)
+
+
+PDF_BYTES = _minimal_pdf()
+
+
 @pytest.fixture(scope="session")
 def migrated_template(tmp_path_factory):
     """Один раз мигрированная база, с которой снимаются копии для тестов.

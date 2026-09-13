@@ -11,13 +11,14 @@ from fastapi.templating import Jinja2Templates
 
 from app.accounts import create_account, end_all_sessions, set_login, set_password
 from app.backup import DEFAULT_KEEP_DAYS
-from app.books.search import attach_from_url, direct_file_on, find
+from app.books.search import attach_from_url, find, look_at
 from app.clock import now, today as local_today
 from app.config import get_settings
 from app.deletion import delete_record, describe_deletion, last_parent_account
 from app.errors import Invalid, NotFound
 from app.health import BACKUP_MAX_AGE_HOURS, backup_state, readiness_problems
 from app.profile.store import (
+    active_year,
     add_child,
     add_subject,
     add_teacher,
@@ -72,6 +73,10 @@ from app.web.deps import MIGRATIONS, get_conn, template_globals
 
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 router = APIRouter(prefix="/parent", dependencies=[Depends(require_parent)])
+
+# Сколько страниц каталога осматривать при поиске файла книги. Каждая — это
+# отдельный запрос с ожиданием до 15 секунд.
+LOOK_AT_CANDIDATES = 3
 
 
 def _back_to_pupil(child_id: int | None) -> RedirectResponse:
@@ -170,8 +175,13 @@ def pupil_setup(
     if child is None:
         raise NotFound("Такого ученика нет.")
 
+    # Здесь — все годы: настройки это и есть место, где видно историю и где
+    # прошлогодний предмет можно удалить. Год стоит в подписи каждой карточки,
+    # а рабочие списки (задача, домашка, тест, расписание) показывают только
+    # текущий — иначе после перехода везде стоят две «Математики».
+    current_year = active_year(conn, child_id)
     subjects = []
-    for subject in list_subjects(conn, child_id):
+    for subject in list_subjects(conn, child_id, all_years=True):
         # Учебники и тетради — раздельно: это два разных списка на экране, и
         # решается разделение запросом, а не разметкой шаблона.
         described = {
@@ -186,6 +196,7 @@ def pupil_setup(
                 "row": subject,
                 "textbooks": described["textbook"],
                 "workbooks": described["workbook"],
+                "past": current_year is not None and subject["year"] < current_year,
             }
         )
 
@@ -538,11 +549,15 @@ def begin_school_year(
 def progress_screen(
     request: Request, child_id: int, conn: sqlite3.Connection = Depends(get_conn)
 ):
-    """Что спрашивали, где буксуют и сколько раз страж ловил утечку ответа.
+    """Что спрашивали, где буксуют и сколько раз страж срабатывал.
 
-    Доля утечек — не украшение отчёта: обещание «помощник не выдаёт ответ» это
-    не теорема, а измеряемое свойство, и родитель должен видеть цифру, а не
-    верить на слово.
+    Что именно измеряется — важно называть точно. Экран показывает долю
+    СРАБОТАВШИХ блокировок на сгенерированных подсказках, а не «долю утечек»:
+    заблокированная подсказка — это предотвращённая утечка или ложное
+    срабатывание, а пропущенный ответ система не видит вовсе и измерить не
+    может. Знаменатель — только реплики модели: шаблонные ответы проверки
+    («Верно!», «Пока не сходится») страж не проходят вовсе, и раньше они
+    разбавляли знаменатель, занижая долю.
     """
     child = conn.execute("SELECT * FROM child WHERE id = ?", (child_id,)).fetchone()
     if child is None:
@@ -550,16 +565,19 @@ def progress_screen(
 
     totals = conn.execute(
         "SELECT COUNT(*) AS sessions,"
-        " SUM(outcome = 'solved') AS solved,"
+        " SUM(outcome_source = 'checked') AS solved,"
+        " SUM(outcome = 'solved' AND outcome_source IS NOT 'checked') AS told,"
         " SUM(outcome = 'gave_up') AS stuck,"
         " SUM(confusions) AS confusions"
         " FROM session WHERE child_id = ?",
         (child_id,),
     ).fetchone()
+    # `model IS NOT NULL` — это и есть «реплика пришла от модели»: у шаблонных
+    # ответов и у сообщений об отказе транспорта модели нет.
     guard_stats = conn.execute(
-        "SELECT COUNT(*) AS replies,"
-        " SUM(guard_verdict = 'redacted') AS redacted,"
-        " SUM(guard_verdict = 'error') AS errors"
+        "SELECT SUM(m.model IS NOT NULL) AS generated,"
+        " SUM(m.guard_verdict = 'redacted') AS redacted,"
+        " SUM(m.guard_verdict = 'error') AS errors"
         " FROM message m JOIN session s ON s.id = m.session_id"
         " WHERE s.child_id = ? AND m.role = 'helper'",
         (child_id,),
@@ -733,6 +751,10 @@ def upload_textbook_file(
     Ручка синхронная (`def`, не `async def`): копирование на CIFS и разбор
     pypdf'ом файла до 200 МБ в цикле событий останавливали бы все запросы
     разом — вместе с `/ready`, который опрашивает монитор.
+
+    Расширения мало: проверку исправности файла делает `attach_file` в
+    staging, до подмены пути. Прежде повреждённый `bad.pdf` успевал стереть
+    прежний файл и падал уже в разборщике — пятисоткой.
     """
     if not (file.filename or "").lower().endswith(".pdf"):
         raise Invalid("Нужен файл PDF.")
@@ -760,13 +782,22 @@ def find_book_file(
     child_id: int | None = Form(None),
     conn: sqlite3.Connection = Depends(get_conn),
 ):
-    """Найти файл книги в каталоге и приложить его, если он добывается.
+    """Найти файл книги в каталоге и приложить его, если издание подтверждено.
 
-    Отвечает 303 ровно тогда, когда что-то записал: файл добыт и приложен —
-    возврат к ученику. Если файл за регистрацией, записывать нечего, и здесь
-    появляется список ссылок: повторная отправка этой формы безвредна, а
-    искать заново при обновлении страницы правильнее, чем показывать вчерашнюю
-    выдачу.
+    Сам приложить сервис имеет право только тогда, когда точно знает, что это
+    та книга: на странице кандидата стоит ТОТ ЖЕ ISBN. Одного совпадения
+    названия мало — у одного учебника бывает несколько вёрсток с разной
+    нумерацией задач, а «упражнение 12» в чужой вёрстке это другая задача.
+
+    Не подтвердилось — родитель видит список кандидатов и выбирает сам; у тех,
+    где файл уже нашёлся, кнопка прикладывает его одним нажатием. Так сходятся
+    два обещания спецификации, которые до сих пор расходились: «скачивание
+    только после выбора, чтобы не перепутать редакцию» и сознательно сделанное
+    автоприкрепление.
+
+    Осматриваются первые несколько кандидатов, а не только первый: у первого
+    файла может не быть вовсе, и тогда прежний код молча показывал список,
+    хотя книга лежала строкой ниже.
 
     Ребёнок сюда не попадает: роутер целиком закрыт `require_parent`, и это
     настройка, а не учебное действие.
@@ -787,10 +818,16 @@ def find_book_file(
         book["isbn"],
     )
 
-    direct = direct_file_on(candidates[0].url) if candidates else None
-    if direct:
-        attach_from_url(conn, textbook_id, direct, get_settings().files_root, now())
-        return _back_to_pupil(child_id)
+    # Каждый осмотр — отдельный запрос к каталогу по 15 секунд; трёх довольно,
+    # чтобы найти файл, и мало, чтобы родитель успел закрыть вкладку.
+    seen = []
+    for candidate in candidates[:LOOK_AT_CANDIDATES]:
+        look = look_at(candidate.url, book["isbn"])
+        if look.file_url and look.isbn_matches:
+            attach_from_url(conn, textbook_id, look.file_url, get_settings().files_root, now())
+            return _back_to_pupil(child_id)
+        seen.append({"row": candidate, "file_url": look.file_url})
+    seen += [{"row": candidate, "file_url": None} for candidate in candidates[LOOK_AT_CANDIDATES:]]
 
     return templates.TemplateResponse(
         request,
@@ -798,7 +835,18 @@ def find_book_file(
         {
             "book": book,
             "child_id": child_id,
-            "candidates": candidates,
+            "candidates": seen,
+            # Почему не приложили сами — родителю это надо объяснить, иначе
+            # список выглядит отказом поиска, а не просьбой подтвердить издание.
+            "why": (
+                "У книги не указан ISBN, и какая это вёрстка — по названию не"
+                " видно. Выберите нужную сами."
+                if not book["isbn"]
+                else "Ни у одного найденного не совпал ISBN — издание может быть"
+                " другим, с другой нумерацией задач."
+            )
+            if candidates
+            else None,
             "authenticated": True,
             "is_parent": True,
             "active_page": "parent",
@@ -920,9 +968,10 @@ def create_period(
     date_from: str = Form(...),
     date_to: str = Form(...),
     parity_anchor_date: str | None = Form(None),
+    kind: str = Form("study"),
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
-    add_period(conn, child_id, name, date_from, date_to, parity_anchor_date or None)
+    add_period(conn, child_id, name, date_from, date_to, parity_anchor_date or None, kind)
     return _back_to_schedule()
 
 
@@ -933,9 +982,10 @@ def edit_period(
     date_from: str = Form(...),
     date_to: str = Form(...),
     parity_anchor_date: str | None = Form(None),
+    kind: str = Form("study"),
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
-    update_period(conn, period_id, name, date_from, date_to, parity_anchor_date or None)
+    update_period(conn, period_id, name, date_from, date_to, parity_anchor_date or None, kind)
     return _back_to_schedule()
 
 

@@ -76,7 +76,6 @@ def test_rebuilding_the_message_table_keeps_the_history(tmp_path):
     import shutil
 
     from app.profile.store import add_child
-    from app.tutor.store import add_task, start_session
 
     # Схема на момент до 013: миграции копируются, чтобы применить их отдельно.
     older = tmp_path / "before"
@@ -89,8 +88,17 @@ def test_rebuilding_the_message_table_keeps_the_history(tmp_path):
     conn = connect(tmp_path / "t.db")
     migrate(conn, older)
     child = add_child(conn, "Ученик", grade=5, login="uch23", password="пароль-ученика", now=NOW)
-    task = add_task(conn, child, "Задача", NOW)
-    session = start_session(conn, child, task, NOW)
+    # Задача и разбор заводятся голым SQL, а не через store: схема здесь
+    # старая, а store пишет колонки, которых в ней ещё нет. Проверяется
+    # миграция, а не запись задачи.
+    task = conn.execute(
+        "INSERT INTO task (child_id, source, text, created_at) VALUES (?, 'text', ?, ?)",
+        (child, "Задача", NOW.isoformat()),
+    ).lastrowid
+    session = conn.execute(
+        "INSERT INTO session (child_id, task_id, stage, started_at) VALUES (?, ?, 1, ?)",
+        (child, task, NOW.isoformat()),
+    ).lastrowid
     conn.execute(
         "INSERT INTO message (session_id, role, content, created_at)"
         " VALUES (?, 'helper', 'Что известно в задаче?', ?)",
