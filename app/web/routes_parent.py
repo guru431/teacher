@@ -838,7 +838,12 @@ def find_book_file(
         look = look_at(candidate.url, book["isbn"])
         if look.file_urls and look.isbn_matches:
             attach_from_url(
-                conn, textbook_id, look.file_urls[0], get_settings().files_root, now()
+                conn,
+                textbook_id,
+                look.file_urls[0],
+                get_settings().files_root,
+                now(),
+                page_url=candidate.url,
             )
             return _back_to_pupil(child_id)
         seen.append({"row": candidate, "files": list(look.file_urls)})
@@ -878,11 +883,18 @@ def find_book_file(
 def attach_book_by_url(
     textbook_id: int,
     url: str = Form(...),
+    page_url: str | None = Form(None),
     child_id: int | None = Form(None),
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
-    """Приложить книгу по ссылке, выбранной родителем из списка."""
-    attach_from_url(conn, textbook_id, url, get_settings().files_root, now())
+    """Приложить книгу по ссылке, выбранной родителем из списка.
+
+    `page_url` — страница каталога, откуда ссылка взята: кнопка скачивания
+    отдаёт файл только той сессии, которая эту страницу открывала.
+    """
+    attach_from_url(
+        conn, textbook_id, url, get_settings().files_root, now(), page_url=page_url
+    )
     return _back_to_pupil(child_id)
 
 

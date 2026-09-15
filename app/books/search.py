@@ -19,6 +19,7 @@ ISBN (`look_at`).
 """
 
 import html
+import http.cookiejar
 import ipaddress
 import logging
 import re
@@ -264,8 +265,26 @@ def check_pdf(head: bytes, content_type: str) -> None:
         raise Invalid("Файл по этой ссылке не открывается как PDF.")
 
 
-def fetch_pdf_to(url: str, target: Path) -> int:
+def _opener() -> urllib.request.OpenerDirector:
+    """Свой opener: cookie каталога и проверка адреса на каждом редиректе.
+
+    Cookie нужна потому, что кнопка скачивания отдаёт файл только сессии,
+    открывавшей страницу книги. Проверка редиректов — потому, что скачивание
+    идёт по адресу из формы, а рядом с сервисом живут forward proxy и модели storage-host.
+    """
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
+        PublicOnlyRedirects,
+    )
+    opener.addheaders = [("User-Agent", AGENT)]
+    return opener
+
+
+def fetch_pdf_to(url: str, target: Path, *, page_url: str | None = None) -> int:
     """Скачать PDF по ссылке в файл. Возвращает размер. Сетевой вызов.
+
+    `page_url` — страница книги, с которой взята ссылка. Каталог отдаёт файл
+    только сессии, эту страницу открывавшей: без cookie возвращается html.
 
     Ответ течёт кусками сразу на диск, а не собирается в память: на хосте
     свободен примерно гигабайт, а верхняя граница файла — двести мегабайт, и
@@ -274,11 +293,22 @@ def fetch_pdf_to(url: str, target: Path) -> int:
     """
     if not is_public_url(url):
         raise Invalid("Такую ссылку скачать нельзя — нужен обычный адрес в интернете.")
+    if page_url and not is_public_url(page_url):
+        raise Invalid("Такую ссылку скачать нельзя — нужен обычный адрес в интернете.")
 
-    opener = urllib.request.build_opener(PublicOnlyRedirects)
-    request = urllib.request.Request(url, headers={"User-Agent": AGENT})
+    opener = _opener()
+    headers = {"User-Agent": AGENT}
     size = 0
     try:
+        if page_url:
+            # Открываем страницу книги ровно за cookie: тело не нужно.
+            with opener.open(
+                urllib.request.Request(page_url, headers=headers), timeout=SEARCH_TIMEOUT
+            ):
+                pass
+            headers["Referer"] = page_url
+
+        request = urllib.request.Request(url, headers=headers)
         with opener.open(request, timeout=DOWNLOAD_TIMEOUT) as answer, target.open("wb") as file:
             head = answer.read(8)
             check_pdf(head, answer.headers.get("Content-Type", ""))
@@ -299,21 +329,33 @@ def fetch_pdf_to(url: str, target: Path) -> int:
 
 
 def attach_from_url(
-    conn, textbook_id: int, url: str, files_root: Path, moment: datetime
+    conn,
+    textbook_id: int,
+    url: str,
+    files_root: Path,
+    moment: datetime,
+    *,
+    page_url: str | None = None,
 ) -> None:
     """Скачать книгу и приложить её к записи — как если бы файл прислали формой.
 
     Дальше книга ничем не отличается от приложенной руками: тот же `attach_file`,
     тот же разбор. Скан без текстового слоя так же честно объявляется сканом —
-    файл при этом остаётся приложенным, со статусом `failed`.
+    файл при этом остаётся приложенным, со статусом `failed`, и родителю это
+    видно на экране. Поэтому `Invalid` от разбора здесь гасится: файл уже на
+    месте, и 400 вместо карточки был бы неправдой.
     """
     from app.textbooks.store import attach_file, parse_file
 
     with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as staged:
         staged_path = Path(staged.name)
     try:
-        fetch_pdf_to(url, staged_path)
+        fetch_pdf_to(url, staged_path, page_url=page_url)
         attach_file(conn, textbook_id, staged_path, files_root, moment)
-        parse_file(conn, textbook_id)
+        try:
+            parse_file(conn, textbook_id)
+        except Invalid:
+            # Скан: `parse_file` уже записал `parse_status = 'failed'`.
+            log.info("книга %s приложена без текстового слоя", textbook_id)
     finally:
         staged_path.unlink(missing_ok=True)

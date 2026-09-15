@@ -201,7 +201,9 @@ def test_file_is_attached_only_when_the_edition_is_confirmed(
     attached = {}
     monkeypatch.setattr(
         "app.web.routes_parent.attach_from_url",
-        lambda conn, book_id, url, root, moment: attached.update({"url": url, "book": book_id}),
+        lambda conn, book_id, url, root, moment, page_url=None: attached.update(
+            {"url": url, "book": book_id}
+        ),
     )
     parent_login()
 
@@ -355,6 +357,68 @@ def test_a_catalogue_serving_octet_stream_is_not_refused():
     check_pdf(b"%PDF-1.7", "application/octet-stream")
     with pytest.raises(Invalid):
         check_pdf(b"<!doctype html>", "application/octet-stream")
+
+
+def test_the_book_page_is_opened_before_the_file(monkeypatch, tmp_path):
+    """Каталог отдаёт файл только сессии, открывавшей страницу книги.
+
+    Без cookie возвращается html: проверено на живом 2026-09-15 — тот же
+    адрес `do=download` отвечал страницей, а с `PHPSESSID` и `Referer` отдал
+    PDF на 8.4 МБ.
+    """
+    from app.books import search
+
+    opened = []
+
+    class FakeAnswer:
+        def __init__(self, body):
+            self.headers = {"Content-Type": "application/pdf"}
+            self.body = body
+
+        def read(self, size=None):
+            head, self.body = self.body[:size], self.body[size:]
+            return head
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class FakeOpener:
+        addheaders = []
+
+        def open(self, request, timeout=None):
+            opened.append((request.full_url, dict(request.header_items())))
+            return FakeAnswer(b"%PDF-1.4" + b"0" * search.MIN_PDF_BYTES)
+
+    monkeypatch.setattr(search, "is_public_url", lambda url: True)
+    monkeypatch.setattr(search.urllib.request, "build_opener", lambda *handlers: FakeOpener())
+
+    size = search.fetch_pdf_to(
+        "https://example.org/index.php?do=download&id=1",
+        tmp_path / "book.pdf",
+        page_url="https://example.org/20483-kniga.html",
+    )
+
+    assert size > search.MIN_PDF_BYTES
+    assert opened[0][0] == "https://example.org/20483-kniga.html", "сперва страница — за cookie"
+    assert opened[1][0] == "https://example.org/index.php?do=download&id=1"
+    assert opened[1][1].get("Referer") == "https://example.org/20483-kniga.html"
+
+
+def test_a_page_address_inside_the_house_is_refused(monkeypatch, tmp_path):
+    """`page_url` приходит формой наравне с адресом файла — проверяется так же."""
+    from app.books import search
+
+    monkeypatch.setattr(search, "is_public_url", lambda url: "example.org" in url)
+
+    with pytest.raises(Invalid):
+        search.fetch_pdf_to(
+            "https://example.org/book.pdf",
+            tmp_path / "book.pdf",
+            page_url="http://127.0.0.1:18080/book.html",
+        )
 
 
 def test_a_file_is_streamed_to_disk_and_cut_at_the_limit(monkeypatch, tmp_path):

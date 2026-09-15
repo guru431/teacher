@@ -27,6 +27,7 @@
       <form class="inline-form" method="post" action="{{ base }}/parent/books/{{ book['id'] }}/attach-url">
         <input type="hidden" name="child_id" value="{{ child_id or '' }}">
         <input type="hidden" name="url" value="{{ file_url }}">
+        <input type="hidden" name="page_url" value="{{ candidate.row.url }}">
         <button class="button" type="submit">{% if candidate.files|length > 1 %}Часть {{ loop.index }} — приложить{% else %}Это она — приложить{% endif %}</button>
       </form>
       {% endfor %}
