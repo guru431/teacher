@@ -184,6 +184,30 @@ SOLVE = (
 _NOT_SOLVED = ("неизвестно", "не знаю", "нет ответа", "unknown")
 
 
+def solve_statement(conn: sqlite3.Connection, statement: str) -> str | None:
+    """Эталонный ответ к тексту задания. `None` — решить не удалось.
+
+    Отдельно от `solve`, потому что решать приходится и задание из тетради, у
+    которого своей строки в `task` нет вовсе.
+    """
+    try:
+        reply = ask(
+            conn,
+            "solver",
+            [{"role": "user", "content": SOLVE + statement}],
+            temperature=0.0,
+            max_tokens=120,
+        )
+    except LLMUnavailable:
+        log.info("solver: эталон не получен, разбор идёт без сверки")
+        return None
+
+    answer = " ".join(reply.text.split())[:ANSWER_MAX]
+    if not answer or answer.casefold().rstrip(".!") in _NOT_SOLVED:
+        return None
+    return answer
+
+
 def solve(conn: sqlite3.Connection, task_id: int) -> str | None:
     """Найти эталонный ответ задачи и запомнить его. Возвращает ответ или None.
 
@@ -200,20 +224,8 @@ def solve(conn: sqlite3.Connection, task_id: int) -> str | None:
     if task is None:
         raise NotFound("Такой задачи нет.")
 
-    try:
-        reply = ask(
-            conn,
-            "solver",
-            [{"role": "user", "content": SOLVE + task["text"]}],
-            temperature=0.0,
-            max_tokens=120,
-        )
-    except LLMUnavailable:
-        log.info("solver: эталон не получен, разбор идёт без сверки")
-        return None
-
-    answer = " ".join(reply.text.split())[:ANSWER_MAX]
-    if not answer or answer.casefold().rstrip(".!") in _NOT_SOLVED:
+    answer = solve_statement(conn, task["text"])
+    if answer is None:
         return None
     conn.execute("UPDATE task SET answer = ? WHERE id = ?", (answer, task_id))
     conn.commit()
@@ -618,6 +630,29 @@ def _guesses_since_explaining(conn: sqlite3.Connection, session_id: int) -> int:
     ).fetchone()[0]
 
 
+# Номер упражнения в начале строки: «Упражнение 6.», «6.», «№ 6». Строки без
+# номера — подписи к рисункам и указания вроде «Реши устно».
+_EXERCISE = re.compile(
+    r"^\s*(?:упражнение\s*|№\s*)?(\d{1,3})[.)]\s+\S", re.IGNORECASE | re.MULTILINE
+)
+
+
+def exercises_near(text: str, after: str | None, *, count: int = 3) -> list[str]:
+    """Упражнения со страницы тетради, идущие после разобранного.
+
+    Берутся соседние, а не любые: ребёнок разобрал № 5, и закреплять ему № 6-8
+    с той же страницы, а не случайные из книги.
+    """
+    starts = [(match.start(), match.group(1)) for match in _EXERCISE.finditer(text)]
+    if not starts:
+        return []
+    bounds = [start for start, _ in starts] + [len(text)]
+    pieces = [text[bounds[i] : bounds[i + 1]].strip() for i in range(len(starts))]
+    numbers_found = [number for _, number in starts]
+    begin = numbers_found.index(after) + 1 if after in numbers_found else 0
+    return [piece for piece in pieces[begin : begin + count] if piece]
+
+
 def make_practice(
     conn: sqlite3.Connection, task_id: int, moment: datetime, *, count: int = 3
 ) -> list[sqlite3.Row]:
@@ -626,8 +661,13 @@ def make_practice(
     Просим модель вернуть JSON — свободный текст пришлось бы разбирать
     регулярками, а он у каждой модели свой. Ответы здесь хранятся: они нужны
     для проверки и ребёнку не показываются.
+
+    Исключение — задача из распознанной тетради: тогда задания не выдумываются,
+    а берутся со страницы, соседние с разобранным.
     """
-    task = conn.execute("SELECT text FROM task WHERE id = ?", (task_id,)).fetchone()
+    task = conn.execute(
+        "SELECT text, book_id, place FROM task WHERE id = ?", (task_id,)
+    ).fetchone()
     if task is None:
         raise NotFound("Такой задачи нет.")
 
@@ -636,6 +676,37 @@ def make_practice(
     )
     if existing:
         return existing
+
+    # Тетрадь распознана — задания берём из неё, а не выдумываем. Эталон к
+    # каждому добывает solver, той же ролью и с тем же запретом показывать
+    # ответ ребёнку. Не решил — задание показывается без сверки: неверный
+    # эталон хуже отсутствующего.
+    page = page_text_for(conn, task["book_id"], task["place"])
+    if page:
+        number = _PAGE_IN_PLACE.sub("", task["place"] or "")
+        found = re.search(r"№\s*(\d{1,3})", number)
+        picked = exercises_near(page, found.group(1) if found else None, count=count)
+        if picked:
+            with conn:
+                for level, statement in enumerate(picked, start=1):
+                    reference = solve_statement(conn, statement) or ""
+                    conn.execute(
+                        "INSERT INTO practice_item (task_id, statement, answer, difficulty,"
+                        " created_at) VALUES (?, ?, ?, ?, ?)",
+                        (
+                            task_id,
+                            statement[:TASK_TEXT_MAX],
+                            reference[:ANSWER_MAX],
+                            min(level, 3),
+                            moment.isoformat(),
+                        ),
+                    )
+            return list(
+                conn.execute(
+                    "SELECT * FROM practice_item WHERE task_id = ? ORDER BY difficulty",
+                    (task_id,),
+                )
+            )
 
     prompt = (
         "Составь ровно "
@@ -746,6 +817,13 @@ def answer_practice(
             "Попытки по этому заданию закончились. Разбери его с помощником —"
             " перебором ответ не выучивается."
         )
+
+    if not (item["answer"] or "").strip():
+        # Эталона нет: solver не решил упражнение из тетради. Это «сверить
+        # нечем», а не «неверно» — теми же словами, что и разбор без эталона.
+        # `correct` остаётся NULL, попытка не засчитывается: считать попытки
+        # там, где сверки не было, значит наказывать за молчание solver'а.
+        raise Invalid(NO_REFERENCE)
 
     correct = numbers.same_answer(given, item["answer"])
     if correct is None:

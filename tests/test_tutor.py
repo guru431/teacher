@@ -586,3 +586,51 @@ def test_the_page_named_in_the_task_goes_into_the_context(client, conn_factory, 
         assert page_text_for(conn, workbook, "с. 14 № 5") == "Упражнение 5. Сложи числа."
         assert page_text_for(conn, workbook, "упражнение 5") is None
         assert page_text_for(conn, workbook, None) is None
+
+
+def test_exercises_are_taken_from_the_workbook_page():
+    from app.tutor.store import exercises_near
+
+    page = (
+        "Упражнение 5. Сложи 2 и 3.\n"
+        "Упражнение 6. Вычти 4 из 9.\n"
+        "Упражнение 7. Умножь 3 на 3.\n"
+    )
+
+    assert exercises_near(page, after="5") == [
+        "Упражнение 6. Вычти 4 из 9.",
+        "Упражнение 7. Умножь 3 на 3.",
+    ]
+
+
+def test_an_exercise_without_a_reference_answer_is_not_checked(client, conn_factory, accounts):
+    """«Сверить нечем» — уже принятое в проекте слово, а не «неверно».
+
+    Ровно это отвечает разбор, когда solver не нашёл эталона (`NO_REFERENCE`);
+    у упражнения из тетради случай тот же.
+    """
+    from app.tutor.store import NO_REFERENCE, answer_practice
+
+    with conn_factory() as conn:
+        conn.execute(
+            "INSERT INTO task (child_id, source, text, created_at)"
+            " VALUES (1, 'text', 'Задача', '2026-09-15T08:00:00+00:00')"
+        )
+        task_id = conn.execute("SELECT id FROM task ORDER BY id DESC LIMIT 1").fetchone()["id"]
+        conn.execute(
+            "INSERT INTO practice_item (task_id, statement, answer, difficulty, created_at)"
+            " VALUES (?, 'Упражнение 6. Вычти 4 из 9.', '', 1, '2026-09-15T08:00:00+00:00')",
+            (task_id,),
+        )
+        conn.commit()
+        item = conn.execute(
+            "SELECT id FROM practice_item ORDER BY id DESC LIMIT 1"
+        ).fetchone()["id"]
+
+        with pytest.raises(Invalid, match="сверить не с чем"):
+            answer_practice(conn, item, 1, "12", date(2026, 9, 15))
+
+        row = conn.execute("SELECT * FROM practice_item WHERE id = ?", (item,)).fetchone()
+
+    assert row["correct"] is None, "неизвестный эталон не делает ответ неверным"
+    assert NO_REFERENCE
