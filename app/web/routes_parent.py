@@ -836,11 +836,13 @@ def find_book_file(
     seen = []
     for candidate in candidates[:LOOK_AT_CANDIDATES]:
         look = look_at(candidate.url, book["isbn"])
-        if look.file_url and look.isbn_matches:
-            attach_from_url(conn, textbook_id, look.file_url, get_settings().files_root, now())
+        if look.file_urls and look.isbn_matches:
+            attach_from_url(
+                conn, textbook_id, look.file_urls[0], get_settings().files_root, now()
+            )
             return _back_to_pupil(child_id)
-        seen.append({"row": candidate, "file_url": look.file_url})
-    seen += [{"row": candidate, "file_url": None} for candidate in candidates[LOOK_AT_CANDIDATES:]]
+        seen.append({"row": candidate, "files": list(look.file_urls)})
+    seen += [{"row": candidate, "files": []} for candidate in candidates[LOOK_AT_CANDIDATES:]]
 
     return templates.TemplateResponse(
         request,
@@ -849,6 +851,10 @@ def find_book_file(
             "book": book,
             "child_id": child_id,
             "candidates": seen,
+            # Экран кандидатов служит и подбору тетради (`companion`); здесь
+            # режим обычный, и лучше сказать это явно, чем полагаться на
+            # `Undefined` в шаблоне.
+            "new_workbook_for": None,
             # Почему не приложили сами — родителю это надо объяснить, иначе
             # список выглядит отказом поиска, а не просьбой подтвердить издание.
             "why": (

@@ -20,12 +20,16 @@
     {% for candidate in candidates %}
     <li>
       <a href="{{ candidate.row.url }}" target="_blank" rel="noopener noreferrer">{{ candidate.row.title }}</a>
-      {% if candidate.file_url %}
+      {% if candidate.files %}
+      {# Размер файла не подписывается: на странице каталога он заявлен
+         51.61 Mb при настоящих 8.4 МБ. #}
+      {% for file_url in candidate.files %}
       <form class="inline-form" method="post" action="{{ base }}/parent/books/{{ book['id'] }}/attach-url">
         <input type="hidden" name="child_id" value="{{ child_id or '' }}">
-        <input type="hidden" name="url" value="{{ candidate.file_url }}">
-        <button class="button" type="submit">Это она — приложить</button>
+        <input type="hidden" name="url" value="{{ file_url }}">
+        <button class="button" type="submit">{% if candidate.files|length > 1 %}Часть {{ loop.index }} — приложить{% else %}Это она — приложить{% endif %}</button>
       </form>
+      {% endfor %}
       {% else %}
       <span class="muted">файл за регистрацией</span>
       {% endif %}

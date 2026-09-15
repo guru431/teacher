@@ -31,6 +31,18 @@ BOOK_PAGE = """
 <img src="/uploads/mini/full/84/9fdf46.jpg">
 """
 
+CATALOGUE_PAGE = """
+<div class="dl-item dl-file dl-file--pdf">
+  <a class="dl-view" href="#" data-id="25311" onclick="return openReader(this)">Читать</a>
+  <a href="https://so.11klasov.net/index.php?do=download&amp;id=25311" class="dl-btn" download>Скачать</a>
+</div>
+<br>Часть 2
+<div class="dl-item dl-file dl-file--pdf">
+  <a href="https://so.11klasov.net/index.php?do=download&amp;id=25312" class="dl-btn" download>Скачать</a>
+</div>
+<a href="https://so.11klasov.net/index.php?do=lostpassword">Восстановить пароль</a>
+"""
+
 
 def test_workbook_is_asked_for_by_its_name():
     """Без слов «рабочая тетрадь» каталог отдаёт учебник — проверено на живом."""
@@ -91,6 +103,18 @@ def test_direct_file_is_found_on_the_book_page():
 def test_page_without_a_file_offers_nothing():
     """Так устроен so.11klasov.net: файл за регистрацией, прямой ссылки нет."""
     assert direct_files(BOOK_PAGE.replace(".pdf", ".html")) == []
+
+
+def test_download_buttons_are_found_in_order():
+    """Каталог отдаёт файл кнопкой, а не ссылкой на .pdf — проверено на живом."""
+    assert direct_files(CATALOGUE_PAGE) == [
+        "https://so.11klasov.net/index.php?do=download&id=25311",
+        "https://so.11klasov.net/index.php?do=download&id=25312",
+    ]
+
+
+def test_service_links_are_not_files():
+    assert direct_files('<a href="https://11klasov.net/index.php?do=register">Регистрация</a>') == []
 
 
 @pytest.mark.integration
@@ -184,7 +208,7 @@ def test_file_is_attached_only_when_the_edition_is_confirmed(
     # ISBN не совпал: файл есть, но прикладывать его сервис не вправе.
     monkeypatch.setattr(
         "app.web.routes_parent.look_at",
-        lambda url, isbn: Look(file_url="https://example.org/1.pdf", isbn_matches=False),
+        lambda url, isbn: Look(file_urls=("https://example.org/1.pdf",), isbn_matches=False),
     )
     page = client.post(f"/parent/books/{book}/find", data={"child_id": "1"})
 
@@ -195,7 +219,7 @@ def test_file_is_attached_only_when_the_edition_is_confirmed(
     # ISBN совпал — это та самая книга.
     monkeypatch.setattr(
         "app.web.routes_parent.look_at",
-        lambda url, isbn: Look(file_url="https://example.org/1.pdf", isbn_matches=True),
+        lambda url, isbn: Look(file_urls=("https://example.org/1.pdf",), isbn_matches=True),
     )
     answer = client.post(
         f"/parent/books/{book}/find", data={"child_id": "1"}, follow_redirects=False
@@ -236,7 +260,7 @@ def test_file_behind_registration_is_offered_as_a_link(
 
     monkeypatch.setattr(
         "app.web.routes_parent.look_at",
-        lambda url, isbn: Look(file_url=None, isbn_matches=False),
+        lambda url, isbn: Look(file_urls=(), isbn_matches=False),
     )
 
     parent_login()
@@ -246,6 +270,37 @@ def test_file_behind_registration_is_offered_as_a_link(
     assert "https://example.org/1.html" in page.text
     assert "Математика. 5 класс" in page.text
     assert "за регистрацией" in page.text
+
+
+def test_a_page_with_two_parts_offers_both(client, parent_login, conn_factory, monkeypatch):
+    """Часть 2 пропадала молча: `look_at` возвращал только первую ссылку."""
+    from app.books.search import Look
+    from app.profile.store import add_subject
+    from app.textbooks.store import add_textbook
+
+    with conn_factory() as conn:
+        book = add_textbook(conn, add_subject(conn, 1, "Математика", year=2026), "Математика 5")
+
+    monkeypatch.setattr(
+        "app.web.routes_parent.find",
+        lambda title, authors, grade, kind, isbn: [
+            Candidate(title="Математика. 5 класс", url="https://example.org/1.html")
+        ],
+    )
+    monkeypatch.setattr(
+        "app.web.routes_parent.look_at",
+        lambda url, isbn: Look(
+            file_urls=("https://example.org/part1.pdf", "https://example.org/part2.pdf"),
+            isbn_matches=False,
+        ),
+    )
+    parent_login()
+
+    page = client.post(f"/parent/books/{book}/find", data={"child_id": "1"})
+
+    assert "part1.pdf" in page.text
+    assert "part2.pdf" in page.text
+    assert "Часть 1" in page.text and "Часть 2" in page.text
 
 
 def test_search_finding_nothing_says_so(client, parent_login, conn_factory, monkeypatch):

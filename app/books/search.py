@@ -50,7 +50,14 @@ MAX_PDF_BYTES = 200 * 1024 * 1024
 # Страница книги в каталоге: числовой идентификатор и .html. Служебные адреса
 # (index.php?do=…) и разделы (/5-klass/) под шаблон не попадают.
 _ENTRY = re.compile(r'href="(https://11klasov\.net/\d+-[^"]+\.html)"[^>]*>\s*([^<]{5,200})')
-_FILE = re.compile(r'href="(https?://[^"\s]+\.pdf)"', re.IGNORECASE)
+# Прямая ссылка на PDF или кнопка скачивания каталога. Вторая форма —
+# единственная, что есть на 11klasov: проверено на живом 2026-09-15, прямых
+# `.pdf` на страницах книг нет вовсе. Служебные адреса (`do=register`,
+# `do=lostpassword`) под шаблон не попадают: требуется именно `do=download`.
+_FILE = re.compile(
+    r'href="(https?://[^"\s]+?(?:\.pdf|index\.php\?do=download&(?:amp;)?id=\d+))"',
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -110,9 +117,14 @@ def parse_catalogue(page: str) -> list[Candidate]:
 
 
 def direct_files(page: str) -> list[str]:
-    """Прямые ссылки на PDF со страницы. Пусто — файл за регистрацией."""
+    """Ссылки на файл со страницы, в порядке появления. Пусто — файла нет.
+
+    Порядок важен: у издания в двух частях первая кнопка — первая часть, и
+    родитель выбирает по этому порядку.
+    """
     seen: list[str] = []
-    for url in _FILE.findall(page):
+    for found in _FILE.findall(page):
+        url = html.unescape(found)
         if url not in seen:
             seen.append(url)
     return seen
@@ -162,14 +174,14 @@ def find(
 
 @dataclass(frozen=True)
 class Look:
-    """Что видно на странице кандидата: файл и подтверждение издания."""
+    """Что видно на странице кандидата: файлы и подтверждение издания."""
 
-    file_url: str | None
+    file_urls: tuple[str, ...]
     isbn_matches: bool
 
 
 def look_at(page_url: str, isbn: str | None) -> Look:
-    """Открыть страницу кандидата: есть ли файл и та ли это книга.
+    """Открыть страницу кандидата: какие файлы на ней и та ли это книга.
 
     Совпадение названия изданием не является. У одного учебника бывает
     несколько вёрсток с разной нумерацией задач, и различает их только ISBN —
@@ -177,9 +189,8 @@ def look_at(page_url: str, isbn: str | None) -> Look:
     одинаков у всех, размер и подпись `%PDF` про редакцию не говорят ничего.
     """
     page = _fetch_text(page_url)
-    files = direct_files(page)
     return Look(
-        file_url=files[0] if files else None,
+        file_urls=tuple(direct_files(page)),
         isbn_matches=bool(isbn) and _mentions_isbn(page, isbn),
     )
 
