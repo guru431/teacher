@@ -387,3 +387,22 @@ def test_homework_of_another_child_is_refused(school, conn_factory):
 
     with pytest.raises(NotFound):
         add_homework(conn, 1, theirs, "2026-09-10", "Читать", NOW)
+
+
+def test_a_marked_workbook_does_not_become_the_quiz_topic(school):
+    """Тест «по одной главе» — по учебнику: в тетради страницы упражнений."""
+    from app.textbooks.store import add_chapter, add_textbook, set_current_chapter
+    from app.tutor.homework import current_chapters
+
+    conn, subject = school["conn"], school["subject"]
+    textbook = add_textbook(conn, subject, "Учебник")
+    book_chapter = add_chapter(conn, textbook, "Дроби", number="12")
+    set_current_chapter(conn, textbook, book_chapter)
+
+    workbook = add_textbook(conn, subject, "Тетрадь", kind="workbook")
+    work_chapter = add_chapter(conn, workbook, "Упражнения 1-20", number="1")
+    set_current_chapter(conn, workbook, work_chapter)
+
+    chapters = current_chapters(conn, subject)
+
+    assert [row["title"] for row in chapters] == ["Дроби"]

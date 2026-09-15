@@ -128,12 +128,19 @@ def link_homework_to_task(
 
 
 def current_chapters(conn: sqlite3.Connection, subject_id: int) -> list[sqlite3.Row]:
-    """Отмеченные текущими главы предмета — по одной на книгу."""
+    """Отмеченные текущими главы предмета — по одной на учебник.
+
+    Только учебники: у тетради тоже отмечают место, где сейчас работают, но
+    тема недели, тест по главе и мастерство живут в учебнике. Без этого
+    фильтра тест «по одной главе» составлялся бы по странице упражнений, а
+    `topic` и `mastery` ехали бы за ним.
+    """
     return list(
         conn.execute(
             "SELECT ch.id, ch.title, ch.text, b.title AS book_title"
             " FROM chapter ch JOIN textbook b ON b.id = ch.textbook_id"
-            " WHERE b.subject_id = ? AND ch.is_current = 1 ORDER BY ch.id",
+            " WHERE b.subject_id = ? AND b.kind = 'textbook' AND ch.is_current = 1"
+            " ORDER BY ch.id",
             (subject_id,),
         )
     )

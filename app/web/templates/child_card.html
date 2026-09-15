@@ -1,8 +1,10 @@
 {% extends "base.html" %}
 {% block title %}{{ child['name'] }} · Карточка{% endblock %}
 {% block content %}
-{# Одна книга в списке предмета. Отметка текущей главы — только у учебника:
-   из неё помощник берёт тему недели, и у тетради её не бывает. #}
+{# Одна книга в списке предмета. Текущее место отмечают и у учебника, и у
+   тетради: из главы учебника помощник берёт правило, из места в тетради —
+   где ребёнок сейчас упражняется. Тема недели при этом остаётся за
+   учебником (`current_chapters`). #}
 {% macro book_item(book, with_chapter_form) %}
               <li>
                 <a class="book-title" href="{{ base }}/child/{{ child['id'] }}/book/{{ book['id'] }}">{{ book['title'] }}</a>
@@ -264,7 +266,7 @@
           <dd>
             {% if workbooks[subject['id']] %}
             <ul class="books-list">
-      {% for book in workbooks[subject['id']] %}{{ book_item(book, false) }}{% endfor %}
+      {% for book in workbooks[subject['id']] %}{{ book_item(book, true) }}{% endfor %}
             </ul>
             {% else %}
             <span class="muted">Пока не добавлены</span>

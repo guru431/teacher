@@ -388,15 +388,11 @@ def child_card(
     workbooks = {row["id"]: list_textbooks(conn, row["id"], kind="workbook") for row in subjects}
     all_books = [book for books in (*textbooks.values(), *workbooks.values()) for book in books]
     current = {book["id"]: get_current_chapter(conn, book["id"]) for book in all_books}
-    # Главы нужны только родителю — для выбора текущей прямо здесь, и только у
-    # учебника: тетрадь текущей главой не отмечают. Ребёнку их список не
-    # показывается и не запрашивается.
+    # Главы нужны только родителю — для выбора текущей прямо здесь. Тетрадь в
+    # этом списке наравне с учебником: место, где ребёнок сейчас упражняется,
+    # отмечают и в ней. Ребёнку их список не показывается и не запрашивается.
     chapters = (
-        {
-            book["id"]: list_chapters(conn, book["id"])
-            for books in textbooks.values()
-            for book in books
-        }
+        {book["id"]: list_chapters(conn, book["id"]) for book in all_books}
         if account["role"] == "parent"
         else {}
     )

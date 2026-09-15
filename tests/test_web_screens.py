@@ -214,8 +214,8 @@ def test_child_card_counts_workbooks_apart_from_textbooks(
     assert "Тетрадь по математике 5 класс" in page.text
 
 
-def test_workbook_is_not_offered_as_current_chapter(client, parent_login, conn_factory):
-    """Текущая глава — свойство учебника: из неё помощник берёт тему недели."""
+def test_a_workbook_can_be_marked_as_current(client, parent_login, conn_factory):
+    """Владелец просил отмечать место и в тетради — форма у неё появляется."""
     from app.profile.store import add_subject
     from app.textbooks.store import add_chapter, add_textbook
 
@@ -227,7 +227,7 @@ def test_workbook_is_not_offered_as_current_chapter(client, parent_login, conn_f
     parent_login()
     page = client.get("/child/1")
 
-    assert "Упражнения 1-20" not in page.text
+    assert "Упражнения 1-20" in page.text
 
 
 def test_a_subject_without_a_workbook_says_so(client, parent_login, conn_factory):
