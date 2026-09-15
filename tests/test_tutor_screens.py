@@ -508,3 +508,59 @@ def test_last_years_subjects_leave_the_working_lists(client, parent_login, conn_
     # В настройках видны обе — там и история, и удаление прошлогодней записи.
     setup = client.get("/parent/child/1").text
     assert "прошлый год" in setup
+
+
+def test_a_task_remembers_the_book_and_the_place(client, child_login, conn_factory):
+    from app.profile.store import add_subject
+    from app.textbooks.store import add_textbook
+
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Математика", year=2026)
+        workbook = add_textbook(conn, subject, "Тетрадь", kind="workbook")
+
+    child_login()
+
+    client.post(
+        "/child/1/ask",
+        data={
+            "text": "Сложи 2 и 3",
+            "subject_id": str(subject),
+            "book_id": str(workbook),
+            "place": "с. 14 № 5",
+        },
+        follow_redirects=False,
+    )
+
+    with conn_factory() as conn:
+        task = conn.execute("SELECT * FROM task ORDER BY id DESC LIMIT 1").fetchone()
+    assert task["book_id"] == workbook
+    assert task["place"] == "с. 14 № 5"
+
+
+def test_a_book_of_another_child_is_refused_before_the_model(
+    client, child_login, conn_factory, monkeypatch
+):
+    """Проверка принадлежности идёт до чтения файлов и до вызова модели."""
+    from app.profile.store import add_child, add_subject
+    from app.textbooks.store import add_textbook
+
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Математика", year=2026)
+        other = add_child(
+            conn, "Младший", grade=1, login="doch", password="пароль-дочери", now=NOW
+        )
+        stranger = add_subject(conn, other, "Чтение", year=2026)
+        alien = add_textbook(conn, stranger, "Чужая тетрадь", kind="workbook")
+
+    def explode(*args, **kwargs):
+        raise AssertionError("модель не должна вызываться на чужой книге")
+
+    monkeypatch.setattr("app.tutor.store.ask", explode)
+    child_login()
+
+    answer = client.post(
+        "/child/1/ask",
+        data={"text": "Сложи 2 и 3", "subject_id": str(subject), "book_id": str(alien)},
+    )
+
+    assert answer.status_code == 404

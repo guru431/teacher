@@ -78,6 +78,20 @@
       </select>
     </label>
     {% endif %}
+
+    {% if books %}
+    <label class="field field-wide composer-subject">
+      <span class="field-label">Откуда задание <small>учебник или рабочая тетрадь</small></span>
+      <select name="book_id">
+        <option value="">Не указано</option>
+        {% for book in books %}<option value="{{ book['id'] }}">{{ book['title'] }}{% if book['kind'] == 'workbook' %} · тетрадь{% endif %}</option>{% endfor %}
+      </select>
+    </label>
+    <label class="field composer-subject">
+      <span class="field-label">Где <small>например, с. 14 № 5</small></span>
+      <input name="place" type="text" maxlength="60" placeholder="с. 14 № 5">
+    </label>
+    {% endif %}
   </form>
 
   <p class="card-note">

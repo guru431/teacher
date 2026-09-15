@@ -14,7 +14,7 @@ from app.clock import local_date
 from app.errors import Invalid, NotFound
 from app.llm import LLMUnavailable, ask
 from app.tutor import dialog, guard, numbers
-from app.validation import clean_multiline_text
+from app.validation import PLACE_MAX, clean_multiline_text, clean_optional_text
 
 log = logging.getLogger("teacher.tutor")
 
@@ -55,6 +55,8 @@ def add_task(
     source: str = "text",
     image_path: str | None = None,
     status: str = "ready",
+    book_id: int | None = None,
+    place: str | None = None,
 ) -> int:
     """Завести задачу. `status='draft'` — условие ещё не подтверждено ребёнком.
 
@@ -66,9 +68,11 @@ def add_task(
     """
     own_subject(conn, child_id, subject_id)
     own_chapter(conn, subject_id, chapter_id)
+    own_book(conn, child_id, book_id)
     cursor = conn.execute(
         "INSERT INTO task (child_id, subject_id, chapter_id, source, text, image_path,"
-        " answer, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        " answer, status, book_id, place, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             child_id,
             subject_id,
@@ -78,6 +82,8 @@ def add_task(
             image_path,
             (answer or "").strip()[:ANSWER_MAX] or None,
             status,
+            book_id,
+            clean_optional_text(place, field="Где задание", max_length=PLACE_MAX),
             moment.isoformat(),
         ),
     )
@@ -272,8 +278,9 @@ def drafts_of(conn: sqlite3.Connection, child_id: int, limit: int = 5) -> list[s
 def session_of(conn: sqlite3.Connection, session_id: int, child_id: int) -> sqlite3.Row:
     row = conn.execute(
         "SELECT s.*, t.text AS task_text, t.answer AS task_answer, t.chapter_id,"
-        " t.subject_id, c.grade AS grade"
+        " t.subject_id, t.book_id, t.place, b.title AS book_title, c.grade AS grade"
         " FROM session s JOIN task t ON t.id = s.task_id"
+        " LEFT JOIN textbook b ON b.id = t.book_id"
         " JOIN child c ON c.id = s.child_id"
         " WHERE s.id = ? AND s.child_id = ?",
         (session_id, child_id),

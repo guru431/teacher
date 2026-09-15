@@ -33,6 +33,7 @@ from app.tutor.homework import (
     set_homework_status,
     update_homework,
 )
+from app.textbooks.store import list_textbooks
 from app.tutor.motivation import standing
 from app.vision.store import (
     add_attachment,
@@ -60,6 +61,7 @@ from app.tutor.store import (
     make_practice,
     mark_confused,
     mark_parent_reply_seen,
+    own_book,
     own_subject,
     recent_sessions,
     reopen_with_parent,
@@ -109,12 +111,17 @@ def ask_screen(
     conn: sqlite3.Connection = Depends(get_conn),
 ):
     child = _child_or_404(conn, account, child_id)
+    subjects = list_subjects(conn, child_id)
+    # Книги всех предметов одним списком: ребёнок выбирает ту, из которой
+    # задание, и вид («тетрадь») стоит в подписи, а не отдельным выбором.
+    books = [book for subject in subjects for book in list_textbooks(conn, subject["id"])]
     return templates.TemplateResponse(
         request,
         "tutor_ask.html",
         {
             "child": child,
-            "subjects": list_subjects(conn, child_id),
+            "subjects": subjects,
+            "books": books,
             "sessions": recent_sessions(conn, child_id, limit=8),
             # Распознанные, но не подтверждённые условия. Без этого блока
             # закрытая после OCR вкладка теряла работу модели: обычная история
@@ -134,6 +141,8 @@ def create_task(
     child_id: int,
     text: str = Form(""),
     subject_id: int | None = Form(None),
+    book_id: int | None = Form(None),
+    place: str | None = Form(None),
     files: list[UploadFile] = File(default=[]),
     account: dict = Depends(current_account),
     conn: sqlite3.Connection = Depends(get_conn),
@@ -160,6 +169,9 @@ def create_task(
     # внешний ключ подтверждает существование записи, а не то, что она этого
     # ребёнка, и текст чужой текущей главы уезжал в контекст модели.
     own_subject(conn, child_id, subject_id)
+    # Книга проверяется ПЕРВОЙ вместе с предметом — до чтения файлов и до
+    # единого вызова модели: иначе страница чужой книги уедет в контекст.
+    own_book(conn, child_id, book_id)
     moment = now()
     sent = [item for item in files if item is not None and item.filename]
 
@@ -202,10 +214,11 @@ def create_task(
         source = "text" if text.strip() or not pieces else pieces[0].kind_as_source
 
         # Текущая глава отмеченного учебника — контекст для правила: ребёнок
-        # работает в той главе, которую проходят сейчас.
+        # работает в той главе, которую проходят сейчас. Именно учебника:
+        # место отмечают и в тетради, а правило там не написано.
         chapter = conn.execute(
             "SELECT ch.id FROM chapter ch JOIN textbook b ON b.id = ch.textbook_id"
-            " WHERE ch.is_current = 1 AND b.subject_id = ? LIMIT 1",
+            " WHERE ch.is_current = 1 AND b.subject_id = ? AND b.kind = 'textbook' LIMIT 1",
             (subject_id,),
         ).fetchone() if subject_id else None
 
@@ -217,6 +230,8 @@ def create_task(
             subject_id=subject_id,
             chapter_id=chapter["id"] if chapter else None,
             source=source,
+            book_id=book_id,
+            place=place,
             # Прочитанное моделью подтверждается ребёнком, и до подтверждения
             # это черновик: закрытая вкладка больше не теряет работу модели, а
             # два одновременных «начать» дают один разбор.

@@ -4,6 +4,10 @@
 <section class="task-banner">
   <p class="section-kicker">Разбираем задачу</p>
   <p class="task-text">{{ session['task_text'] }}</p>
+  {# Откуда задание — учебник или тетрадь и место в ней. #}
+  {% if session['place'] or session['book_title'] %}
+  <p class="muted">{{ session['book_title'] or '' }}{% if session['book_title'] and session['place'] %}, {% endif %}{{ session['place'] or '' }}</p>
+  {% endif %}
   <div class="stage-strip" aria-label="Ступень разбора">
     {% for step in range(1, last_stage + 1) %}
     <span class="stage-dot{% if step <= session['stage'] %} is-done{% endif %}{% if step == session['stage'] %} is-now{% endif %}" aria-hidden="true"></span>
