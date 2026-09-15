@@ -54,6 +54,10 @@ STAGE_TITLES = {
 
 LAST_STAGE = 5
 
+# Тетрадь идёт вторым куском и короче учебника: на `gemma4:12b` длина контекста
+# решает, а правило ребёнок должен услышать так, как оно звучит в учебнике.
+WORKBOOK_TEXT_LIMIT = 1500
+
 
 @dataclass(frozen=True)
 class Ask:
@@ -68,6 +72,7 @@ def build(
     task_text: str,
     history: list[tuple[str, str]],
     chapter_text: str | None = None,
+    workbook_text: str | None = None,
     child_note: str | None = None,
 ) -> Ask:
     """Собрать запрос к модели для этой ступени.
@@ -83,6 +88,11 @@ def build(
         system += (
             "\n\nОпирайся на текст главы учебника, который ребёнок сейчас проходит:\n"
             f"{chapter_text[:4000]}"
+        )
+    if workbook_text:
+        system += (
+            "\n\nРебёнок работает в рабочей тетради, вот это место:\n"
+            f"{workbook_text[:WORKBOOK_TEXT_LIMIT]}"
         )
 
     messages = [{"role": "system", "content": system}]

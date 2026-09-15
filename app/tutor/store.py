@@ -6,6 +6,7 @@
 
 import json
 import logging
+import re
 import sqlite3
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -148,6 +149,28 @@ def own_book(
     if row is None:
         raise NotFound("Такой книги нет.")
     return row
+
+
+# «с. 14», «стр. 14», «страница 14». Номер берётся только тогда, когда он
+# назван однозначно: «упражнение 5» — это номер задания, а не страницы, и
+# подставлять по нему чужую страницу хуже, чем не подставлять ничего.
+_PAGE_IN_PLACE = re.compile(r"\b(?:с|стр|страница)\.?\s*(\d{1,4})\b", re.IGNORECASE)
+
+
+def page_text_for(
+    conn: sqlite3.Connection, book_id: int | None, place: str | None
+) -> str | None:
+    """Текст страницы, названной в пометке задачи. `None` — подставлять нечего."""
+    if not book_id or not place:
+        return None
+    found = _PAGE_IN_PLACE.search(place)
+    if not found:
+        return None
+    row = conn.execute(
+        "SELECT text FROM book_page WHERE textbook_id = ? AND number = ?",
+        (book_id, int(found.group(1))),
+    ).fetchone()
+    return (row["text"] or None) if row else None
 
 
 SOLVE = (
@@ -350,12 +373,25 @@ def hint(
         ).fetchone()
         chapter_text = chapter["text"] if chapter else None
 
+    # Тетрадь: сперва названная в пометке страница, иначе отмеченное в тетради
+    # место. Чужая книга сюда не попадёт — `book_id` проверен `own_book` при
+    # заведении задачи.
+    workbook_text = page_text_for(conn, session["book_id"], session["place"])
+    if workbook_text is None and session["book_id"]:
+        current = conn.execute(
+            "SELECT ch.text FROM chapter ch JOIN textbook b ON b.id = ch.textbook_id"
+            " WHERE b.id = ? AND b.kind = 'workbook' AND ch.is_current = 1",
+            (session["book_id"],),
+        ).fetchone()
+        workbook_text = current["text"] if current else None
+
     request = dialog.build(
         stage=stage,
         grade=session["grade"],
         task_text=session["task_text"],
         history=[(row["role"], row["content"]) for row in history(conn, session_id)],
         chapter_text=chapter_text,
+        workbook_text=workbook_text,
         child_note=child_note,
     )
 

@@ -538,3 +538,51 @@ def test_a_book_of_another_child_is_not_found(client, conn_factory, accounts):
             own_book(conn, 1, book)
         assert own_book(conn, 2, book)["id"] == book
         assert own_book(conn, 1, None) is None
+
+
+def test_the_textbook_comes_before_the_workbook_in_the_prompt():
+    """Учебник — источник правила, тетрадь — где сейчас упражняются."""
+    request = dialog.build(
+        stage=2,
+        grade=5,
+        task_text="Сложи 2 и 3",
+        history=[],
+        chapter_text="Правило сложения дробей",
+        workbook_text="Упражнение 5. Сложи числа.",
+    )
+    system = request.messages[0]["content"]
+
+    assert system.index("Правило сложения дробей") < system.index("Упражнение 5")
+
+
+def test_the_workbook_text_is_cut_short():
+    request = dialog.build(
+        stage=1,
+        grade=5,
+        task_text="Задача",
+        history=[],
+        workbook_text="я" * (dialog.WORKBOOK_TEXT_LIMIT + 500),
+    )
+
+    assert "я" * dialog.WORKBOOK_TEXT_LIMIT in request.messages[0]["content"]
+    assert "я" * (dialog.WORKBOOK_TEXT_LIMIT + 1) not in request.messages[0]["content"]
+
+
+def test_the_page_named_in_the_task_goes_into_the_context(client, conn_factory, accounts):
+    """«с. 14» подставляет страницу 14, а не главу целиком."""
+    from app.profile.store import add_subject
+    from app.textbooks.store import add_textbook
+    from app.tutor.store import page_text_for
+
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Математика", year=2026)
+        workbook = add_textbook(conn, subject, "Тетрадь", kind="workbook")
+        conn.execute(
+            "INSERT INTO book_page (textbook_id, number, text, read_at) VALUES (?, ?, ?, ?)",
+            (workbook, 14, "Упражнение 5. Сложи числа.", "2026-09-15T08:00:00+00:00"),
+        )
+        conn.commit()
+
+        assert page_text_for(conn, workbook, "с. 14 № 5") == "Упражнение 5. Сложи числа."
+        assert page_text_for(conn, workbook, "упражнение 5") is None
+        assert page_text_for(conn, workbook, None) is None
