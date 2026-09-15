@@ -230,6 +230,37 @@ def test_workbook_is_not_offered_as_current_chapter(client, parent_login, conn_f
     assert "Упражнения 1-20" not in page.text
 
 
+def test_a_subject_without_a_workbook_says_so(client, parent_login, conn_factory):
+    """У предмета с учебником и без тетради — строка и кнопка «Подобрать»."""
+    from app.profile.store import add_subject
+    from app.textbooks.store import add_textbook
+
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Математика", year=2026)
+        book = add_textbook(conn, subject, "Математика. 5 класс")
+
+    parent_login()
+    page = client.get("/parent/child/1")
+
+    assert "Рабочей тетради нет" in page.text
+    assert f"/parent/books/{book}/companion" in page.text
+
+
+def test_a_subject_with_a_workbook_is_quiet(client, parent_login, conn_factory):
+    from app.profile.store import add_subject
+    from app.textbooks.store import add_textbook
+
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Математика", year=2026)
+        add_textbook(conn, subject, "Математика. 5 класс")
+        add_textbook(conn, subject, "Тетрадь", kind="workbook")
+
+    parent_login()
+    page = client.get("/parent/child/1")
+
+    assert "Рабочей тетради нет" not in page.text
+
+
 def test_parent_adds_a_workbook_through_the_form(client, parent_login, conn_factory):
     from app.profile.store import add_subject
 

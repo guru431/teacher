@@ -204,6 +204,10 @@ def pupil_setup(
                 "row": subject,
                 "textbooks": described["textbook"],
                 "workbooks": described["workbook"],
+                # Учебник есть, тетради нет — это и есть пробел, который
+                # родителю надо показать. Предмет вовсе без книг молчит: там
+                # не хватает не тетради, а учебника.
+                "needs_workbook": bool(described["textbook"]) and not described["workbook"],
                 "past": current_year is not None and subject["year"] < current_year,
             }
         )

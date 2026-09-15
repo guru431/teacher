@@ -234,7 +234,17 @@
 
     <p class="section-kicker">Рабочие тетради</p>
     {% for book in entry['workbooks'] %}{{ book_block(book, false) }}{% endfor %}
-    {% if not entry['workbooks'] %}<p class="muted">Рабочих тетрадей пока нет.</p>{% endif %}
+    {% if not entry['workbooks'] %}
+    {% if entry['needs_workbook'] %}
+    <p class="muted">Рабочей тетради нет.</p>
+    <form method="post" action="{{ base }}/parent/books/{{ entry['textbooks'][0]['row']['id'] }}/companion">
+      <input type="hidden" name="child_id" value="{{ child['id'] }}">
+      <button class="button button-soft button-tiny" type="submit">Подобрать рабочую тетрадь</button>
+    </form>
+    {% else %}
+    <p class="muted">Рабочих тетрадей пока нет.</p>
+    {% endif %}
+    {% endif %}
 
     <details class="setup-card">
       <summary>
