@@ -151,6 +151,7 @@ input:focus, select:focus {
 select { cursor: pointer; }
 .field-row { display: flex; width: 100%; gap: 12px; }
 .muted { color: var(--muted); }
+.warn-inline { color: #a3493e; }
 
 /* Login */
 .login-layout {

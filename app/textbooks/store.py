@@ -253,7 +253,7 @@ def attach_file(
     # повреждённый PDF уносил с собой работающую книгу: путь менялся, старый
     # файл стирался, а разбор падал уже после этого.
     try:
-        verify_pdf(source)
+        pages = verify_pdf(source)
     except NotAPdf as error:
         raise Invalid(f"Этот файл приложить нельзя: {error}.") from None
 
@@ -262,9 +262,14 @@ def attach_file(
     target = target_dir / f"{textbook_id}-{moment.strftime('%Y%m%d-%H%M%S')}.pdf"
     shutil.copyfile(source, target)
 
+    # Число страниц известно уже здесь — `verify_pdf` его посчитал. Прежде оно
+    # записывалось только удавшимся разбором, и у скана, который разобрать
+    # нельзя, экран молчал о размере книги: прикинуть, сколько займёт
+    # распознавание (секунды на страницу), было не по чему.
     conn.execute(
-        "UPDATE textbook SET file_path = ?, parse_status = 'pending' WHERE id = ?",
-        (str(target), textbook_id),
+        "UPDATE textbook SET file_path = ?, parse_status = 'pending', page_count = ?"
+        " WHERE id = ?",
+        (str(target), pages, textbook_id),
     )
     conn.commit()
     # Прежний файл больше ни на что не ссылается: имя нового собирается из

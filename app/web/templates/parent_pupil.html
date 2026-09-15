@@ -52,6 +52,11 @@
         <div>
           <strong>{{ textbook['title'] }}</strong>
           {% if textbook['authors'] %}<small>{{ textbook['authors'] }}</small>{% endif %}
+          {# Пустой ISBN выглядел точно так же, как заполненный, — а отключает
+             он обе проверки издания разом: и поиск файла, и сверку того, что
+             приложили руками. #}
+          {% if textbook['isbn'] %}<small class="muted">ISBN {{ textbook['isbn'] }}</small>
+          {% else %}<small class="warn-inline">ISBN не указан — издание проверить нечем</small>{% endif %}
         </div>
         {# Частично распознанная книга так и называется: прежде `recognise`
            ставил «готово» даже при нуле прочитанных страниц. #}
@@ -171,6 +176,12 @@
             <button class="button button-soft" type="submit">Загрузить и разобрать</button>
           </form>
           <p class="muted">Скан без текстового слоя разобрать нельзя — понадобится распознавание.</p>
+          {# Сам сервис прикладывает найденный файл только при совпавшем ISBN.
+             Руками кладут что угодно — и без ISBN сверить это не с чем. #}
+          {% if not textbook['isbn'] %}
+          <p class="confirm-warning">У книги не указан ISBN: то ли это издание — проверить будет нечем.
+            У одного учебника бывает несколько вёрсток, и в чужой «упражнение 12» — другая задача.</p>
+          {% endif %}
         </details>
 
         <details class="setup-card">

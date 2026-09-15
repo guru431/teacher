@@ -239,6 +239,36 @@ def test_reattaching_a_file_does_not_leave_the_old_one_on_the_share(conn, subjec
     assert second.exists()
 
 
+def test_page_count_is_known_from_the_moment_the_file_is_attached(conn, subject_id, tmp_path):
+    """У скана число страниц оставалось неизвестным, хотя его уже посчитали.
+
+    `verify_pdf` считает страницы ещё в staging, а записывались они только в
+    успешной ветке разбора. Скан текстового слоя не имеет, разбор отвечает
+    «это скан» — и родитель видел «скан без текста» без единой цифры, по
+    которой можно прикинуть, сколько займёт распознавание.
+    """
+    from app.errors import Invalid
+    from app.textbooks.store import attach_file, parse_file
+
+    book = add_textbook(conn, subject_id, "Математика 5")
+    source = tmp_path / "book.pdf"
+    source.write_bytes(PDF_BYTES)
+
+    attach_file(conn, book, source, tmp_path / "files", NOW)
+
+    assert conn.execute(
+        "SELECT page_count FROM textbook WHERE id = ?", (book,)
+    ).fetchone()["page_count"] == 1
+
+    # Неудачный разбор число страниц не отменяет: файл-то на месте.
+    with pytest.raises(Invalid):
+        parse_file(conn, book)
+
+    assert conn.execute(
+        "SELECT page_count FROM textbook WHERE id = ?", (book,)
+    ).fetchone()["page_count"] == 1
+
+
 def test_isbn_is_stored_normalised_and_checked(conn, subject_id):
     """Опечатка в одном знаке даёт формально верный номер чужой книги."""
     from app.errors import Invalid

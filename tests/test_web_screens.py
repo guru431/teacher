@@ -283,3 +283,43 @@ def test_parent_adds_a_workbook_through_the_form(client, parent_login, conn_fact
             "SELECT kind FROM textbook WHERE title = ?", ("Тетрадь по математике",)
         ).fetchone()
     assert row["kind"] == "workbook"
+
+
+def test_a_book_without_an_isbn_says_the_edition_is_unverifiable(
+    client, parent_login, conn_factory
+):
+    """Пустой ISBN выглядел на экране ровно как заполненный.
+
+    ISBN — единственное, чем различаются вёрстки одного учебника, и по нему же
+    сервис решает, приложить ли найденный файл. Незаполненный, он молча
+    отключал обе проверки: в записи «Часть 1» спокойно лежал файл части 2.
+    """
+    from app.profile.store import add_subject
+    from app.textbooks.store import add_textbook
+
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Математика", year=2026)
+        add_textbook(conn, subject, "Математика. 5 класс. Часть 1")
+
+    parent_login()
+    page = client.get("/parent/child/1")
+
+    assert "ISBN не указан" in page.text
+    assert "издание проверить нечем" in page.text
+
+
+def test_a_book_with_an_isbn_shows_it_instead_of_the_warning(
+    client, parent_login, conn_factory
+):
+    from app.profile.store import add_subject
+    from app.textbooks.store import add_textbook
+
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Математика", year=2026)
+        add_textbook(conn, subject, "Математика. 5 класс", isbn="978-5-09-102538-5")
+
+    parent_login()
+    page = client.get("/parent/child/1")
+
+    assert "9785091025385" in page.text
+    assert "ISBN не указан" not in page.text
