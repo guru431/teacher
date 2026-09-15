@@ -377,3 +377,76 @@ def test_a_multi_year_book_can_be_continued_without_ocr_again(conn, subject_id):
     [chapter] = list_chapters(conn, fresh)
     assert chapter["text"] == "Текст про Землю"
     assert chapter["is_current"] == 0, "новый год начинается с другой главы"
+
+
+def test_an_interrupted_recognition_keeps_what_it_read(conn, subject_id, monkeypatch, tmp_path):
+    """Прежде остановка теряла сорок минут работы: страницы копились в памяти."""
+    from app.textbooks import ocr
+
+    pdf = tmp_path / "book.pdf"
+    pdf.write_bytes(PDF_BYTES)
+
+    book = add_textbook(conn, subject_id, "Тетрадь")
+    conn.execute("UPDATE textbook SET file_path = ? WHERE id = ?", (str(pdf), book))
+    conn.commit()
+
+    monkeypatch.setattr(ocr, "render_page", lambda pdf, number, workdir: tmp_path / "p.jpg")
+    (tmp_path / "p.jpg").write_bytes(b"jpeg")
+
+    def read_then_die(conn, image):
+        if read_then_die.seen:
+            raise KeyboardInterrupt
+        read_then_die.seen = True
+        return "Упражнение 1."
+
+    read_then_die.seen = False
+    monkeypatch.setattr(ocr, "read_page", read_then_die)
+    monkeypatch.setattr(ocr, "total_pages", lambda path: 5)
+
+    with pytest.raises(KeyboardInterrupt):
+        ocr.recognise(conn, book, first=1)
+
+    kept = list(conn.execute("SELECT number FROM book_page WHERE textbook_id = ?", (book,)))
+
+    assert [row["number"] for row in kept] == [1]
+
+
+def test_recognition_continues_from_the_first_unread_page(
+    conn, subject_id, monkeypatch, tmp_path
+):
+    from app.textbooks import ocr
+
+    pdf = tmp_path / "book.pdf"
+    pdf.write_bytes(PDF_BYTES)
+    asked = []
+
+    book = add_textbook(conn, subject_id, "Тетрадь")
+    conn.execute("UPDATE textbook SET file_path = ? WHERE id = ?", (str(pdf), book))
+    for number in (1, 2):
+        conn.execute(
+            "INSERT INTO book_page (textbook_id, number, text, read_at) VALUES (?, ?, ?, ?)",
+            (book, number, "прочитано", "2026-09-15T08:00:00+00:00"),
+        )
+    conn.commit()
+
+    monkeypatch.setattr(ocr, "total_pages", lambda path: 4)
+    monkeypatch.setattr(ocr, "render_page", lambda pdf, number, workdir: tmp_path / "p.jpg")
+    (tmp_path / "p.jpg").write_bytes(b"jpeg")
+    monkeypatch.setattr(ocr, "read_page", lambda conn, image: asked.append(1) or "текст")
+
+    ocr.recognise(conn, book)
+
+    pages = [
+        row["number"]
+        for row in conn.execute(
+            "SELECT number FROM book_page WHERE textbook_id = ? ORDER BY number", (book,)
+        )
+    ]
+    state = conn.execute(
+        "SELECT pages_read, parse_status FROM textbook WHERE id = ?", (book,)
+    ).fetchone()
+
+    assert len(asked) == 2, "перечитывать уже прочитанное незачем"
+    assert pages == [1, 2, 3, 4]
+    assert state["pages_read"] == 4
+    assert state["parse_status"] == "done"

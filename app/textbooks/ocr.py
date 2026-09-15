@@ -84,8 +84,48 @@ def read_page(conn, image: Path) -> str | None:
     return reply.text.strip()
 
 
-def recognise(conn, textbook_id: int, *, first: int = 1, last: int | None = None) -> int:
-    """Распознать учебник и разложить по главам. Возвращает число глав."""
+def total_pages(pdf: Path) -> int:
+    """Число страниц в файле. Отдельной функцией — её подменяют тесты."""
+    from pypdf import PdfReader
+
+    return len(PdfReader(str(pdf)).pages)
+
+
+def _store_page(conn, textbook_id: int, number: int, text: str, moment: str) -> None:
+    """Страница ложится в базу сразу — своим коммитом.
+
+    Ради этого и заведена `book_page`: прежде страницы копились в памяти и
+    сохранялись в самом конце, поэтому ctrl-c, обрыв сети или перезагрузка
+    теряли всю работу целиком.
+    """
+    conn.execute(
+        "INSERT OR REPLACE INTO book_page (textbook_id, number, text, read_at)"
+        " VALUES (?, ?, ?, ?)",
+        (textbook_id, number, text, moment),
+    )
+    conn.commit()
+
+
+def _read_pages(conn, textbook_id: int) -> dict[int, str]:
+    return {
+        row["number"]: (row["text"] or "")
+        for row in conn.execute(
+            "SELECT number, text FROM book_page WHERE textbook_id = ? ORDER BY number",
+            (textbook_id,),
+        )
+    }
+
+
+def recognise(
+    conn, textbook_id: int, *, first: int | None = None, last: int | None = None
+) -> int:
+    """Распознать книгу и разложить по главам. Возвращает число глав.
+
+    `first=None` — продолжить с первой непрочитанной страницы: прерванный
+    прогон больше не начинается сначала. Явный `--from-page` перекрывает это,
+    когда кусок надо перечитать заново.
+    """
+    from app.clock import now
     from app.textbooks.pdf import split_into_chapters
     from app.textbooks.store import _store_pieces
 
@@ -98,11 +138,17 @@ def recognise(conn, textbook_id: int, *, first: int = 1, last: int | None = None
         raise Invalid("К учебнику не приложен файл.")
 
     pdf = Path(book["file_path"])
-    from pypdf import PdfReader
-
-    total = len(PdfReader(str(pdf)).pages)
+    total = total_pages(pdf)
     last = min(last or total, total)
-    print(f"«{book['title']}»: страниц {total}, читаю с {first} по {last}")
+    known = _read_pages(conn, textbook_id)
+    start = (
+        first
+        if first is not None
+        else next(
+            (number for number in range(1, last + 1) if number not in known), last + 1
+        )
+    )
+    print(f"«{book['title']}»: страниц {total}, читаю с {start} по {last}")
 
     conn.execute(
         "UPDATE textbook SET parse_status = 'pending', page_count = ? WHERE id = ?",
@@ -118,23 +164,23 @@ def recognise(conn, textbook_id: int, *, first: int = 1, last: int | None = None
     # `except BaseException` ловит ctrl-c и SystemExit, но не жёсткое убийство
     # процесса и не перезагрузку: после них книга остаётся в `pending`, и это
     # брошенное задание видно по статусу — вместе с `pages_read`.
-    pages: list[str] = [""] * (first - 1)
-    read = 0
     try:
         with tempfile.TemporaryDirectory(prefix="ocr-") as tmp:
             workdir = Path(tmp)
-            for number in range(first, last + 1):
+            for number in range(start, last + 1):
                 image = render_page(pdf, number, workdir)
                 text = read_page(conn, image)
                 image.unlink(missing_ok=True)
-                if text is not None:
-                    read += 1
-                pages.append(text or "")
+                if text is None:
+                    # Модель не ответила: строки нет вовсе, и страница попадёт
+                    # в следующий прогон. Пустая строка — другое: «страница
+                    # прочитана, текста на ней нет».
+                    continue
+                _store_page(conn, textbook_id, number, text, now().isoformat())
                 if number % 10 == 0 or number == last:
                     print(f"  страница {number}/{last}", flush=True)
-
-        pieces = split_into_chapters(pages, require_text_layer=False)
     except BaseException:
+        read = len(_read_pages(conn, textbook_id))
         conn.execute(
             "UPDATE textbook SET parse_status = 'failed', pages_read = ? WHERE id = ?",
             (read, textbook_id),
@@ -147,7 +193,8 @@ def recognise(conn, textbook_id: int, *, first: int = 1, last: int | None = None
     # успешных страниц не считал и ставил `done` безусловно: полностью
     # провалившееся распознавание заводило пустую главу «Весь учебник» и
     # объявляло учебник разобранным.
-    if not read:
+    known = _read_pages(conn, textbook_id)
+    if not known:
         conn.execute(
             "UPDATE textbook SET parse_status = 'failed', pages_read = 0 WHERE id = ?",
             (textbook_id,),
@@ -158,12 +205,16 @@ def recognise(conn, textbook_id: int, *, first: int = 1, last: int | None = None
             " модель на storage-host, и повторите."
         )
 
+    # Главы собираются из таблицы, а не из памяти: значит сборку можно
+    # повторить, ничего не распознавая заново.
+    pages = [known.get(number, "") for number in range(1, total + 1)]
+    pieces = split_into_chapters(pages, require_text_layer=False)
     _store_pieces(conn, textbook_id, pieces)
+    read = len(known)
     # Частичный результат называется частичным: прочитан диапазон, а не книга.
-    whole = read == total
     conn.execute(
         "UPDATE textbook SET parse_status = ?, pages_read = ? WHERE id = ?",
-        ("done" if whole else "partial", read, textbook_id),
+        ("done" if read == total else "partial", read, textbook_id),
     )
     conn.commit()
     print(f"страниц прочитано: {read} из {total}")
@@ -179,7 +230,9 @@ def _main() -> None:
         description="распознать сканированный учебник локальной моделью",
     )
     parser.add_argument("--textbook", type=int, required=True, metavar="N")
-    parser.add_argument("--from-page", type=int, default=1, metavar="N")
+    # Без `--from-page` распознавание продолжается с первой непрочитанной
+    # страницы, а не начинается сначала.
+    parser.add_argument("--from-page", type=int, default=None, metavar="N")
     parser.add_argument("--to-page", type=int, default=None, metavar="N")
     args = parser.parse_args()
 
