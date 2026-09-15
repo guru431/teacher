@@ -4,7 +4,7 @@
 <section class="section-block" aria-labelledby="find-title">
   <div class="section-heading">
     <div>
-      <p class="section-kicker">Поиск файла</p>
+      <p class="section-kicker">{% if new_workbook_for %}Рабочая тетрадь{% else %}Поиск файла{% endif %}</p>
       <h1 id="find-title">{{ book['title'] }}</h1>
     </div>
   </div>
@@ -14,8 +14,12 @@
      вёрстку не отличить, а в чужой вёрстке «упражнение 12» — другая задача.
      Найденное показывается целиком — выбросить его значило бы выбросить уже
      сделанную работу и заставить родителя искать то же самое руками. #}
+  {# Одна и та же страница служит двум действиям: приложить файл к уже
+     заведённой книге и завести тетрадь по выбранному кандидату. Адрес формы
+     выбирается один раз, чтобы обе формы ниже не расходились. #}
+  {% set action = (base ~ '/parent/subjects/' ~ new_workbook_for ~ '/workbook') if new_workbook_for else (base ~ '/parent/books/' ~ book['id'] ~ '/attach-url') %}
   <p class="muted">{{ why }} Откройте страницу, проверьте издание — и приложите
-     файл кнопкой или прямой ссылкой на PDF.</p>
+     файл кнопкой{% if not new_workbook_for %} или прямой ссылкой на PDF{% endif %}.</p>
   <ul class="books-list">
     {% for candidate in candidates %}
     <li>
@@ -24,10 +28,11 @@
       {# Размер файла не подписывается: на странице каталога он заявлен
          51.61 Mb при настоящих 8.4 МБ. #}
       {% for file_url in candidate.files %}
-      <form class="inline-form" method="post" action="{{ base }}/parent/books/{{ book['id'] }}/attach-url">
+      <form class="inline-form" method="post" action="{{ action }}">
         <input type="hidden" name="child_id" value="{{ child_id or '' }}">
         <input type="hidden" name="url" value="{{ file_url }}">
         <input type="hidden" name="page_url" value="{{ candidate.row.url }}">
+        {% if new_workbook_for %}<input type="hidden" name="title" value="{{ candidate.row.title }}">{% endif %}
         <button class="button" type="submit">{% if candidate.files|length > 1 %}Часть {{ loop.index }} — приложить{% else %}Это она — приложить{% endif %}</button>
       </form>
       {% endfor %}
@@ -38,7 +43,10 @@
     {% endfor %}
   </ul>
 
-  <form class="compact-form" method="post" action="{{ base }}/parent/books/{{ book['id'] }}/attach-url">
+  {# Книга без страницы каталога заводится обычной формой в карточке ученика —
+     здесь ручная ссылка только для уже заведённой книги. #}
+  {% if not new_workbook_for %}
+  <form class="compact-form" method="post" action="{{ action }}">
     <input type="hidden" name="child_id" value="{{ child_id or '' }}">
     <label class="field field-wide">
       <span class="field-label">Прямая ссылка на PDF</span>
@@ -46,6 +54,7 @@
     </label>
     <button class="button button-primary" type="submit">Скачать и приложить</button>
   </form>
+  {% endif %}
   {% else %}
   <p class="muted">Каталог не нашёл эту книгу. Приложите файл сами — формой в карточке ученика.</p>
   {% endif %}

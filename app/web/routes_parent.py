@@ -879,6 +879,58 @@ def find_book_file(
     )
 
 
+@router.post("/books/{textbook_id}/companion")
+def find_workbook_for(
+    request: Request,
+    textbook_id: int,
+    child_id: int | None = Form(None),
+    conn: sqlite3.Connection = Depends(get_conn),
+):
+    """Подобрать рабочую тетрадь к учебнику.
+
+    Запрос строится из полей самого учебника — владелец так и сказал: список
+    тетрадей берётся «на основании учебников». ISBN не передаётся: у тетради он
+    свой, а чужой увёл бы первую ступень лесенки в заведомо пустую выдачу.
+
+    Заводить запись сразу нельзя: ISBN на страницах каталога нет вовсе, и
+    подтверждение родителя — единственная проверка издания, которая осталась.
+    """
+    book = conn.execute("SELECT * FROM textbook WHERE id = ?", (textbook_id,)).fetchone()
+    if book is None:
+        raise NotFound("Такой книги нет.")
+
+    grade = conn.execute(
+        "SELECT c.grade FROM child c JOIN subject s ON s.child_id = c.id WHERE s.id = ?",
+        (book["subject_id"],),
+    ).fetchone()
+    candidates = find(
+        book["title"], book["authors"], grade["grade"] if grade else None, "workbook", None
+    )
+
+    seen = []
+    for candidate in candidates[:LOOK_AT_CANDIDATES]:
+        look = look_at(candidate.url, None)
+        seen.append({"row": candidate, "files": list(look.file_urls)})
+    seen += [{"row": candidate, "files": []} for candidate in candidates[LOOK_AT_CANDIDATES:]]
+
+    return templates.TemplateResponse(
+        request,
+        "parent_book_find.html",
+        {
+            "book": book,
+            "child_id": child_id,
+            "candidates": seen,
+            "new_workbook_for": book["subject_id"],
+            "why": "Выберите рабочую тетрадь к этому учебнику — издание"
+            " подтверждаете вы: ISBN на страницах каталога нет.",
+            "authenticated": True,
+            "is_parent": True,
+            "active_page": "parent",
+            **template_globals(),
+        },
+    )
+
+
 @router.post("/books/{textbook_id}/attach-url")
 def attach_book_by_url(
     textbook_id: int,

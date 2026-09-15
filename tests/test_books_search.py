@@ -364,6 +364,56 @@ def test_search_finding_nothing_says_so(client, parent_login, conn_factory, monk
     assert "не нашёл" in page.text.lower()
 
 
+def test_a_workbook_is_looked_for_by_the_textbook(client, parent_login, conn_factory, monkeypatch):
+    """Запрос строится из полей учебника: название, класс ребёнка, вид «тетрадь»."""
+    from app.books.search import Look
+    from app.profile.store import add_subject
+    from app.textbooks.store import add_textbook
+
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Математика", year=2026)
+        book = add_textbook(conn, subject, "Математика. 5 класс", authors="Виленкин Н.Я.")
+
+    asked = {}
+
+    def fake_find(title, authors, grade, kind, isbn):
+        asked.update(
+            {"title": title, "authors": authors, "grade": grade, "kind": kind, "isbn": isbn}
+        )
+        return [Candidate(title="Рабочая тетрадь - Виленкина", url="https://example.org/48.html")]
+
+    monkeypatch.setattr("app.web.routes_parent.find", fake_find)
+    monkeypatch.setattr(
+        "app.web.routes_parent.look_at",
+        lambda url, isbn: Look(file_urls=("https://example.org/t.pdf",), isbn_matches=False),
+    )
+    parent_login()
+
+    page = client.post(f"/parent/books/{book}/companion", data={"child_id": "1"})
+
+    assert page.status_code == 200
+    assert asked == {
+        "title": "Математика. 5 класс",
+        "authors": "Виленкин Н.Я.",
+        "grade": 5,
+        "kind": "workbook",
+        "isbn": None,
+    }, "ISBN учебника к тетради не относится"
+    assert f"/parent/subjects/{subject}/workbook" in page.text
+
+
+def test_child_cannot_look_for_workbooks(client, child_login, conn_factory):
+    from app.profile.store import add_subject
+    from app.textbooks.store import add_textbook
+
+    with conn_factory() as conn:
+        book = add_textbook(conn, add_subject(conn, 1, "Математика", year=2026), "Математика 5")
+
+    child_login()
+
+    assert client.post(f"/parent/books/{book}/companion", data={"child_id": "1"}).status_code == 403
+
+
 def test_child_cannot_search_for_files(client, child_login, conn_factory):
     from app.profile.store import add_subject
     from app.textbooks.store import add_textbook

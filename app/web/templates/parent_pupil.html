@@ -45,7 +45,7 @@
 
     {# Разметка книги одна на оба вида: у тетради те же поля, тот же файл и то
        же оглавление. Различается только список, в котором она стоит. #}
-    {% macro book_block(book) %}
+    {% macro book_block(book, can_find_companion) %}
     {% set textbook = book['row'] %}
     <div class="book-block">
       <div class="book-head">
@@ -71,6 +71,15 @@
       <form method="post" action="{{ base }}/parent/books/{{ textbook['id'] }}/find">
         <input type="hidden" name="child_id" value="{{ child['id'] }}">
         <button class="button button-soft button-tiny" type="submit">Найти файл</button>
+      </form>
+      {% endif %}
+
+      {# Тетрадь подбирается от учебника, а не вводится полями: запрос к
+         каталогу собирается из названия, класса и автора этой книги. #}
+      {% if can_find_companion %}
+      <form method="post" action="{{ base }}/parent/books/{{ textbook['id'] }}/companion">
+        <input type="hidden" name="child_id" value="{{ child['id'] }}">
+        <button class="button button-soft button-tiny" type="submit">Подобрать рабочую тетрадь</button>
       </form>
       {% endif %}
 
@@ -220,11 +229,11 @@
     {% endmacro %}
 
     <p class="section-kicker">Учебники</p>
-    {% for book in entry['textbooks'] %}{{ book_block(book) }}{% endfor %}
+    {% for book in entry['textbooks'] %}{{ book_block(book, true) }}{% endfor %}
     {% if not entry['textbooks'] %}<p class="muted">Учебников пока нет.</p>{% endif %}
 
     <p class="section-kicker">Рабочие тетради</p>
-    {% for book in entry['workbooks'] %}{{ book_block(book) }}{% endfor %}
+    {% for book in entry['workbooks'] %}{{ book_block(book, false) }}{% endfor %}
     {% if not entry['workbooks'] %}<p class="muted">Рабочих тетрадей пока нет.</p>{% endif %}
 
     <details class="setup-card">
