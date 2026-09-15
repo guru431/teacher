@@ -402,6 +402,107 @@ def test_a_workbook_is_looked_for_by_the_textbook(client, parent_login, conn_fac
     assert f"/parent/subjects/{subject}/workbook" in page.text
 
 
+def test_a_workbook_is_created_from_the_catalogue(client, parent_login, conn_factory, monkeypatch):
+    from app.books.search import Look
+    from app.profile.store import add_subject
+
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Математика", year=2026)
+
+    monkeypatch.setattr(
+        "app.web.routes_parent.look_at",
+        lambda url, isbn: Look(file_urls=("https://example.org/t.pdf",), isbn_matches=False),
+    )
+    attached = []
+    monkeypatch.setattr(
+        "app.web.routes_parent.attach_from_url",
+        lambda conn, book_id, url, root, moment, page_url=None: attached.append(
+            (book_id, url, page_url)
+        ),
+    )
+    parent_login()
+
+    answer = client.post(
+        f"/parent/subjects/{subject}/workbook",
+        data={
+            "page_url": "https://example.org/20483.html",
+            "title": "Математика. 5 класс. Рабочая тетрадь - Ткачева М.В.",
+            "url": "https://example.org/t.pdf",
+            "child_id": "1",
+        },
+        follow_redirects=False,
+    )
+
+    assert answer.status_code == 303
+    with conn_factory() as conn:
+        books = list(conn.execute("SELECT * FROM textbook WHERE subject_id = ?", (subject,)))
+    assert len(books) == 1
+    assert books[0]["kind"] == "workbook"
+    assert books[0]["title"] == "Математика. 5 класс. Рабочая тетрадь - Ткачева М.В."
+    assert attached == [
+        (books[0]["id"], "https://example.org/t.pdf", "https://example.org/20483.html")
+    ]
+
+
+def test_two_parts_become_two_records(client, parent_login, conn_factory, monkeypatch):
+    """Одна запись — один файл: части учебников уже заведены так же."""
+    from app.books.search import Look
+    from app.profile.store import add_subject
+
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Математика", year=2026)
+
+    monkeypatch.setattr(
+        "app.web.routes_parent.look_at",
+        lambda url, isbn: Look(
+            file_urls=("https://example.org/p1.pdf", "https://example.org/p2.pdf"),
+            isbn_matches=False,
+        ),
+    )
+    monkeypatch.setattr(
+        "app.web.routes_parent.attach_from_url",
+        lambda conn, book_id, url, root, moment, page_url=None: None,
+    )
+    parent_login()
+
+    client.post(
+        f"/parent/subjects/{subject}/workbook",
+        data={"page_url": "https://example.org/20483.html", "title": "Тетрадь", "child_id": "1"},
+        follow_redirects=False,
+    )
+
+    with conn_factory() as conn:
+        titles = [
+            row["title"]
+            for row in conn.execute(
+                "SELECT title FROM textbook WHERE subject_id = ? ORDER BY title", (subject,)
+            )
+        ]
+    assert titles == ["Тетрадь. Часть 1", "Тетрадь. Часть 2"]
+
+
+def test_a_page_without_files_says_so(client, parent_login, conn_factory, monkeypatch):
+    from app.books.search import Look
+    from app.profile.store import add_subject
+
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Математика", year=2026)
+
+    monkeypatch.setattr(
+        "app.web.routes_parent.look_at", lambda url, isbn: Look(file_urls=(), isbn_matches=False)
+    )
+    parent_login()
+
+    answer = client.post(
+        f"/parent/subjects/{subject}/workbook",
+        data={"page_url": "https://example.org/20483.html", "title": "Тетрадь", "child_id": "1"},
+    )
+
+    assert answer.status_code == 400
+    with conn_factory() as conn:
+        assert not list(conn.execute("SELECT id FROM textbook WHERE subject_id = ?", (subject,)))
+
+
 def test_child_cannot_look_for_workbooks(client, child_login, conn_factory):
     from app.profile.store import add_subject
     from app.textbooks.store import add_textbook

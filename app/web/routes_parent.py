@@ -11,7 +11,7 @@ from fastapi.templating import Jinja2Templates
 
 from app.accounts import create_account, end_all_sessions, set_login, set_password
 from app.backup import DEFAULT_KEEP_DAYS
-from app.books.search import attach_from_url, find, look_at
+from app.books.search import attach_from_url, find, is_public_url, look_at
 from app.clock import now, today as local_today
 from app.config import get_settings
 from app.deletion import (
@@ -67,6 +67,7 @@ from app.textbooks.store import (
     update_textbook,
 )
 from app.tutor.store import recent_sessions, waiting_for_an_adult
+from app.validation import TITLE_MAX
 from app.vision.store import (
     export_child_data,
     forget_child_media,
@@ -877,6 +878,47 @@ def find_book_file(
             **template_globals(),
         },
     )
+
+
+@router.post("/subjects/{subject_id}/workbook")
+def add_workbook_from_catalogue(
+    subject_id: int,
+    page_url: str = Form(...),
+    title: str = Form(...),
+    url: str | None = Form(None),
+    child_id: int | None = Form(None),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    """Завести рабочую тетрадь по выбранному родителем кандидату.
+
+    Название берётся из каталога: оно точнее введённого руками и содержит
+    издание («Базовый уровень», «в 2-х частях»).
+
+    Файлов на странице бывает несколько — тогда и записей несколько, по одной
+    на файл, с суффиксом «Часть N»: у нас одна запись = один файл, и части
+    учебников уже заведены так же. Если родитель выбрал конкретный файл
+    кнопкой, заводится ровно он.
+    """
+    subject = conn.execute("SELECT * FROM subject WHERE id = ?", (subject_id,)).fetchone()
+    if subject is None:
+        raise NotFound("Такого предмета нет.")
+    if not is_public_url(page_url):
+        raise Invalid("Такую ссылку открыть нельзя — нужен обычный адрес в интернете.")
+
+    files = [url] if url else list(look_at(page_url, None).file_urls)
+    if not files:
+        raise Invalid("На этой странице файла нет — приложите книгу сами.")
+
+    # Суффикс не влезет в название длиной ровно в предел, поэтому режем заранее:
+    # `clean_text` иначе отвечает 400 на верное действие родителя.
+    stem = title.strip()[: TITLE_MAX - 12]
+    for number, file_url in enumerate(files, start=1):
+        name = stem if len(files) == 1 else f"{stem}. Часть {number}"
+        book_id = add_textbook(conn, subject_id, name, kind="workbook")
+        attach_from_url(
+            conn, book_id, file_url, get_settings().files_root, now(), page_url=page_url
+        )
+    return _back_to_pupil(child_id)
 
 
 @router.post("/books/{textbook_id}/companion")
