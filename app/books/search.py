@@ -356,6 +356,36 @@ def _opener() -> urllib.request.OpenerDirector:
     return opener
 
 
+def _same_site(first: str, second: str) -> bool:
+    """Два адреса одного сайта: совпадают две последние метки имени."""
+    def tail(address: str) -> list[str]:
+        return (urllib.parse.urlparse(address).hostname or "").lower().split(".")[-2:]
+
+    return tail(first) == tail(second) and len(tail(first)) == 2
+
+
+def _page_beside(url: str, page_url: str) -> str:
+    """Адрес страницы книги на том хосте, что раздаёт файл.
+
+    Каталог живёт на двух именах: страницы книг — на `11klasov.net`, файлы —
+    на зеркале `so.11klasov.net`, и кнопка скачивания отдаёт PDF только тогда,
+    когда `Referer` указывает на ЕЁ хост. Замер 2026-09-15: с `Referer` на
+    `11klasov.net` тот же адрес вернул html, с `Referer` на `so.11klasov.net`
+    — PDF на 10.6 МБ; cookie в обоих случаях была одна и та же (её домен
+    `.11klasov.net` покрывает оба имени), так что дело именно в `Referer`.
+
+    Хост подменяется только внутри одного сайта: чужой адрес остаётся как
+    есть и дальше проходит обычную проверку `is_public_url`.
+    """
+    if not _same_site(url, page_url):
+        return page_url
+    file_at = urllib.parse.urlparse(url)
+    page_at = urllib.parse.urlparse(page_url)
+    if file_at.hostname == page_at.hostname:
+        return page_url
+    return page_at._replace(scheme=file_at.scheme, netloc=file_at.netloc).geturl()
+
+
 def fetch_pdf_to(url: str, target: Path, *, page_url: str | None = None) -> int:
     """Скачать PDF по ссылке в файл. Возвращает размер. Сетевой вызов.
 
@@ -369,8 +399,10 @@ def fetch_pdf_to(url: str, target: Path, *, page_url: str | None = None) -> int:
     """
     if not is_public_url(url):
         raise Invalid("Такую ссылку скачать нельзя — нужен обычный адрес в интернете.")
-    if page_url and not is_public_url(page_url):
-        raise Invalid("Такую ссылку скачать нельзя — нужен обычный адрес в интернете.")
+    if page_url:
+        page_url = _page_beside(url, page_url)
+        if not is_public_url(page_url):
+            raise Invalid("Такую ссылку скачать нельзя — нужен обычный адрес в интернете.")
 
     opener = _opener()
     headers = {"User-Agent": AGENT}

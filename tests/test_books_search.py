@@ -637,6 +637,32 @@ def test_the_book_page_is_opened_before_the_file(monkeypatch, tmp_path):
     assert opened[1][1].get("Referer") == "https://example.org/20483-kniga.html"
 
 
+def test_the_page_is_opened_on_the_host_that_serves_the_file():
+    """Страницы книг на 11klasov.net, файлы на зеркале so.11klasov.net.
+
+    Кнопка скачивания отдаёт PDF только с `Referer` на её собственный хост:
+    замер 2026-09-15 — с `Referer` на 11klasov.net возвращался html, с
+    `Referer` на so.11klasov.net тот же адрес отдал PDF на 10.6 МБ.
+    """
+    from app.books.search import _page_beside
+
+    assert _page_beside(
+        "https://so.11klasov.net/index.php?do=download&id=16473",
+        "https://11klasov.net/13546-rabochaja-tetrad.html",
+    ) == "https://so.11klasov.net/13546-rabochaja-tetrad.html"
+
+    # Чужой сайт не переписывается: подмена хоста — приём для одного каталога,
+    # а не общее правило.
+    assert _page_beside(
+        "https://files.example.net/book.pdf", "https://example.org/kniga.html"
+    ) == "https://example.org/kniga.html"
+
+    # Тот же хост — адрес не трогаем вовсе.
+    assert _page_beside(
+        "https://example.org/book.pdf", "https://example.org/kniga.html"
+    ) == "https://example.org/kniga.html"
+
+
 def test_a_page_address_inside_the_house_is_refused(monkeypatch, tmp_path):
     """`page_url` приходит формой наравне с адресом файла — проверяется так же."""
     from app.books import search
