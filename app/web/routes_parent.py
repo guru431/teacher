@@ -11,7 +11,14 @@ from fastapi.templating import Jinja2Templates
 
 from app.accounts import create_account, end_all_sessions, set_login, set_password
 from app.backup import DEFAULT_KEEP_DAYS
-from app.books.search import attach_from_url, find, find_workbook, is_public_url, look_at
+from app.books.search import (
+    COMPANION_WORDS,
+    attach_from_url,
+    find,
+    find_companion,
+    is_public_url,
+    look_at,
+)
 from app.clock import now, today as local_today
 from app.config import get_settings
 from app.deletion import (
@@ -190,24 +197,26 @@ def pupil_setup(
     current_year = active_year(conn, child_id)
     subjects = []
     for subject in list_subjects(conn, child_id, all_years=True):
-        # Учебники и тетради — раздельно: это два разных списка на экране, и
-        # решается разделение запросом, а не разметкой шаблона.
+        # Учебники, тетради и сборники тестов — раздельно: это три разных
+        # списка на экране, и решается разделение запросом, а не разметкой.
         described = {
             kind: [
                 {"row": book, "chapters": list_chapters(conn, book["id"])}
                 for book in list_textbooks(conn, subject["id"], kind=kind)
             ]
-            for kind in ("textbook", "workbook")
+            for kind in ("textbook", "workbook", "tests")
         }
         subjects.append(
             {
                 "row": subject,
                 "textbooks": described["textbook"],
                 "workbooks": described["workbook"],
-                # Учебник есть, тетради нет — это и есть пробел, который
-                # родителю надо показать. Предмет вовсе без книг молчит: там
-                # не хватает не тетради, а учебника.
+                "tests": described["tests"],
+                # Учебник есть, а тетради или тестов нет — это и есть пробел,
+                # который родителю надо показать. Предмет вовсе без книг
+                # молчит: там не хватает не спутника, а учебника.
                 "needs_workbook": bool(described["textbook"]) and not described["workbook"],
+                "needs_tests": bool(described["textbook"]) and not described["tests"],
                 "past": current_year is not None and subject["year"] < current_year,
             }
         )
@@ -864,7 +873,7 @@ def find_book_file(
             # Экран кандидатов служит и подбору тетради (`companion`); здесь
             # режим обычный, и лучше сказать это явно, чем полагаться на
             # `Undefined` в шаблоне.
-            "new_workbook_for": None,
+            "new_book_for": None,
             # Почему не приложили сами — родителю это надо объяснить, иначе
             # список выглядит отказом поиска, а не просьбой подтвердить издание.
             "why": (
@@ -884,16 +893,17 @@ def find_book_file(
     )
 
 
-@router.post("/subjects/{subject_id}/workbook")
-def add_workbook_from_catalogue(
+@router.post("/subjects/{subject_id}/companion")
+def add_companion_from_catalogue(
     subject_id: int,
     page_url: str = Form(...),
     title: str = Form(...),
     url: str | None = Form(None),
+    kind: str = Form("workbook"),
     child_id: int | None = Form(None),
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
-    """Завести рабочую тетрадь по выбранному родителем кандидату.
+    """Завести книгу-спутник (тетрадь или сборник тестов) по выбору родителя.
 
     Название берётся из каталога: оно точнее введённого руками и содержит
     издание («Базовый уровень», «в 2-х частях»).
@@ -903,6 +913,8 @@ def add_workbook_from_catalogue(
     учебников уже заведены так же. Если родитель выбрал конкретный файл
     кнопкой, заводится ровно он.
     """
+    if kind not in COMPANION_WORDS:
+        raise Invalid("Так подбирают только рабочую тетрадь или сборник тестов.")
     subject = conn.execute("SELECT * FROM subject WHERE id = ?", (subject_id,)).fetchone()
     if subject is None:
         raise NotFound("Такого предмета нет.")
@@ -918,7 +930,7 @@ def add_workbook_from_catalogue(
     stem = title.strip()[: TITLE_MAX - 12]
     for number, file_url in enumerate(files, start=1):
         name = stem if len(files) == 1 else f"{stem}. Часть {number}"
-        book_id = add_textbook(conn, subject_id, name, kind="workbook")
+        book_id = add_textbook(conn, subject_id, name, kind=kind)
         attach_from_url(
             conn, book_id, file_url, get_settings().files_root, now(), page_url=page_url
         )
@@ -926,13 +938,14 @@ def add_workbook_from_catalogue(
 
 
 @router.post("/books/{textbook_id}/companion")
-def find_workbook_for(
+def find_companion_for(
     request: Request,
     textbook_id: int,
+    kind: str = Form("workbook"),
     child_id: int | None = Form(None),
     conn: sqlite3.Connection = Depends(get_conn),
 ):
-    """Подобрать рабочую тетрадь к учебнику.
+    """Подобрать к учебнику его спутника — рабочую тетрадь или сборник тестов.
 
     Список тетрадей берётся «на основании учебников» — так сказал владелец, —
     но САМ ЗАПРОС собирается из предмета и класса, а не из названия учебника:
@@ -941,12 +954,14 @@ def find_workbook_for(
     работают дальше, в ранжировании: в заголовке тетради пишут, к какому
     учебнику она.
 
-    ISBN не передаётся: у тетради он свой, а чужой увёл бы поиск в заведомо
+    ISBN не передаётся: у спутника он свой, а чужой увёл бы поиск в заведомо
     пустую выдачу.
 
     Заводить запись сразу нельзя: ISBN на страницах каталога нет вовсе, и
     подтверждение родителя — единственная проверка издания, которая осталась.
     """
+    if kind not in COMPANION_WORDS:
+        raise Invalid("Так подбирают только рабочую тетрадь или сборник тестов.")
     book = conn.execute("SELECT * FROM textbook WHERE id = ?", (textbook_id,)).fetchone()
     if book is None:
         raise NotFound("Такой книги нет.")
@@ -956,10 +971,11 @@ def find_workbook_for(
         " WHERE s.id = ?",
         (book["subject_id"],),
     ).fetchone()
-    candidates = find_workbook(
+    candidates = find_companion(
         about["subject"] if about else book["title"],
         book["authors"],
         about["grade"] if about else None,
+        kind,
     )
 
     seen = []
@@ -975,8 +991,10 @@ def find_workbook_for(
             "book": book,
             "child_id": child_id,
             "candidates": seen,
-            "new_workbook_for": book["subject_id"],
-            "why": "Выберите рабочую тетрадь к этому учебнику — издание"
+            "new_book_for": book["subject_id"],
+            "new_book_kind": kind,
+            "new_book_word": COMPANION_WORDS[kind],
+            "why": f"Выберите {COMPANION_WORDS[kind]} к этому учебнику — издание"
             " подтверждаете вы: ISBN на страницах каталога нет.",
             "authenticated": True,
             "is_parent": True,

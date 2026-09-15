@@ -390,14 +390,14 @@ def test_a_workbook_query_is_built_from_the_subject():
     тетрадей. Окончание режется потому, что в заголовке предмет стоит в
     косвенном падеже: «рабочая тетрадь ПО МАТЕМАТИКЕ».
     """
-    from app.books.search import workbook_queries
+    from app.books.search import companion_queries
 
-    assert workbook_queries("Математика", 5) == [
+    assert companion_queries("Математика", 5) == [
         "рабочая тетрадь Математик 5 класс",
         "Математик 5 класс рабочая тетрадь",
     ]
-    assert workbook_queries("Русский язык", 5)[0] == "рабочая тетрадь Русск язык 5 класс"
-    assert workbook_queries("Биология", None) == [
+    assert companion_queries("Русский язык", 5)[0] == "рабочая тетрадь Русск язык 5 класс"
+    assert companion_queries("Биология", None) == [
         "рабочая тетрадь Биологи",
         "Биологи рабочая тетрадь",
     ]
@@ -424,7 +424,7 @@ def test_both_orders_are_asked_and_their_answers_joined(monkeypatch):
     }
     monkeypatch.setattr(module, "search", lambda query: answers[query])
 
-    found = module.find_workbook("Математика", None, 5)
+    found = module.find_companion("Математика", None, 5)
 
     assert [item.url for item in found] == [
         "https://11klasov.net/48.html",
@@ -451,11 +451,13 @@ def test_a_workbook_is_looked_for_by_the_subject(client, parent_login, conn_fact
 
     asked = {}
 
-    def fake_find(subject_name, authors, grade):
-        asked.update({"subject": subject_name, "authors": authors, "grade": grade})
+    def fake_find(subject_name, authors, grade, kind):
+        asked.update(
+            {"subject": subject_name, "authors": authors, "grade": grade, "kind": kind}
+        )
         return [Candidate(title="Рабочая тетрадь - Виленкина", url="https://example.org/48.html")]
 
-    monkeypatch.setattr("app.web.routes_parent.find_workbook", fake_find)
+    monkeypatch.setattr("app.web.routes_parent.find_companion", fake_find)
     monkeypatch.setattr(
         "app.web.routes_parent.look_at",
         lambda url, isbn: Look(file_urls=("https://example.org/t.pdf",), isbn_matches=False),
@@ -469,8 +471,9 @@ def test_a_workbook_is_looked_for_by_the_subject(client, parent_login, conn_fact
         "subject": "Математика",
         "authors": "Виленкин Н.Я.",
         "grade": 5,
+        "kind": "workbook",
     }, "название учебника и его ISBN к тетради не относятся"
-    assert f"/parent/subjects/{subject}/workbook" in page.text
+    assert f"/parent/subjects/{subject}/companion" in page.text
 
 
 def test_a_workbook_is_created_from_the_catalogue(client, parent_login, conn_factory, monkeypatch):
@@ -494,7 +497,7 @@ def test_a_workbook_is_created_from_the_catalogue(client, parent_login, conn_fac
     parent_login()
 
     answer = client.post(
-        f"/parent/subjects/{subject}/workbook",
+        f"/parent/subjects/{subject}/companion",
         data={
             "page_url": "https://example.org/20483.html",
             "title": "Математика. 5 класс. Рабочая тетрадь - Ткачева М.В.",
@@ -537,7 +540,7 @@ def test_two_parts_become_two_records(client, parent_login, conn_factory, monkey
     parent_login()
 
     client.post(
-        f"/parent/subjects/{subject}/workbook",
+        f"/parent/subjects/{subject}/companion",
         data={"page_url": "https://example.org/20483.html", "title": "Тетрадь", "child_id": "1"},
         follow_redirects=False,
     )
@@ -565,7 +568,7 @@ def test_a_page_without_files_says_so(client, parent_login, conn_factory, monkey
     parent_login()
 
     answer = client.post(
-        f"/parent/subjects/{subject}/workbook",
+        f"/parent/subjects/{subject}/companion",
         data={"page_url": "https://example.org/20483.html", "title": "Тетрадь", "child_id": "1"},
     )
 
@@ -743,3 +746,91 @@ def test_a_file_is_streamed_to_disk_and_cut_at_the_limit(monkeypatch, tmp_path):
     target = tmp_path / "book.pdf"
     with pytest.raises(Invalid, match="больше 200 МБ"):
         search.fetch_pdf_to("https://example.org/book.pdf", target)
+
+
+def test_tests_are_asked_for_by_their_own_word():
+    """Сборник тестов подбирается так же, как тетрадь, — другим словом."""
+    from app.books.search import companion_queries
+
+    assert companion_queries("Математика", 5, "tests") == [
+        "тесты Математик 5 класс",
+        "Математик 5 класс тесты",
+    ]
+
+
+def test_a_test_book_is_looked_for_and_created(client, parent_login, conn_factory, monkeypatch):
+    """Вид книги идёт от кнопки до записи: подбор — экран — заведение."""
+    from app.books.search import Look
+    from app.profile.store import add_subject
+    from app.textbooks.store import add_textbook
+
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Математика", year=2026)
+        book = add_textbook(conn, subject, "Математика. 5 класс", authors="Виленкин Н.Я.")
+
+    asked = {}
+
+    def fake_find(subject_name, authors, grade, kind):
+        asked["kind"] = kind
+        return [
+            Candidate(
+                title="Тесты по математике. 5 класс - Рудницкая В.Н.",
+                url="https://example.org/2710.html",
+            )
+        ]
+
+    monkeypatch.setattr("app.web.routes_parent.find_companion", fake_find)
+    monkeypatch.setattr(
+        "app.web.routes_parent.look_at",
+        lambda url, isbn: Look(file_urls=("https://example.org/t.pdf",), isbn_matches=False),
+    )
+    monkeypatch.setattr(
+        "app.web.routes_parent.attach_from_url",
+        lambda conn, book_id, url, root, moment, page_url=None: None,
+    )
+    parent_login()
+
+    page = client.post(f"/parent/books/{book}/companion", data={"child_id": "1", "kind": "tests"})
+
+    assert asked["kind"] == "tests"
+    assert "тесты" in page.text.lower()
+
+    answer = client.post(
+        f"/parent/subjects/{subject}/companion",
+        data={
+            "page_url": "https://example.org/2710.html",
+            "title": "Тесты по математике. 5 класс - Рудницкая В.Н.",
+            "url": "https://example.org/t.pdf",
+            "kind": "tests",
+            "child_id": "1",
+        },
+        follow_redirects=False,
+    )
+
+    assert answer.status_code == 303
+    with conn_factory() as conn:
+        row = conn.execute(
+            "SELECT kind, title FROM textbook WHERE subject_id = ? ORDER BY id DESC LIMIT 1",
+            (subject,),
+        ).fetchone()
+    assert row["kind"] == "tests"
+
+
+def test_an_unknown_companion_kind_is_refused(client, parent_login, conn_factory):
+    """Вид приходит формой — значит, прислать могут что угодно."""
+    from app.profile.store import add_subject
+    from app.textbooks.store import add_textbook
+
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Математика", year=2026)
+        book = add_textbook(conn, subject, "Математика. 5 класс")
+
+    parent_login()
+
+    assert client.post(
+        f"/parent/books/{book}/companion", data={"child_id": "1", "kind": "atlas"}
+    ).status_code == 400
+    assert client.post(
+        f"/parent/subjects/{subject}/companion",
+        data={"page_url": "https://example.org/1.html", "title": "Атлас", "kind": "atlas"},
+    ).status_code == 400

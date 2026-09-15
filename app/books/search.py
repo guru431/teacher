@@ -178,7 +178,12 @@ def _stem(word: str) -> str:
     return word
 
 
-def workbook_queries(subject: str, grade: int | None) -> list[str]:
+# Как называется книга-спутник в заголовках каталога. Тетрадь и сборник тестов
+# подбираются к учебнику одинаково, и различаются ровно этим словом.
+COMPANION_WORDS = {"workbook": "рабочая тетрадь", "tests": "тесты"}
+
+
+def companion_queries(subject: str, grade: int | None, kind: str = "workbook") -> list[str]:
     """Два уклада заголовка. Каталог ищет слова В ТОМ ЖЕ ПОРЯДКЕ, что в запросе.
 
     Строится из названия ПРЕДМЕТА, а не учебника. Название учебника длиннее
@@ -195,10 +200,14 @@ def workbook_queries(subject: str, grade: int | None) -> list[str]:
     по математике первый нашёл 3 тетради, второй 10, и тетрадь Ткачёвой к
     нынешнему учебнику пятого класса была видна ТОЛЬКО второму. Поэтому
     спрашивается и то и другое.
+
+    `kind` выбирает слово: тетрадь или сборник тестов. Больше между ними
+    разницы нет — обе книги ищутся к предмету и классу.
     """
-    stem = " ".join(_stem(word) for word in _fold(subject).split())
+    word = COMPANION_WORDS[kind]
+    stem = " ".join(_stem(part) for part in _fold(subject).split())
     tail = f" {grade} класс" if grade else ""
-    return [f"рабочая тетрадь {stem}{tail}", f"{stem}{tail} рабочая тетрадь"]
+    return [f"{word} {stem}{tail}", f"{stem}{tail} {word}"]
 
 
 def rank_by_author(candidates: list[Candidate], authors: str | None) -> list[Candidate]:
@@ -239,10 +248,13 @@ def find(
     return []
 
 
-def find_workbook(
-    subject: str, authors: str | None = None, grade: int | None = None
+def find_companion(
+    subject: str,
+    authors: str | None = None,
+    grade: int | None = None,
+    kind: str = "workbook",
 ) -> list[Candidate]:
-    """Найти рабочую тетрадь к предмету. Сетевой вызов.
+    """Найти книгу-спутник к предмету — тетрадь или сборник тестов. Сетевой вызов.
 
     Отдельно от `find`, потому что ищется не эта книга, а СОСЕДНЯЯ к ней:
     запрос собирается из предмета и класса, а название и автор учебника
@@ -255,7 +267,7 @@ def find_workbook(
     тетрадь, которая подходит к нынешнему учебнику.
     """
     found: dict[str, Candidate] = {}
-    for query in workbook_queries(subject, grade):
+    for query in companion_queries(subject, grade, kind):
         for candidate in search(query):
             found.setdefault(candidate.url, candidate)
     return rank_by_author(list(found.values()), authors)[:MAX_CANDIDATES]

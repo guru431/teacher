@@ -1,5 +1,8 @@
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
+
+import pytest
 
 from app.db import connect, migrate
 
@@ -149,3 +152,69 @@ def test_pages_of_a_book_are_stored_per_page(client, conn_factory, accounts):
 
     assert len(rows) == 1
     assert rows[0]["text"].endswith("быстрее.")
+
+
+def test_the_kind_rebuild_keeps_chapters_and_links(tmp_path):
+    """Пересборка `textbook` не должна унести главы: DROP TABLE каскадирует.
+
+    Проверено на модели: наивная пересборка при включённых внешних ключах
+    удаляет все главы книг и обнуляет `task.book_id`. Миграция 016 выключает
+    их на время пересборки, и этот тест сторожит, что так и осталось.
+    """
+    import shutil
+
+    # Схема без последней миграции: тем же `migrate`, но по каталогу без неё —
+    # иначе 004 не находит `normalise_login`, которую регистрирует он сам.
+    earlier = tmp_path / "earlier"
+    earlier.mkdir()
+    for path in MIGRATIONS.glob("*.sql"):
+        if not path.name.startswith("016"):
+            shutil.copyfile(path, earlier / path.name)
+
+    conn = connect(tmp_path / "t.db")
+    migrate(conn, earlier)
+
+    child = conn.execute(
+        "INSERT INTO child (name, grade) VALUES ('Старший', 5) RETURNING id"
+    ).fetchone()[0]
+    subject = conn.execute(
+        "INSERT INTO subject (child_id, name, year) VALUES (?, 'Математика', 2026) RETURNING id",
+        (child,),
+    ).fetchone()[0]
+    book = conn.execute(
+        "INSERT INTO textbook (subject_id, title) VALUES (?, 'Математика 5') RETURNING id",
+        (subject,),
+    ).fetchone()[0]
+    conn.execute("INSERT INTO chapter (textbook_id, title) VALUES (?, 'Дроби')", (book,))
+    task = conn.execute(
+        "INSERT INTO task (child_id, source, text, book_id, place, created_at)"
+        " VALUES (?, 'text', 'Задача', ?, 'с. 14', ?) RETURNING id",
+        (child, book, NOW.isoformat()),
+    ).fetchone()[0]
+    conn.commit()
+
+    applied = migrate(conn, MIGRATIONS)
+
+    assert any(name.startswith("016") for name in applied)
+    assert conn.execute("SELECT COUNT(*) FROM chapter").fetchone()[0] == 1, "главы на месте"
+    kept = conn.execute("SELECT book_id, place FROM task WHERE id = ?", (task,)).fetchone()
+    assert (kept["book_id"], kept["place"]) == (book, "с. 14"), "пометка задачи цела"
+    assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1, "ключи снова включены"
+    assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+
+    # Ради чего всё затевалось: третий вид книги теперь допустим.
+    conn.execute(
+        "INSERT INTO textbook (subject_id, title, kind) VALUES (?, 'Тесты', 'tests')",
+        (subject,),
+    )
+    conn.commit()
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "INSERT INTO textbook (subject_id, title, kind) VALUES (?, 'Атлас', 'atlas')",
+            (subject,),
+        )
+
+    # А каскад по книге пережил пересборку.
+    conn.execute("DELETE FROM textbook WHERE id = ?", (book,))
+    conn.commit()
+    assert conn.execute("SELECT COUNT(*) FROM chapter").fetchone()[0] == 0

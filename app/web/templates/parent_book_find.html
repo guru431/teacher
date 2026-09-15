@@ -4,7 +4,7 @@
 <section class="section-block" aria-labelledby="find-title">
   <div class="section-heading">
     <div>
-      <p class="section-kicker">{% if new_workbook_for %}Рабочая тетрадь{% else %}Поиск файла{% endif %}</p>
+      <p class="section-kicker">{% if new_book_for %}{{ new_book_word|capitalize }}{% else %}Поиск файла{% endif %}</p>
       <h1 id="find-title">{{ book['title'] }}</h1>
     </div>
   </div>
@@ -17,9 +17,9 @@
   {# Одна и та же страница служит двум действиям: приложить файл к уже
      заведённой книге и завести тетрадь по выбранному кандидату. Адрес формы
      выбирается один раз, чтобы обе формы ниже не расходились. #}
-  {% set action = (base ~ '/parent/subjects/' ~ new_workbook_for ~ '/workbook') if new_workbook_for else (base ~ '/parent/books/' ~ book['id'] ~ '/attach-url') %}
+  {% set action = (base ~ '/parent/subjects/' ~ new_book_for ~ '/companion') if new_book_for else (base ~ '/parent/books/' ~ book['id'] ~ '/attach-url') %}
   <p class="muted">{{ why }} Откройте страницу, проверьте издание — и приложите
-     файл кнопкой{% if not new_workbook_for %} или прямой ссылкой на PDF{% endif %}.</p>
+     файл кнопкой{% if not new_book_for %} или прямой ссылкой на PDF{% endif %}.</p>
   <ul class="books-list">
     {% for candidate in candidates %}
     <li>
@@ -32,7 +32,7 @@
         <input type="hidden" name="child_id" value="{{ child_id or '' }}">
         <input type="hidden" name="url" value="{{ file_url }}">
         <input type="hidden" name="page_url" value="{{ candidate.row.url }}">
-        {% if new_workbook_for %}<input type="hidden" name="title" value="{{ candidate.row.title }}">{% endif %}
+        {% if new_book_for %}<input type="hidden" name="title" value="{{ candidate.row.title }}"><input type="hidden" name="kind" value="{{ new_book_kind }}">{% endif %}
         <button class="button" type="submit">{% if candidate.files|length > 1 %}Часть {{ loop.index }} — приложить{% else %}Это она — приложить{% endif %}</button>
       </form>
       {% endfor %}
@@ -45,7 +45,7 @@
 
   {# Книга без страницы каталога заводится обычной формой в карточке ученика —
      здесь ручная ссылка только для уже заведённой книги. #}
-  {% if not new_workbook_for %}
+  {% if not new_book_for %}
   <form class="compact-form" method="post" action="{{ action }}">
     <input type="hidden" name="child_id" value="{{ child_id or '' }}">
     <label class="field field-wide">

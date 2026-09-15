@@ -170,6 +170,18 @@ KINDS: dict[str, Kind] = {
         " AND NOT EXISTS (SELECT 1 FROM textbook o WHERE o.file_path = b.file_path"
         "  AND o.id <> b.id)",
     ),
+    # И третье слово той же таблицы: «Удалить учебник?» над сборником тестов
+    # читается так же неверно, как над тетрадью.
+    "tests": Kind(
+        what="сборник тестов",
+        table="textbook",
+        title_sql="SELECT title FROM textbook WHERE id = ?",
+        dependants=(("глав", "SELECT COUNT(*) FROM chapter WHERE textbook_id = ?"),),
+        files_sql="SELECT b.file_path FROM textbook b"
+        " WHERE b.id = ? AND b.file_path IS NOT NULL"
+        " AND NOT EXISTS (SELECT 1 FROM textbook o WHERE o.file_path = b.file_path"
+        "  AND o.id <> b.id)",
+    ),
     "chapter": Kind(
         what="главу",
         table="chapter",

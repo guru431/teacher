@@ -5,7 +5,7 @@
 <section class="section-block" aria-labelledby="book-title">
   <div class="section-heading">
     <div>
-      <p class="section-kicker">{% if book['kind'] == 'workbook' %}Рабочая тетрадь{% else %}Учебник{% endif %}</p>
+      <p class="section-kicker">{% if book['kind'] == 'workbook' %}Рабочая тетрадь{% elif book['kind'] == 'tests' %}Сборник тестов{% else %}Учебник{% endif %}</p>
       <h1 id="book-title">{{ book['title'] }}</h1>
       {% if book['authors'] %}<p class="muted">{{ book['authors'] }}{% if book['year'] %}, {{ book['year'] }}{% endif %}</p>{% endif %}
     </div>

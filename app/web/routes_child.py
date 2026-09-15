@@ -382,11 +382,15 @@ def child_card(
     # полугодии ребёнок читал «Каникулы» в обычный учебный день.
     today_period = period_on(conn, child_id, today)
     ahead = _next_school_day(conn, child_id, today)
-    # Два списка, а не один с фильтром в шаблоне: раздельный учёт — это то, что
+    # Три списка, а не один с фильтром в шаблоне: раздельный учёт — это то, что
     # видит родитель, и решаться он должен запросом, а не разметкой.
     textbooks = {row["id"]: list_textbooks(conn, row["id"], kind="textbook") for row in subjects}
     workbooks = {row["id"]: list_textbooks(conn, row["id"], kind="workbook") for row in subjects}
-    all_books = [book for books in (*textbooks.values(), *workbooks.values()) for book in books]
+    tests = {row["id"]: list_textbooks(conn, row["id"], kind="tests") for row in subjects}
+    all_books = [
+        book for books in (*textbooks.values(), *workbooks.values(), *tests.values())
+        for book in books
+    ]
     current = {book["id"]: get_current_chapter(conn, book["id"]) for book in all_books}
     # Главы нужны только родителю — для выбора текущей прямо здесь. Тетрадь в
     # этом списке наравне с учебником: место, где ребёнок сейчас упражняется,
@@ -435,6 +439,7 @@ def child_card(
             ),
             "textbooks": textbooks,
             "workbooks": workbooks,
+            "tests": tests,
             "current": current,
             "chapters": chapters,
             # Карточку открывают и ребёнок, и родитель, а вид задан ребёнком:

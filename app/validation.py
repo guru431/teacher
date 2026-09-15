@@ -33,7 +33,7 @@ NOTE_MAX = 200
 WEEKDAY_MIN, WEEKDAY_MAX = 1, 7
 LESSON_NO_MIN, LESSON_NO_MAX = 0, 12
 WEEK_PARITIES = ("every", "odd", "even")
-BOOK_KINDS = ("textbook", "workbook")
+BOOK_KINDS = ("textbook", "workbook", "tests")
 # «с. 14 № 5», «упр. 12», «задание 3 (б)» — запись у каждого предмета своя,
 # поэтому место хранится строкой и на части не разбирается.
 PLACE_MAX = 60
@@ -247,12 +247,12 @@ def clean_isbn(value: str | None) -> str | None:
 
 
 def clean_book_kind(value: str | None) -> str:
-    """Вид книги: учебник или рабочая тетрадь.
+    """Вид книги: учебник, рабочая тетрадь или сборник тестов.
 
     Пусто — учебник: так заведены все записи до появления тетрадей, и так
     приходит форма, в которой поле не показывают.
     """
     kind = (value or "textbook").strip()
     if kind not in BOOK_KINDS:
-        raise Invalid("Вид книги — учебник или рабочая тетрадь.")
+        raise Invalid("Вид книги — учебник, рабочая тетрадь или сборник тестов.")
     return kind

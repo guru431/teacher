@@ -79,7 +79,13 @@
       {% if can_find_companion %}
       <form method="post" action="{{ base }}/parent/books/{{ textbook['id'] }}/companion">
         <input type="hidden" name="child_id" value="{{ child['id'] }}">
+        <input type="hidden" name="kind" value="workbook">
         <button class="button button-soft button-tiny" type="submit">Подобрать рабочую тетрадь</button>
+      </form>
+      <form method="post" action="{{ base }}/parent/books/{{ textbook['id'] }}/companion">
+        <input type="hidden" name="child_id" value="{{ child['id'] }}">
+        <input type="hidden" name="kind" value="tests">
+        <button class="button button-soft button-tiny" type="submit">Подобрать тесты</button>
       </form>
       {% endif %}
 
@@ -239,6 +245,7 @@
     <p class="muted">Рабочей тетради нет.</p>
     <form method="post" action="{{ base }}/parent/books/{{ entry['textbooks'][0]['row']['id'] }}/companion">
       <input type="hidden" name="child_id" value="{{ child['id'] }}">
+      <input type="hidden" name="kind" value="workbook">
       <button class="button button-soft button-tiny" type="submit">Подобрать рабочую тетрадь</button>
     </form>
     {% else %}
@@ -246,10 +253,27 @@
     {% endif %}
     {% endif %}
 
+    {# Сборник тестов — третий вид: тетрадь ведут по ходу темы, тестами
+       проверяют её в конце, и смешивать их в одном списке незачем. #}
+    <p class="section-kicker">Тесты</p>
+    {% for book in entry['tests'] %}{{ book_block(book, false) }}{% endfor %}
+    {% if not entry['tests'] %}
+    {% if entry['needs_tests'] %}
+    <p class="muted">Сборника тестов нет.</p>
+    <form method="post" action="{{ base }}/parent/books/{{ entry['textbooks'][0]['row']['id'] }}/companion">
+      <input type="hidden" name="child_id" value="{{ child['id'] }}">
+      <input type="hidden" name="kind" value="tests">
+      <button class="button button-soft button-tiny" type="submit">Подобрать тесты</button>
+    </form>
+    {% else %}
+    <p class="muted">Сборников тестов пока нет.</p>
+    {% endif %}
+    {% endif %}
+
     <details class="setup-card">
       <summary>
         <span class="setup-number setup-mint">+</span>
-        <span><strong>Книга по предмету</strong><small>Учебник или рабочая тетрадь</small></span>
+        <span><strong>Книга по предмету</strong><small>Учебник, тетрадь или тесты</small></span>
         <span class="summary-arrow" aria-hidden="true">⌄</span>
       </summary>
       <form class="compact-form" method="post" action="{{ base }}/parent/textbooks">
@@ -276,6 +300,7 @@
           <select name="kind">
             <option value="textbook">Учебник</option>
             <option value="workbook">Рабочая тетрадь</option>
+            <option value="tests">Сборник тестов</option>
           </select>
         </label>
         <button class="button button-soft" type="submit">Добавить книгу</button>
