@@ -124,3 +124,28 @@ def test_rebuilding_the_message_table_keeps_the_history(tmp_path):
     conn.execute("DELETE FROM session WHERE id = ?", (session,))
     conn.commit()
     assert conn.execute("SELECT COUNT(*) FROM message").fetchone()[0] == 0
+
+
+def test_pages_of_a_book_are_stored_per_page(client, conn_factory, accounts):
+    from app.profile.store import add_subject
+    from app.textbooks.store import add_textbook
+
+    with conn_factory() as conn:
+        book = add_textbook(conn, add_subject(conn, 1, "Математика", year=2026), "Тетрадь")
+        conn.execute(
+            "INSERT INTO book_page (textbook_id, number, text, read_at) VALUES (?, ?, ?, ?)",
+            (book, 14, "Упражнение 5. Сложи числа.", "2026-09-15T08:00:00+00:00"),
+        )
+        conn.commit()
+
+        # Повторное чтение той же страницы заменяет её, а не двоит.
+        conn.execute(
+            "INSERT OR REPLACE INTO book_page (textbook_id, number, text, read_at)"
+            " VALUES (?, ?, ?, ?)",
+            (book, 14, "Упражнение 5. Сложи числа быстрее.", "2026-09-15T09:00:00+00:00"),
+        )
+        conn.commit()
+        rows = list(conn.execute("SELECT * FROM book_page WHERE textbook_id = ?", (book,)))
+
+    assert len(rows) == 1
+    assert rows[0]["text"].endswith("быстрее.")

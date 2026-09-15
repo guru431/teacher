@@ -123,6 +123,27 @@ def own_chapter(
     return row
 
 
+def own_book(
+    conn: sqlite3.Connection, child_id: int, book_id: int | None
+) -> sqlite3.Row | None:
+    """Книга этого ребёнка. Чужая — 404, как и чужой предмет.
+
+    Цепочка `textbook → subject → child`. Без неё подставленный в форму чужой
+    `book_id` утащил бы в контекст модели страницу чужой книги — и проверять
+    его надо ДО чтения файлов и до первого вызова модели.
+    """
+    if book_id is None:
+        return None
+    row = conn.execute(
+        "SELECT b.* FROM textbook b JOIN subject s ON s.id = b.subject_id"
+        " WHERE b.id = ? AND s.child_id = ?",
+        (book_id, child_id),
+    ).fetchone()
+    if row is None:
+        raise NotFound("Такой книги нет.")
+    return row
+
+
 SOLVE = (
     "Реши школьную задачу и верни ТОЛЬКО итоговый ответ — число или короткую"
     " фразу, без хода решения, без пояснений и без единиц, если их нет в"

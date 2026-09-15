@@ -520,3 +520,21 @@ def test_a_practice_item_can_be_discussed_on_its_own(lesson, spy):
     row = conn.execute("SELECT text, answer FROM task WHERE id = ?", (task_id,)).fetchone()
     # Эталон уже известен — модель придумала его вместе с условием.
     assert (row["text"], row["answer"]) == ("Найди 3/4 от 40", "30")
+
+
+def test_a_book_of_another_child_is_not_found(client, conn_factory, accounts):
+    """Внешний ключ подтверждает, что книга есть, а не что она этого ребёнка."""
+    from app.profile.store import add_child, add_subject
+    from app.textbooks.store import add_textbook
+    from app.tutor.store import own_book
+
+    moment = datetime(2026, 9, 15, 8, 0, tzinfo=UTC)
+    with conn_factory() as conn:
+        add_child(conn, "Младший", grade=1, login="doch", password="пароль-дочери", now=moment)
+        stranger = add_subject(conn, 2, "Математика", year=2026)
+        book = add_textbook(conn, stranger, "Чужая тетрадь", kind="workbook")
+
+        with pytest.raises(NotFound):
+            own_book(conn, 1, book)
+        assert own_book(conn, 2, book)["id"] == book
+        assert own_book(conn, 1, None) is None
