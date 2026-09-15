@@ -80,6 +80,24 @@ def test_candidates_with_the_author_come_first():
     assert ranked[0].url == "https://11klasov.net/2.html"
 
 
+def test_a_womans_surname_is_matched_by_its_stem():
+    """«Ладыженская» в «Ладыженской» не входит — а основа «Ладыженск» входит."""
+    from app.books.search import rank_by_author
+
+    ranked = rank_by_author(
+        [
+            Candidate(title="Рабочая тетрадь - Заяцева О.Н.", url="https://11klasov.net/1.html"),
+            Candidate(
+                title="Рабочая тетрадь. К учебнику Ладыженской Т.А.",
+                url="https://11klasov.net/2.html",
+            ),
+        ],
+        "Ладыженская Т. А.",
+    )
+
+    assert ranked[0].url == "https://11klasov.net/2.html"
+
+
 def test_ranking_keeps_the_catalogue_order_inside_a_group():
     from app.books.search import rank_by_author
 
@@ -364,25 +382,45 @@ def test_search_finding_nothing_says_so(client, parent_login, conn_factory, monk
     assert "не нашёл" in page.text.lower()
 
 
-def test_a_workbook_is_looked_for_by_the_textbook(client, parent_login, conn_factory, monkeypatch):
-    """Запрос строится из полей учебника: название, класс ребёнка, вид «тетрадь»."""
+def test_a_workbook_query_is_built_from_the_subject():
+    """«Математика. 5 класс. Часть 1» каталог не находит, «математик» — находит.
+
+    Замер на живом 2026-09-15: все десять учебников семьи, отданные запросом
+    целиком, дали ноль; предмет с обрезанным окончанием — от одной до девяти
+    тетрадей. Окончание режется потому, что в заголовке предмет стоит в
+    косвенном падеже: «рабочая тетрадь ПО МАТЕМАТИКЕ».
+    """
+    from app.books.search import workbook_queries
+
+    assert workbook_queries("Математика", 5) == ["рабочая тетрадь Математик 5 класс"]
+    assert workbook_queries("Русский язык", 5) == ["рабочая тетрадь Русск язык 5 класс"]
+    assert workbook_queries("Биология", None) == ["рабочая тетрадь Биологи"]
+
+
+def test_a_textbook_query_keeps_the_title_as_it_is():
+    """Стемминг — только для тетради: файл учебника ищется по его названию."""
+    assert build_queries("Математика 5 класс", grade=5) == ["Математика 5 класс"]
+
+
+def test_a_workbook_is_looked_for_by_the_subject(client, parent_login, conn_factory, monkeypatch):
+    """Запрос собирается из предмета и класса ребёнка, а не из названия книги."""
     from app.books.search import Look
     from app.profile.store import add_subject
     from app.textbooks.store import add_textbook
 
     with conn_factory() as conn:
         subject = add_subject(conn, 1, "Математика", year=2026)
-        book = add_textbook(conn, subject, "Математика. 5 класс", authors="Виленкин Н.Я.")
+        book = add_textbook(
+            conn, subject, "Математика. 5 класс. Часть 1", authors="Виленкин Н.Я."
+        )
 
     asked = {}
 
-    def fake_find(title, authors, grade, kind, isbn):
-        asked.update(
-            {"title": title, "authors": authors, "grade": grade, "kind": kind, "isbn": isbn}
-        )
+    def fake_find(subject_name, authors, grade):
+        asked.update({"subject": subject_name, "authors": authors, "grade": grade})
         return [Candidate(title="Рабочая тетрадь - Виленкина", url="https://example.org/48.html")]
 
-    monkeypatch.setattr("app.web.routes_parent.find", fake_find)
+    monkeypatch.setattr("app.web.routes_parent.find_workbook", fake_find)
     monkeypatch.setattr(
         "app.web.routes_parent.look_at",
         lambda url, isbn: Look(file_urls=("https://example.org/t.pdf",), isbn_matches=False),
@@ -393,12 +431,10 @@ def test_a_workbook_is_looked_for_by_the_textbook(client, parent_login, conn_fac
 
     assert page.status_code == 200
     assert asked == {
-        "title": "Математика. 5 класс",
+        "subject": "Математика",
         "authors": "Виленкин Н.Я.",
         "grade": 5,
-        "kind": "workbook",
-        "isbn": None,
-    }, "ISBN учебника к тетради не относится"
+    }, "название учебника и его ISBN к тетради не относятся"
     assert f"/parent/subjects/{subject}/workbook" in page.text
 
 

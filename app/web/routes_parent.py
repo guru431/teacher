@@ -11,7 +11,7 @@ from fastapi.templating import Jinja2Templates
 
 from app.accounts import create_account, end_all_sessions, set_login, set_password
 from app.backup import DEFAULT_KEEP_DAYS
-from app.books.search import attach_from_url, find, is_public_url, look_at
+from app.books.search import attach_from_url, find, find_workbook, is_public_url, look_at
 from app.clock import now, today as local_today
 from app.config import get_settings
 from app.deletion import (
@@ -934,9 +934,15 @@ def find_workbook_for(
 ):
     """Подобрать рабочую тетрадь к учебнику.
 
-    Запрос строится из полей самого учебника — владелец так и сказал: список
-    тетрадей берётся «на основании учебников». ISBN не передаётся: у тетради он
-    свой, а чужой увёл бы первую ступень лесенки в заведомо пустую выдачу.
+    Список тетрадей берётся «на основании учебников» — так сказал владелец, —
+    но САМ ЗАПРОС собирается из предмета и класса, а не из названия учебника:
+    «Математика. 5 класс. Часть 1» каталог не находит вовсе, и на живых
+    данных семьи так отвечали все десять книг. Название и автор учебника
+    работают дальше, в ранжировании: в заголовке тетради пишут, к какому
+    учебнику она.
+
+    ISBN не передаётся: у тетради он свой, а чужой увёл бы поиск в заведомо
+    пустую выдачу.
 
     Заводить запись сразу нельзя: ISBN на страницах каталога нет вовсе, и
     подтверждение родителя — единственная проверка издания, которая осталась.
@@ -945,12 +951,15 @@ def find_workbook_for(
     if book is None:
         raise NotFound("Такой книги нет.")
 
-    grade = conn.execute(
-        "SELECT c.grade FROM child c JOIN subject s ON s.child_id = c.id WHERE s.id = ?",
+    about = conn.execute(
+        "SELECT c.grade, s.name AS subject FROM child c JOIN subject s ON s.child_id = c.id"
+        " WHERE s.id = ?",
         (book["subject_id"],),
     ).fetchone()
-    candidates = find(
-        book["title"], book["authors"], grade["grade"] if grade else None, "workbook", None
+    candidates = find_workbook(
+        about["subject"] if about else book["title"],
+        book["authors"],
+        about["grade"] if about else None,
     )
 
     seen = []
