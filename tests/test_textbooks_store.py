@@ -261,7 +261,9 @@ def test_isbn_is_the_first_rung_of_the_search_ladder():
     ladder = build_queries("Математика 5 класс", "Виленкин", 5, "textbook", "9785091025385")
 
     assert ladder[0] == "9785091025385"
-    assert ladder[1].endswith("Виленкин")
+    # Вторая ступень — название без фамилии: в каталоге она склоняется, и
+    # запрос с ней даёт ноль. Автор поднимает кандидата в `rank_by_author`.
+    assert ladder[1] == "Математика 5 класс"
 
 
 def test_a_broken_pdf_does_not_destroy_the_working_one(conn, subject_id, tmp_path):

@@ -67,6 +67,15 @@ class Candidate:
     url: str
 
 
+def _fold(text: str) -> str:
+    """«ё» → «е»: каталог сверяет буквы буквально.
+
+    Замер 2026-09-15: «рабочая тетрадь Математика 5 класс Ткачёва» — ноль
+    результатов, та же строка через «е» — нужная тетрадь первой строкой.
+    """
+    return text.replace("ё", "е").replace("Ё", "Е")
+
+
 def build_queries(
     title: str,
     authors: str | None = None,
@@ -77,32 +86,28 @@ def build_queries(
     """Запросы к каталогу от точного к общему.
 
     Каталог ищет по всем словам разом, а не по любому из них, поэтому лишнее
-    слово превращает выдачу в пустую. Замерено на живом 2026-09-07:
-    «рабочая тетрадь Математика 5 класс» находит нужную книгу, а тот же запрос
-    с автором — ничего, потому что на странице тетради фамилия стоит в
-    родительном падеже («Виленкина» против введённого «Виленкин»). Отсюда
-    лесенка: сначала с автором, потом без него.
+    слово превращает выдачу в пустую. Отсюда два правила, оба с живых замеров.
+
+    Первое: фамилия автора в запрос НЕ идёт. На страницах каталога она стоит в
+    родительном падеже («Виленкина» против введённого «Виленкин»), и запрос с
+    ней даёт ноль. Автор не выбрасывается — он поднимает нужного кандидата в
+    `rank_by_author`.
+
+    Второе: «ё» приводится к «е», иначе «Ткачёва» не находит «Ткачеву».
 
     Первой ступенью идёт ISBN, если он есть: это единственный точный
-    идентификатор издания, и попадание по нему не требует угадывать падеж
-    фамилии. Не нашлось — спускаемся к названию.
+    идентификатор издания. Не нашлось — спускаемся к названию.
 
     Слова «рабочая тетрадь» добавляются, только если их нет в названии: иначе
     запрос повторяет сам себя и снова сужается до нуля.
     """
-    head = "рабочая тетрадь " if kind == "workbook" and "тетрад" not in title.lower() else ""
-    base = f"{head}{title.strip()}"
-    if grade and "класс" not in title.lower():
+    clean = _fold(title.strip())
+    head = "рабочая тетрадь " if kind == "workbook" and "тетрад" not in clean.lower() else ""
+    base = f"{head}{clean}"
+    if grade and "класс" not in clean.lower():
         base = f"{base} {grade} класс"
 
-    # Автор — одной фамилией: инициалы пишут то «Н.Я.», то «Н. Я.», и лишняя
-    # точка так же обнуляет выдачу.
-    surname = authors.strip().split()[0] if authors and authors.strip() else ""
-    ladder = [
-        (isbn or "").strip(),
-        f"{base} {surname}" if surname else base,
-        base,
-    ]
+    ladder = [(isbn or "").strip(), base]
     return list(dict.fromkeys(query for query in ladder if query))
 
 
@@ -154,6 +159,21 @@ def search(query: str) -> list[Candidate]:
     return parse_catalogue(_fetch_text(CATALOGUE, data=form))
 
 
+def rank_by_author(candidates: list[Candidate], authors: str | None) -> list[Candidate]:
+    """Кандидаты, где стоит фамилия автора, — выше остальных.
+
+    Сравнение вхождением, а не равенством: в каталоге фамилия склоняется
+    («Виленкина»), и введённый родителем «Виленкин» входит в неё как начало.
+    Сортировка устойчивая, поэтому внутри каждой группы порядок каталога
+    сохраняется — он осмысленный, это порядок релевантности.
+    """
+    words = _fold((authors or "").strip()).split()
+    if not words:
+        return candidates
+    surname = words[0].casefold()
+    return sorted(candidates, key=lambda item: surname not in _fold(item.title).casefold())
+
+
 def find(
     title: str,
     authors: str | None = None,
@@ -169,7 +189,7 @@ def find(
     for query in build_queries(title, authors, grade, kind, isbn):
         found = search(query)
         if found:
-            return found
+            return rank_by_author(found, authors)
     return []
 
 

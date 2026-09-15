@@ -51,11 +51,54 @@ def test_workbook_is_asked_for_by_its_name():
     assert all(query.startswith("рабочая тетрадь") for query in queries)
 
 
-def test_query_without_the_author_is_the_second_try():
-    """На страницах тетрадей фамилия склоняется: «Виленкина» против «Виленкин»."""
+def test_yo_is_folded_in_the_query():
+    """«Ткачёва» — ноль результатов, «Ткачева» — нужная тетрадь (живой замер)."""
+    queries = build_queries("Математика 5 класс", authors="Ткачёва", grade=5, kind="workbook")
+
+    assert all("ё" not in query for query in queries)
+
+
+def test_the_author_is_not_asked_for_at_all():
+    """В каталоге фамилия в родительном падеже — в запросе она обнуляет выдачу."""
     queries = build_queries("Математика 5 класс", authors="Виленкин", grade=5, kind="workbook")
 
-    assert queries == ["рабочая тетрадь Математика 5 класс Виленкин", "рабочая тетрадь Математика 5 класс"]
+    assert queries == ["рабочая тетрадь Математика 5 класс"]
+
+
+def test_candidates_with_the_author_come_first():
+    """«Виленкин» входит в «Виленкина» — этого и довольно, чтобы поднять нужное."""
+    from app.books.search import rank_by_author
+
+    ranked = rank_by_author(
+        [
+            Candidate(title="Математика. 5 класс - Мерзляк А.Г.", url="https://11klasov.net/1.html"),
+            Candidate(title="Рабочая тетрадь - Виленкина Н.Я.", url="https://11klasov.net/2.html"),
+        ],
+        "Виленкин Н.Я.",
+    )
+
+    assert ranked[0].url == "https://11klasov.net/2.html"
+
+
+def test_ranking_keeps_the_catalogue_order_inside_a_group():
+    from app.books.search import rank_by_author
+
+    same = [
+        Candidate(title="Первый", url="https://11klasov.net/1.html"),
+        Candidate(title="Второй", url="https://11klasov.net/2.html"),
+    ]
+
+    assert rank_by_author(same, "Виленкин") == same
+
+
+def test_isbn_is_the_first_step_of_the_ladder():
+    """Единственный точный идентификатор издания — с него и начинаем."""
+    queries = build_queries(
+        "Математика 5 класс", authors="Виленкин", grade=5, isbn="978-5-09-102530-9"
+    )
+
+    assert queries[0] == "978-5-09-102530-9"
+    assert len(queries) == 2
 
 
 def test_textbook_query_does_not_ask_for_a_workbook():
