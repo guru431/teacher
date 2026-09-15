@@ -270,7 +270,7 @@ def test_a_day_without_a_period_is_not_called_a_holiday(
     assert "Осенние — каникулы" in page
 
 
-def test_a_mark_is_visible_in_the_week(client, parent_login, child_login, week):
+def test_a_mark_is_visible_in_the_week(client, parent_login, child_login, week, frozen_monday):
     """«В этот день контрольная» — метка рядом с уроком, а не отмена с заметкой."""
     parent_login()
     client.post(
