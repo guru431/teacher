@@ -392,9 +392,44 @@ def test_a_workbook_query_is_built_from_the_subject():
     """
     from app.books.search import workbook_queries
 
-    assert workbook_queries("Математика", 5) == ["рабочая тетрадь Математик 5 класс"]
-    assert workbook_queries("Русский язык", 5) == ["рабочая тетрадь Русск язык 5 класс"]
-    assert workbook_queries("Биология", None) == ["рабочая тетрадь Биологи"]
+    assert workbook_queries("Математика", 5) == [
+        "рабочая тетрадь Математик 5 класс",
+        "Математик 5 класс рабочая тетрадь",
+    ]
+    assert workbook_queries("Русский язык", 5)[0] == "рабочая тетрадь Русск язык 5 класс"
+    assert workbook_queries("Биология", None) == [
+        "рабочая тетрадь Биологи",
+        "Биологи рабочая тетрадь",
+    ]
+
+
+def test_both_orders_are_asked_and_their_answers_joined(monkeypatch):
+    """Порядок слов в запросе решает: заголовки тетрадей двух разных укладов.
+
+    «Рабочая тетрадь по математике. 5 класс» видна одной формулировке,
+    «Математика. 5 класс. Базовый уровень. Рабочая тетрадь» — другой, и
+    остановка на первой непустой выдаче прятала вторую целиком (замер на
+    живом 2026-09-15: так терялась тетрадь к нынешнему учебнику).
+    """
+    from app.books import search as module
+
+    answers = {
+        "рабочая тетрадь Математик 5 класс": [
+            Candidate(title="Рабочая тетрадь по математике. 5 класс", url="https://11klasov.net/48.html")
+        ],
+        "Математик 5 класс рабочая тетрадь": [
+            Candidate(title="Рабочая тетрадь по математике. 5 класс", url="https://11klasov.net/48.html"),
+            Candidate(title="Математика. 5 класс. Рабочая тетрадь - Ткачева", url="https://11klasov.net/20483.html"),
+        ],
+    }
+    monkeypatch.setattr(module, "search", lambda query: answers[query])
+
+    found = module.find_workbook("Математика", None, 5)
+
+    assert [item.url for item in found] == [
+        "https://11klasov.net/48.html",
+        "https://11klasov.net/20483.html",
+    ], "выдачи складываются, повтор считается один раз"
 
 
 def test_a_textbook_query_keeps_the_title_as_it_is():
