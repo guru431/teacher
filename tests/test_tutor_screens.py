@@ -181,8 +181,9 @@ def test_all_three_ways_live_in_one_form(client, child_login):
 
     page = client.get("/child/1/ask").text
 
-    # Форма приёма задачи ровно одна (вторая на странице — выход в шапке).
-    assert page.count("/child/1/ask") == 1, "форма приёма задачи должна быть одна"
+    # Форма приёма задачи ровно одна. Считается именно `action`: ссылка на тот
+    # же адрес есть теперь и в постоянном меню ребёнка.
+    assert page.count('action="/child/1/ask"') == 1, "форма приёма задачи должна быть одна"
     assert "setup-card" not in page, "раскрывающихся карточек здесь быть не должно"
     # Значки стоят внутри поля ввода, а не отдельными карточками рядом.
     assert 'class="composer"' in page and "composer-tools" in page
@@ -306,7 +307,7 @@ def test_an_adult_can_answer_inside_the_session_and_reopen_it(
     page = client.get(session_url).text
     assert "Посмотри на первое действие" in page
     assert "Взрослый" in page
-    assert "Твой ход" in page, "разбор снова открыт"
+    assert "Рассказать помощнику" in page, "разбор снова открыт"
 
 
 def test_practice_can_be_retried_after_a_wrong_answer(client, child_login, monkeypatch):
@@ -497,17 +498,61 @@ def test_last_years_subjects_leave_the_working_lists(client, parent_login, conn_
     В каждой форме стояли две «Математики» без года в подписи — выбрать нужную
     было невозможно.
     """
-    from app.profile.store import add_subject
+    from app.profile.store import add_subject, set_active_year
 
     with conn_factory() as conn:
         add_subject(conn, 1, "Математика", 2026)
         add_subject(conn, 1, "Математика", 2027)
+        # Год переключён явно — так же, как это делает переход на новый год.
+        set_active_year(conn, 1, 2027)
 
     parent_login()
     assert client.get("/child/1/ask").text.count(">Математика<") == 1
     # В настройках видны обе — там и история, и удаление прошлогодней записи.
     setup = client.get("/parent/child/1").text
     assert "прошлый год" in setup
+
+
+def test_a_future_subject_does_not_switch_the_working_year(
+    client, parent_login, conn_factory
+):
+    """Предмет будущего года не должен подменять действующую программу.
+
+    Год считался как `MAX(subject.year)`, и заведённая заранее биология 2027-го
+    — или опечатка в правке одного предмета — оставляла в рабочих списках её
+    одну: ни перехода через «Новый учебный год», ни выбора родителя не было.
+    """
+    from app.profile.store import add_subject, set_active_year
+
+    with conn_factory() as conn:
+        add_subject(conn, 1, "Математика", 2026)
+        add_subject(conn, 1, "Русский язык", 2026)
+        add_subject(conn, 1, "Биология", 2027)
+
+    parent_login()
+    ask = client.get("/child/1/ask").text
+    assert ">Математика<" in ask and ">Русский язык<" in ask
+    assert ">Биология<" not in ask, "будущий предмет не вытесняет действующие"
+    assert "будущий год" in client.get("/parent/child/1").text
+
+    # А явный переход — переключает, и тогда в списках остаётся новый год.
+    with conn_factory() as conn:
+        set_active_year(conn, 1, 2027)
+    ask = client.get("/child/1/ask").text
+    assert ">Биология<" in ask and ">Математика<" not in ask
+
+
+def test_switching_to_an_empty_year_is_refused(client, parent_login, conn_factory):
+    """Пустой год — ровно то состояние, из-за которого списки пустели."""
+    from app.errors import Invalid
+    from app.profile.store import add_subject, set_active_year
+
+    import pytest as _pytest
+
+    with conn_factory() as conn:
+        add_subject(conn, 1, "Математика", 2026)
+        with _pytest.raises(Invalid):
+            set_active_year(conn, 1, 2030)
 
 
 def test_a_task_remembers_the_book_and_the_place(client, child_login, conn_factory):
@@ -564,3 +609,82 @@ def test_a_book_of_another_child_is_refused_before_the_model(
     )
 
     assert answer.status_code == 404
+
+
+def test_old_sessions_stay_reachable(client, child_login, conn_factory, model_stub, monkeypatch):
+    """Короткие списки обрывались насовсем — без пагинации и «показать ещё».
+
+    Незаконченный разбор недельной давности выпадал из навигации, как только
+    появлялись новые: открыть его можно было, только угадав номер в адресе.
+    """
+    from app.tutor.store import add_task, start_session
+
+    monkeypatch.setattr("app.tutor.store.ask", model_stub())
+    with conn_factory() as conn:
+        for number in range(12):
+            task = add_task(conn, 1, f"Задача номер {number}", NOW)
+            start_session(conn, 1, task, NOW)
+
+    child_login()
+    # На рабочем экране — только последние восемь, и это правильно.
+    ask = client.get("/child/1/ask").text
+    assert "Задача номер 11" in ask
+    assert "Задача номер 0" not in ask
+
+    # А в истории доступны все, включая самые старые.
+    first = client.get("/child/1/history").text
+    assert "Задача номер 0" in first
+    assert "из 12" in first
+
+    # И фильтр незавершённого: именно они теряются первыми.
+    only_open = client.get("/child/1/history?only=open").text
+    assert "Задача номер 0" in only_open
+
+
+def test_history_pages_through_a_long_list(client, child_login, conn_factory):
+    from app.tutor.store import add_task, start_session
+
+    with conn_factory() as conn:
+        for number in range(25):
+            task = add_task(conn, 1, f"Задача номер {number}", NOW)
+            start_session(conn, 1, task, NOW)
+
+    child_login()
+    assert "Задача номер 0" not in client.get("/child/1/history").text
+    later = client.get("/child/1/history?offset=20").text
+    assert "Задача номер 0" in later
+    assert "Показать ещё" not in later, "дальше ничего нет"
+
+
+def test_a_parent_viewing_a_session_does_not_score_the_child(
+    client, child_login, parent_login, conn_factory
+):
+    """Формы на детском экране были полностью рабочими и от имени родителя.
+
+    Проверка интерфейса или показ «смотри, как надо» молча увеличивали детские
+    очки и мастерство: нажатие обычного «Проверить» происхождения не сохраняло,
+    в отличие от реплики взрослого, которая помечена явно.
+    """
+    child_login()
+    created = client.post(
+        "/child/1/ask", data={"text": "Найди 3/4 от 20"}, follow_redirects=False
+    )
+    session_url = created.headers["location"]
+
+    parent_login()
+    page = client.get(session_url).text
+    assert "Просмотр ученика" in page
+    assert "Это мой ответ — проверить" not in page, "детские формы родителю не показываются"
+    # А сервер отвергает такой ответ и напрямую: экран — не единственный вход.
+    refused = client.post(f"{session_url}/answer", data={"given": "15"})
+    assert refused.status_code == 400
+
+    with conn_factory() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM mastery").fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT ended_at FROM session ORDER BY id DESC LIMIT 1"
+        ).fetchone()["ended_at"] is None
+
+    # Свой канал у взрослого остаётся и помечается явно.
+    client.post(f"{session_url}/reply", data={"note": "Посмотри на знаменатель"})
+    assert "Взрослый" in client.get(session_url).text

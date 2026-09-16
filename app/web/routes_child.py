@@ -95,6 +95,72 @@ def _download_name(title: str) -> str:
     return f"{safe or 'книга'}.pdf"
 
 
+BOOK_KINDS = (
+    ("textbook", "Учебники"),
+    ("workbook", "Тетради"),
+    ("tests", "Сборники тестов"),
+)
+
+
+@router.get("/child/{child_id}/books")
+def bookshelf_screen(
+    request: Request,
+    child_id: int,
+    subject: int | None = None,
+    kind: str = "",
+    q: str = "",
+    account: dict = Depends(current_account),
+    conn: sqlite3.Connection = Depends(get_conn),
+):
+    """Полка: все книги ребёнка с фильтрами и поиском по названию.
+
+    Карточка смешивала расписание, поиск правила и полные списки трёх видов
+    книг по всем предметам — вместе с сообщением «Пока не добавлены» под
+    каждым пустым. Ребёнку нужно другое: открыть нужную книгу и место, где он
+    читал. Списки уезжают сюда, на карточке остаются книги ближайших уроков.
+    """
+    child = _visible_child(conn, account, child_id)
+    subjects = list_subjects(conn, child_id)
+    known = {row["id"] for row in subjects}
+    wanted = subject if subject in known else None
+    query = (
+        "SELECT b.*, s.name AS subject_name,"
+        " (SELECT title FROM chapter WHERE id = b.last_chapter_id) AS last_chapter_title"
+        " FROM textbook b JOIN subject s ON s.id = b.subject_id"
+        " WHERE s.child_id = ? AND s.year = (SELECT year FROM subject WHERE id = b.subject_id)"
+    )
+    params: list = [child_id]
+    if wanted is not None:
+        query += " AND b.subject_id = ?"
+        params.append(wanted)
+    if kind in dict(BOOK_KINDS):
+        query += " AND b.kind = ?"
+        params.append(kind)
+    if q.strip():
+        query += " AND (b.title LIKE ? OR b.authors LIKE ?)"
+        params += [f"%{q.strip()}%"] * 2
+    books = list(conn.execute(query + " ORDER BY s.name, b.kind, b.title", params))
+
+    return templates.TemplateResponse(
+        request,
+        "child_books.html",
+        {
+            "child": child,
+            "books": books,
+            "subjects": subjects,
+            "kinds": BOOK_KINDS,
+            "chosen_subject": wanted,
+            "chosen_kind": kind if kind in dict(BOOK_KINDS) else "",
+            "query": q,
+            "view_classes": view_classes(child),
+            "authenticated": True,
+            "is_parent": account["role"] == "parent",
+            "active_page": "books",
+            **template_globals(),
+        },
+    )
+
+
 @router.get("/child/{child_id}/book/{book_id}")
 def book_screen(
     request: Request,
@@ -112,6 +178,10 @@ def book_screen(
         {
             "child": child,
             "book": book,
+            # Место, где ребёнок читал в прошлый раз, — «Продолжить чтение».
+            "last_chapter": conn.execute(
+                "SELECT id, title FROM chapter WHERE id = ?", (book["last_chapter_id"],)
+            ).fetchone() if book["last_chapter_id"] else None,
             "chapters": list_chapters(conn, book_id),
             "view_classes": view_classes(child),
             "authenticated": True,
@@ -190,6 +260,15 @@ def chapter_screen(
         # Чужая глава — 404, как и чужая карточка: 403 подтвердил бы, что она есть.
         raise HTTPException(status_code=404, detail="Такой главы нет.")
 
+    # Запоминается ЯВНО открытая глава — по ней книга предлагает «Продолжить
+    # чтение». Не «текущая глава» родителя: та про то, что проходят в школе, а
+    # это про то, где остановился читающий.
+    conn.execute(
+        "UPDATE textbook SET last_chapter_id = ? WHERE id = ?",
+        (chapter_id, chapter["book_id"]),
+    )
+    conn.commit()
+
     return templates.TemplateResponse(
         request,
         "child_chapter.html",
@@ -260,7 +339,17 @@ def child_schedule(
         anchor = today
 
     monday = monday_of(anchor)
-    marks = marks_index(conn, child_id, monday, monday + timedelta(days=6))
+    week = week_schedule(conn, child_id, monday)
+    # Отрезок запроса меток считается по ФАКТИЧЕСКИМ занятиям недели, а не по
+    # её календарным границам. Метка висит на паре «исходная дата + урок», и у
+    # перенесённого урока эта дата лежит за пределами показываемой недели:
+    # урок, перенесённый с 7 на 15 сентября, виден на неделе 14-го, а «принести
+    # альбом» осталось на 7-м — метка не находилась и на экране её не было.
+    edges = [monday.isoformat(), (monday + timedelta(days=6)).isoformat()]
+    edges += [
+        lesson.origin_date for _, lessons in week for lesson in lessons if lesson.origin_date
+    ]
+    marks = marks_index(conn, child_id, min(edges), max(edges))
     days = [
         {
             "date": day,
@@ -271,7 +360,7 @@ def child_schedule(
             # а не на каждом уроке: они не про урок.
             "marks": marks.get((day.isoformat(), None), []),
         }
-        for day, lessons in week_schedule(conn, child_id, monday)
+        for day, lessons in week
     ]
     return templates.TemplateResponse(
         request,
@@ -359,12 +448,25 @@ def _plan_for_today(
         )
 
     # Вещи, которые нужно взять, — отдельным списком: это не задание, а сборы.
-    bring = []
-    if ahead["next_date"] is not None:
-        marks = marks_index(conn, child_id, today, ahead["next_date"])
-        for rows in marks.values():
-            bring += [row for row in rows if row["kind"] in ("bring", "test")]
-    return {"steps": steps, "bring": bring}
+    # Собираются они по ФАКТИЧЕСКИМ занятиям сегодняшнего и ближайшего учебного
+    # дня, а не сырым запросом меток за отрезок дат. Прежний запрос брал всё
+    # подряд: метка отменённого урока всё равно попадала в сборы, метка
+    # перенесённого искалась не в том дне, а контрольная стояла в строке
+    # «Взять с собой» — к ней готовятся, а не кладут её в рюкзак.
+    bring: list = []
+    tests: list = []
+    for day in [when for when in (today, ahead["next_date"]) if when is not None]:
+        lessons = day_schedule(conn, child_id, day, with_cancelled=False)
+        span = [day.isoformat()] + [
+            lesson.origin_date for lesson in lessons if lesson.origin_date
+        ]
+        marks = marks_index(conn, child_id, min(span), max(span))
+        rows = list(marks.get((day.isoformat(), None), []))
+        for lesson in lessons:
+            rows += marks.get((lesson.origin_date or day.isoformat(), lesson.slot_id), [])
+        bring += [row for row in rows if row["kind"] == "bring"]
+        tests += [row for row in rows if row["kind"] == "test"]
+    return {"steps": steps, "bring": bring, "tests": tests}
 
 
 @router.get("/child/{child_id}")

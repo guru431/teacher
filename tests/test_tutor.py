@@ -634,3 +634,181 @@ def test_an_exercise_without_a_reference_answer_is_not_checked(client, conn_fact
 
     assert row["correct"] is None, "неизвестный эталон не делает ответ неверным"
     assert NO_REFERENCE
+
+
+# --- аудит 2026-09-16 -------------------------------------------------------
+
+
+def test_a_finished_session_is_not_rewritten_by_a_repeat(lesson):
+    """Повтор формы из старой вкладки переписывал проверенный результат.
+
+    `finish` обновлял любую сессию: после верной сверки повтор «я застрял» менял
+    `checked/solved` на `self_report/gave_up`, а повтор «решил сам» переносил
+    дату завершения на другую неделю — вместе со статистикой, очками и
+    семейной целью, без единого нового учебного действия.
+    """
+    from app.tutor.store import finish
+
+    conn, session = lesson["conn"], lesson["session"]
+    assert check_answer(conn, session, 1, "15", NOW) is True
+
+    later = NOW + timedelta(days=7)
+    finish(conn, session, 1, "gave_up", later, source="self_report")
+
+    row = conn.execute(
+        "SELECT outcome, outcome_source, ended_at FROM session WHERE id = ?", (session,)
+    ).fetchone()
+    assert row["outcome"] == "solved"
+    assert row["outcome_source"] == "checked"
+    assert row["ended_at"] == NOW.isoformat()
+
+
+def test_a_reopened_session_can_be_finished_again(lesson):
+    """Идемпотентность не должна мешать взрослому вернуть разбор в работу."""
+    from app.tutor.store import finish, reopen_with_parent
+
+    conn, session = lesson["conn"], lesson["session"]
+    finish(conn, session, 1, "gave_up", NOW, source="self_report")
+    reopen_with_parent(conn, session, 1, "Смотри на знаменатель", NOW)
+    finish(conn, session, 1, "solved", NOW, source="self_report")
+
+    assert conn.execute(
+        "SELECT outcome FROM session WHERE id = ?", (session,)
+    ).fetchone()["outcome"] == "solved"
+
+
+def test_the_child_note_reaches_the_model_once(lesson, spy):
+    """Реплика сохранялась, а потом читалась из истории И добавлялась отдельно.
+
+    В запрос уходили две копии одного сообщения: лишний контекст и удвоенный
+    вес последней реплики, до 1000 знаков на длинном сообщении.
+    """
+    conn, session = lesson["conn"], lesson["session"]
+    hint(conn, session, 1, NOW, child_note="Я делил столбиком")
+
+    sent = [
+        message
+        for message in spy[-1]["messages"]
+        if message["content"] == "Я делил столбиком"
+    ]
+    assert len(sent) == 1
+    said = [
+        row
+        for row in history(conn, session)
+        if row["content"] == "Я делил столбиком"
+    ]
+    assert len(said) == 1
+
+
+def test_a_worked_example_on_other_numbers_is_not_blocked():
+    """Ступень 3 требует полностью разобранного примера, а страж его резал.
+
+    «равно + число» отсекалось безусловно, и при эталоне 15 безопасное
+    «2 + 3 равно 5» заменялось заглушкой: ступень «смотрим похожий пример» не
+    могла состояться в принципе. Решение самой задачи при этом по-прежнему
+    ловится — сравнением чисел, то есть более точным признаком.
+    """
+    assert guard.leaks_answer("Смотри: 2 + 3 равно 5. Что здесь как у тебя?", "15") is False
+    assert guard.leaks_answer("Значит, получается 15.", "15") is True
+    # Без эталона проверять нечем — там слово рядом с числом остаётся признаком.
+    assert guard.leaks_answer("Ответ: 5", None) is True
+
+
+def test_a_book_from_another_subject_is_refused(client, conn_factory, accounts):
+    """Списки формы независимы, а сервер проверял только принадлежность ребёнку.
+
+    Задача по математике с тетрадью по русскому принималась, и в контекст
+    модели уезжало место из книги чужого предмета.
+    """
+    from app.profile.store import add_subject
+    from app.textbooks.store import add_textbook
+    from app.tutor.store import agreeing_subject
+
+    with conn_factory() as conn:
+        maths = add_subject(conn, 1, "Математика", 2026)
+        russian = add_subject(conn, 1, "Русский язык", 2026)
+        workbook = add_textbook(conn, russian, "Тетрадь по русскому", kind="workbook")
+
+        with pytest.raises(Invalid):
+            agreeing_subject(conn, 1, maths, workbook)
+
+        # Книга без предмета сама его и задаёт: прежде правило не подставлялось.
+        assert agreeing_subject(conn, 1, None, workbook)[0] == russian
+
+
+def test_an_ambiguous_current_chapter_is_not_guessed(client, conn_factory, accounts):
+    """При двух отмеченных главах бралась произвольная первая — чужая тема."""
+    from app.profile.store import add_subject
+    from app.textbooks.store import add_chapter, add_textbook, set_current_chapter
+    from app.tutor.store import chapter_for_context
+
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Математика", 2026)
+        first = add_textbook(conn, subject, "Учебник А")
+        second = add_textbook(conn, subject, "Учебник Б")
+        one = add_chapter(conn, first, "Дроби")
+        two = add_chapter(conn, second, "Проценты")
+        set_current_chapter(conn, first, one)
+        set_current_chapter(conn, second, two)
+
+        assert chapter_for_context(conn, subject, None) is None
+        # А с названной книгой неоднозначности нет.
+        book = conn.execute("SELECT * FROM textbook WHERE id = ?", (second,)).fetchone()
+        assert chapter_for_context(conn, subject, book) == two
+
+
+def test_topic_score_does_not_depend_on_the_order_of_answers(client, conn_factory, accounts):
+    """Итог подхода к теме — доля верных, а не порядок ответов.
+
+    Прежде первая ошибка ставила сегодняшнюю дату, и последующие успехи серию
+    уже не растили: один и тот же набор ответов давал разный итог в
+    зависимости от того, с чего ребёнок начал.
+    """
+    from app.tutor.store import ensure_topic, update_mastery
+
+    def score(order):
+        with conn_factory() as conn:
+            topic = ensure_topic(conn, None, None) or _topic(conn)
+            for correct in order:
+                update_mastery(conn, 1, topic, correct=correct, today=TODAY)
+            row = conn.execute(
+                "SELECT streak, level FROM mastery WHERE topic_id = ?", (topic,)
+            ).fetchone()
+            conn.execute("DELETE FROM mastery")
+            conn.commit()
+            return row["streak"], row["level"]
+
+    def _topic(conn):
+        from app.profile.store import add_subject
+
+        return ensure_topic(conn, add_subject(conn, 1, "Математика", 2026), None)
+
+    assert score([True, True, False]) == score([False, True, True])
+    assert score([True, False, True]) == score([True, True, False])
+
+
+def test_a_long_test_does_not_punish_more_than_a_short_one(client, conn_factory, accounts):
+    """Пять промахов снимали несколько ступеней, один — одну.
+
+    Число вопросов не измеряет, насколько ребёнок освоил тему: шаг назад один
+    в любом случае.
+    """
+    from app.profile.store import add_subject
+    from app.tutor.store import ensure_topic, update_mastery
+
+    with conn_factory() as conn:
+        topic = ensure_topic(conn, add_subject(conn, 1, "Математика", 2026), None)
+        # Три успешных дня подряд — серия 3.
+        for shift in range(3):
+            update_mastery(conn, 1, topic, correct=True, today=TODAY + timedelta(days=shift))
+        assert conn.execute(
+            "SELECT streak FROM mastery WHERE topic_id = ?", (topic,)
+        ).fetchone()["streak"] == 3
+
+        later = TODAY + timedelta(days=10)
+        for _ in range(5):
+            update_mastery(conn, 1, topic, correct=False, today=later)
+
+        assert conn.execute(
+            "SELECT streak FROM mastery WHERE topic_id = ?", (topic,)
+        ).fetchone()["streak"] == 2, "подход — один шаг назад, а не пять"

@@ -406,3 +406,32 @@ def test_a_marked_workbook_does_not_become_the_quiz_topic(school):
     chapters = current_chapters(conn, subject)
 
     assert [row["title"] for row in chapters] == ["Дроби"]
+
+
+def test_editing_the_statement_detaches_the_old_discussion(school):
+    """«Разобрать» после правки условия открывала разбор ПРЕЖНЕГО текста.
+
+    Задание правится, `task_id` оставался прежним, и кнопка обещала разобрать
+    то, что написано в задании, а показывала другое. Правка одного срока связь
+    не рвёт — условие то же самое.
+    """
+    from app.tutor.homework import link_homework_to_task, update_homework
+
+    conn, subject = school["conn"], school["subject"]
+    work = add_homework(conn, 1, subject, "2026-09-10", "2+2", NOW)
+    task = add_task(conn, 1, "2+2", NOW, subject_id=subject)
+    link_homework_to_task(conn, work, 1, task)
+
+    # Срок поменялся, условие — нет: разбор остаётся тот же.
+    update_homework(conn, work, 1, "2026-09-12", "2+2")
+    assert conn.execute(
+        "SELECT task_id FROM homework WHERE id = ?", (work,)
+    ).fetchone()["task_id"] == task
+
+    # А вот другое условие — это другая задача.
+    update_homework(conn, work, 1, "2026-09-12", "3+3")
+    assert conn.execute(
+        "SELECT task_id FROM homework WHERE id = ?", (work,)
+    ).fetchone()["task_id"] is None
+    # Старый разбор не удалён: он остаётся в истории со своим условием.
+    assert conn.execute("SELECT text FROM task WHERE id = ?", (task,)).fetchone()["text"] == "2+2"

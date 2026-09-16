@@ -137,7 +137,7 @@ def test_old_photos_are_purged_by_the_retention_setting(client, conn_factory, se
         conn.execute("UPDATE task SET original_kept = 0 WHERE id = ?", (task,))
         conn.commit()
 
-        assert purge_media(conn, TODAY) == 1
+        assert purge_media(conn, TODAY, NOW) == 1
         assert conn.execute("SELECT image_path FROM task WHERE id = ?", (task,)).fetchone()[0] is None
     assert not saved.exists()
 
@@ -150,7 +150,7 @@ def test_photos_within_the_term_are_left_alone(client, conn_factory, settings_en
         set_retention(conn, media_days=90, keep_originals=True, moment=NOW)
         add_task(conn, 1, "Свежая", NOW, source="photo", image_path=str(saved))
 
-        assert purge_media(conn, TODAY) == 0
+        assert purge_media(conn, TODAY, NOW) == 0
     assert saved.exists()
 
 
@@ -389,7 +389,7 @@ def test_deleting_a_child_takes_the_files_off_the_share(
         conn.execute("UPDATE textbook SET file_path = ? WHERE id = ?", (str(book_file), book))
         conn.commit()
 
-        delete_record(conn, "child", 1)
+        delete_record(conn, "child", 1, NOW)
 
     assert not kept.exists(), "снимок тетради остался на шаре"
     assert not book_file.exists(), "PDF книги остался на шаре"
@@ -430,7 +430,7 @@ def test_a_single_session_can_be_deleted_with_its_snapshot(
         second = add_task(conn, 1, "Обычная задача", NOW)
         start_session(conn, 1, second, NOW)
 
-        delete_record(conn, "session", doomed)
+        delete_record(conn, "session", doomed, NOW)
 
         left = [row["text"] for row in conn.execute("SELECT text FROM task")]
         attachments = conn.execute("SELECT COUNT(*) FROM attachment").fetchone()[0]
@@ -460,7 +460,7 @@ def test_retention_applies_to_kept_originals_too(client, child_login, conn_facto
         # Состариваем вложение на неделю и запускаем штатную уборку.
         conn.execute("UPDATE attachment SET created_at = '2026-08-01T10:00:00'")
         conn.commit()
-        assert purge_media(conn, TODAY) == 1
+        assert purge_media(conn, TODAY, NOW) == 1
 
     assert list((seen_photo / "photos").glob("*")) == []
 
@@ -538,3 +538,46 @@ def test_export_carries_the_records_its_rows_point_at(client, conn_factory, acco
     assert len(payload["события"]) == 1
     # Файлы в JSON не влезают, и об этом сказано прямо, а не умолчано.
     assert "пояснение" in payload["файлы"]
+
+
+def test_a_file_that_will_not_erase_stays_in_the_queue(
+    client, child_login, conn_factory, seen_photo, monkeypatch
+):
+    """Массовая уборка звала `unlink` напрямую, мимо очереди и мимо дедлайна.
+
+    Один недоступный файл (нет прав, отвалилась шара) прерывал очистку
+    остальных, а в ночной команде — ещё и не давал дойти до разбора очереди.
+    Веб-кнопка «Удалить все снимки» отвечала пятисоткой или висела на CIFS.
+    """
+    from pathlib import Path
+
+    from app.deletion import pending_erasures
+
+    real = Path.unlink
+
+    def stubborn(self, missing_ok=False):
+        if self.suffix == ".jpg":
+            raise PermissionError("шара отвалилась")
+        return real(self, missing_ok=missing_ok)
+
+    with conn_factory() as conn:
+        set_retention(conn, media_days=90, keep_originals=True, moment=NOW)
+    child_login()
+    client.post(
+        "/child/1/ask",
+        files={"files": ("task.jpg", JPEG, "image/jpeg")},
+        follow_redirects=False,
+    )
+    assert len(list((seen_photo / "photos").glob("*"))) == 1
+
+    monkeypatch.setattr(Path, "unlink", stubborn)
+
+    with conn_factory() as conn:
+        assert forget_child_media(conn, 1, NOW) == 1
+        # Файл не стёрся, но и не потерялся: путь лежит в очереди, и его
+        # подберёт следующая уборка.
+        assert pending_erasures(conn) == 1
+        # А строки уже вычищены — экран не обещает того, чего нет.
+        assert conn.execute(
+            "SELECT COUNT(*) FROM attachment WHERE path IS NOT NULL"
+        ).fetchone()[0] == 0

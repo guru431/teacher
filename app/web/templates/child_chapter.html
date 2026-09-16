@@ -27,6 +27,15 @@
     файл и разберут его.
   </p>
   {% endif %}
+
+  {# Спросить прямо отсюда, с уже выбранной книгой и подставленным местом.
+     Номер задания ребёнок дописывает сам: страница известна, а номер — нет. #}
+  <p class="button-row">
+    <a class="button button-soft"
+       href="{{ base }}/child/{{ child['id'] }}/ask?book_id={{ chapter['book_id'] }}{% if chapter['page_from'] %}&amp;place=с.+{{ chapter['page_from'] }}{% endif %}">
+      Разобрать задание отсюда
+    </a>
+  </p>
 </section>
 
 <a class="back-link" href="{{ base }}/child/{{ child['id'] }}/book/{{ chapter['book_id'] }}"><span aria-hidden="true">←</span> К книге</a>

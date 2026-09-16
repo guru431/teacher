@@ -73,7 +73,7 @@
 </section>
 {% endif %}
 
-{% if plan['steps'] or plan['bring'] or due %}
+{% if plan['steps'] or plan['bring'] or plan['tests'] or due %}
 {# План вечера собирается из того, что уже записано: сроки домашки, метки
    «принести» и темы к повторению лежали по разным экранам, и складывать их
    приходилось человеку. Ничего не придумывается — только сводится вместе. #}
@@ -104,7 +104,13 @@
     {% for mark in plan['bring'] %}{{ mark['text'] or mark_title(mark['kind']) }}{% if not loop.last %}, {% endif %}{% endfor %}
   </p>
   {% endif %}
-  {% if not plan['steps'] and not plan['bring'] and not due %}
+  {# Контрольная — это подготовка, а не вещь в рюкзак: отдельной строкой. #}
+  {% if plan['tests'] %}
+  <p class="card-note"><strong>Готовиться:</strong>
+    {% for mark in plan['tests'] %}{{ mark['text'] or mark_title(mark['kind']) }}{% if not loop.last %}, {% endif %}{% endfor %}
+  </p>
+  {% endif %}
+  {% if not plan['steps'] and not plan['bring'] and not plan['tests'] and not due %}
   <p class="muted">На сегодня ничего не записано.</p>
   {% endif %}
 </section>

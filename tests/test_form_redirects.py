@@ -69,7 +69,9 @@ def test_learning_forms_return_to_the_pupils_own_screen(client, parent_login):
     """Предмет, учебник и глава принадлежат ученику — возврат на его экран.
 
     Раньше все они возвращали на общий список настроек, где надо было заново
-    искать нужного ребёнка среди чужих записей.
+    искать нужного ребёнка среди чужих записей. Возврат ещё и раскрывает тот
+    предмет, в котором работали: предметы на экране свёрнуты, и без этого
+    каждая форма схлопывала работу обратно.
     """
     parent_login()
 
@@ -81,7 +83,7 @@ def test_learning_forms_return_to_the_pupils_own_screen(client, parent_login):
         response = client.post(path, data=data, follow_redirects=False)
 
         assert response.status_code == 303, path
-        assert response.headers["location"] == "/parent/child/1", path
+        assert response.headers["location"] == "/parent/child/1?open=1#subject-1", path
 
 
 def test_forms_about_one_pupil_return_to_that_pupils_card(client, parent_login, conn_factory):

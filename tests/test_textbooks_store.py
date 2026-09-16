@@ -1,9 +1,11 @@
+import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
 from app.db import connect, migrate
+from app.errors import Invalid
 from app.profile.store import add_child, add_subject
 from tests.conftest import PDF_BYTES
 from app.textbooks.store import (
@@ -21,8 +23,16 @@ MIGRATIONS = Path(__file__).resolve().parent.parent / "migrations"
 
 
 @pytest.fixture
-def conn(tmp_path):
-    connection = connect(tmp_path / "t.db")
+def conn(tmp_path, migrated_template):
+    """Своя база на тест, но схема разворачивается один раз за прогон.
+
+    Здесь стоял `migrate()` на каждый тест — 0,4 секунды, и на трёх десятках
+    тестов это заметная доля шестидесятисекундного бюджета. Общий шаблон уже
+    есть в `conftest`, и `migrate()` на копии просто не находит неприменённого.
+    """
+    target = tmp_path / "t.db"
+    shutil.copyfile(migrated_template, target)
+    connection = connect(target)
     migrate(connection, MIGRATIONS)
     return connection
 
@@ -262,7 +272,7 @@ def test_page_count_is_known_from_the_moment_the_file_is_attached(conn, subject_
 
     # Неудачный разбор число страниц не отменяет: файл-то на месте.
     with pytest.raises(Invalid):
-        parse_file(conn, book)
+        parse_file(conn, book, NOW)
 
     assert conn.execute(
         "SELECT page_count FROM textbook WHERE id = ?", (book,)
@@ -480,3 +490,168 @@ def test_recognition_continues_from_the_first_unread_page(
     assert pages == [1, 2, 3, 4]
     assert state["pages_read"] == 4
     assert state["parse_status"] == "done"
+
+
+# --- жизненный цикл файла книги (аудит 2026-09-16) --------------------------
+
+
+def _attached(conn, subject_id, tmp_path, title="Математика 5 класс"):
+    """Книга с приложенным настоящим PDF."""
+    from app.textbooks.store import attach_file
+
+    book = add_textbook(conn, subject_id, title)
+    source = tmp_path / f"{title}.pdf"
+    source.write_bytes(PDF_BYTES)
+    return book, attach_file(conn, book, source, tmp_path / "files", NOW)
+
+
+def test_replacing_a_file_keeps_the_book_continued_into_the_next_year(
+    conn, subject_id, tmp_path
+):
+    """Две записи делят один файл — замена у одной не должна стирать его у другой.
+
+    Проверка оставшихся ссылок стояла при удалении записей и отсутствовала при
+    замене файла: продолженная книга оставалась со ссылкой на стёртый PDF, а
+    резервная копия базы содержимое файла не возвращает.
+    """
+    from app.textbooks.store import attach_file, continue_book
+
+    child = conn.execute("SELECT child_id FROM subject WHERE id = ?", (subject_id,)).fetchone()
+    next_year = add_subject(conn, child["child_id"], "География", year=2027)
+
+    book, first_file = _attached(conn, subject_id, tmp_path, title="География 5—6")
+    twin = continue_book(conn, book, next_year)
+    assert conn.execute(
+        "SELECT file_path FROM textbook WHERE id = ?", (twin,)
+    ).fetchone()["file_path"] == str(first_file)
+
+    replacement = tmp_path / "новое издание.pdf"
+    replacement.write_bytes(PDF_BYTES)
+    attach_file(conn, book, replacement, tmp_path / "files", NOW)
+
+    assert first_file.exists(), "файл держит вторая запись — стирать его нельзя"
+    assert conn.execute(
+        "SELECT file_path FROM textbook WHERE id = ?", (twin,)
+    ).fetchone()["file_path"] == str(first_file)
+
+
+def test_replacing_a_file_forgets_the_text_of_the_previous_one(
+    conn, subject_id, tmp_path
+):
+    """Новый файл — другая книга под той же записью, и старый текст не её.
+
+    Прежде замена сохраняла страницы, тексты глав и `pages_read`: новый PDF
+    объявлялся разобранным, не прочитав ни страницы, и помощник работал по
+    чужому изданию при внешне исправной книге.
+    """
+    from app.textbooks.store import attach_file
+
+    book, _ = _attached(conn, subject_id, tmp_path)
+    chapter = add_chapter(conn, book, "Дроби", number="2")
+    conn.execute("UPDATE chapter SET text = ? WHERE id = ?", ("старый текст", chapter))
+    conn.execute(
+        "INSERT INTO book_page (textbook_id, number, text, read_at) VALUES (?, ?, ?, ?)",
+        (book, 14, "старая страница", NOW.isoformat()),
+    )
+    conn.execute("UPDATE textbook SET parse_status = 'done', pages_read = 200 WHERE id = ?", (book,))
+    conn.commit()
+
+    replacement = tmp_path / "другое.pdf"
+    replacement.write_bytes(PDF_BYTES)
+    attach_file(conn, book, replacement, tmp_path / "files", NOW)
+
+    state = conn.execute(
+        "SELECT parse_status, pages_read FROM textbook WHERE id = ?", (book,)
+    ).fetchone()
+    assert state["parse_status"] == "pending"
+    assert state["pages_read"] == 0
+    assert not list(conn.execute("SELECT 1 FROM book_page WHERE textbook_id = ?", (book,)))
+    # Оглавление остаётся: его вводит человек, и оно верно для любого издания.
+    kept = conn.execute("SELECT title, text FROM chapter WHERE id = ?", (chapter,)).fetchone()
+    assert kept["title"] == "Дроби"
+    assert kept["text"] is None
+
+
+def test_an_ordinary_pdf_also_gets_its_pages(conn, subject_id, tmp_path, monkeypatch):
+    """«с. 14» должна работать после любого разбора, а не только после OCR.
+
+    `book_page` наполняло одно распознавание: обычный PDF с текстовым слоем
+    получал статус `done`, а поиск текста страницы возвращал `None`.
+    """
+    from app.textbooks import pdf as pdf_module
+    from app.textbooks.store import parse_file
+    from app.tutor.store import page_text_for
+
+    book, _ = _attached(conn, subject_id, tmp_path)
+    pages = ["обложка", "титул"] + [f"страница {number}" * 20 for number in range(3, 20)]
+    monkeypatch.setattr(pdf_module, "read_pages", lambda path: pages)
+
+    parse_file(conn, book, NOW)
+
+    assert page_text_for(conn, book, "с. 14") == pages[13]
+
+
+def test_the_printed_page_number_is_not_the_pdf_leaf(conn, subject_id, tmp_path, monkeypatch):
+    """У скана обложка и титул сдвигают нумерацию — помощник брал соседний лист."""
+    from app.textbooks import pdf as pdf_module
+    from app.textbooks.store import parse_file, set_page_offset
+    from app.tutor.store import page_text_for
+
+    book, _ = _attached(conn, subject_id, tmp_path)
+    pages = [f"лист {number}" * 20 for number in range(1, 20)]
+    monkeypatch.setattr(pdf_module, "read_pages", lambda path: pages)
+    parse_file(conn, book, NOW)
+
+    set_page_offset(conn, book, 2)
+
+    assert page_text_for(conn, book, "с. 14") == "лист 16" * 20
+
+
+def test_continued_book_takes_its_pages_along(conn, subject_id, tmp_path):
+    """Главы и счётчики переезжали, а страницы оставались у исходной записи."""
+    from app.textbooks.store import continue_book
+    from app.tutor.store import page_text_for
+
+    child = conn.execute("SELECT child_id FROM subject WHERE id = ?", (subject_id,)).fetchone()
+    next_year = add_subject(conn, child["child_id"], "География", year=2027)
+    book, _ = _attached(conn, subject_id, tmp_path, title="География 5—6")
+    conn.execute(
+        "INSERT INTO book_page (textbook_id, number, text, read_at) VALUES (?, ?, ?, ?)",
+        (book, 14, "параграф про реки", NOW.isoformat()),
+    )
+    conn.commit()
+
+    twin = continue_book(conn, book, next_year)
+
+    assert page_text_for(conn, twin, "с. 14") == "параграф про реки"
+
+
+def test_a_two_page_text_pdf_is_not_called_a_scan():
+    """Порог требовал трёх заполненных страниц от документа любой длины.
+
+    Лист правил на одну-две страницы — тот самый, который проверка файла прямо
+    разрешает, — объявлялся сканом и отправлялся на распознавание.
+    """
+    from app.textbooks.pdf import has_text_layer
+
+    filled = "правило" * 40
+    assert has_text_layer([filled, filled]) is True
+    assert has_text_layer([filled]) is True
+    assert has_text_layer(["", ""]) is False
+    assert has_text_layer([]) is False
+
+
+def test_a_failed_parse_records_why(conn, subject_id, tmp_path):
+    """Один статус `failed` ставился четырём разным бедам, а экран звал их сканом."""
+    from app.textbooks.store import PARSE_ERRORS, parse_file
+
+    book, _ = _attached(conn, subject_id, tmp_path)
+    with pytest.raises(Invalid):
+        parse_file(conn, book, NOW)
+
+    state = conn.execute(
+        "SELECT parse_status, parse_error FROM textbook WHERE id = ?", (book,)
+    ).fetchone()
+    assert state["parse_status"] == "failed"
+    assert state["parse_error"] == "scan"
+    assert state["parse_error"] in PARSE_ERRORS

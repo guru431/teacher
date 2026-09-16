@@ -10,6 +10,7 @@
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
+from time import monotonic
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import RedirectResponse
@@ -19,6 +20,7 @@ from app.clock import now, today as local_today
 from app.config import get_settings
 from app.deletion import _remember_to_erase, erase_pending
 from app.errors import Invalid
+from app.features import note
 from app.profile.store import list_subjects, view_classes
 from app.tutor import dialog
 from app.tutor.homework import (
@@ -31,6 +33,7 @@ from app.tutor.homework import (
     quiz_items,
     quiz_score,
     set_homework_status,
+    task_for_quiz_item,
     update_homework,
 )
 from app.textbooks.store import list_textbooks
@@ -51,9 +54,13 @@ from app.tutor.store import (
     PRACTICE_ATTEMPTS_MAX,
     TASK_TEXT_MAX,
     add_task,
+    agreeing_subject,
     answer_practice,
+    chapter_for_context,
     check_answer,
     confirm_draft,
+    count_drafts,
+    count_sessions,
     drafts_of,
     finish,
     hint,
@@ -61,8 +68,6 @@ from app.tutor.store import (
     make_practice,
     mark_confused,
     mark_parent_reply_seen,
-    own_book,
-    own_subject,
     recent_sessions,
     reopen_with_parent,
     session_of,
@@ -86,6 +91,14 @@ MAX_ATTACHMENTS = 5
 # не ограничивали пакет: пять записей по 25 МБ — это 125 МБ на диске ВМ, где
 # свободно около гигабайта, и до шести минут ожидания Whisper подряд.
 MAX_ATTACHMENTS_BYTES = 40 * 1024 * 1024
+# И сколько всего секунд. Ни числом файлов, ни их весом время не ограничено:
+# пять записей голоса — это до пяти ожиданий Whisper по 180 секунд подряд, то
+# есть до 900, а Apache обрывает соединение по `timeout = 300`. Ребёнок в этом
+# случае не видит ни ошибки, ни задачи, хотя модель отработала и токены
+# потрачены. Предел стоит на ПАКЕТЕ: перед каждым следующим файлом проверяется,
+# осталось ли время, и если нет — честный отказ вместо оборванного ответа.
+# 240 секунд, а не 300: запросу ещё нужен запас на подсказку и на ответ.
+MAX_ATTACHMENTS_SECONDS = 240
 
 
 def _child_or_404(conn: sqlite3.Connection, account: dict, child_id: int) -> sqlite3.Row:
@@ -98,6 +111,13 @@ def _child_or_404(conn: sqlite3.Connection, account: dict, child_id: int) -> sql
 
 
 def _back_to_session(session_id: int) -> RedirectResponse:
+    """Назад в разбор. К свежей реплике возвращает не адрес, а фокус.
+
+    Блок ответа стоит сразу под последним сообщением, и `autofocus` на его поле
+    заставляет браузер показать оба: и реплику, и поле, в которое писать
+    дальше. Якоря в `Location` тут были бы хуже — фрагмент уезжает в историю
+    браузера и в любой разбор этого адреса.
+    """
     return RedirectResponse(
         f"{get_settings().base_path}/session/{session_id}", status_code=303
     )
@@ -107,14 +127,23 @@ def _back_to_session(session_id: int) -> RedirectResponse:
 def ask_screen(
     request: Request,
     child_id: int,
+    book_id: int | None = None,
+    place: str = "",
     account: dict = Depends(current_account),
     conn: sqlite3.Connection = Depends(get_conn),
 ):
+    """Форма задачи. `book_id` и `place` приходят переходом из книги.
+
+    Переход «читаю → не понимаю → спрашиваю» переносит контекст: искать тот же
+    учебник заново в общем списке ребёнку не надо. Подставленное значение
+    проверяется как любое другое — чужая книга даёт 404, а не подставляется.
+    """
     child = _child_or_404(conn, account, child_id)
     subjects = list_subjects(conn, child_id)
     # Книги всех предметов одним списком: ребёнок выбирает ту, из которой
     # задание, и вид («тетрадь») стоит в подписи, а не отдельным выбором.
     books = [book for subject in subjects for book in list_textbooks(conn, subject["id"])]
+    chosen_subject, chosen_book = agreeing_subject(conn, child_id, None, book_id)
     return templates.TemplateResponse(
         request,
         "tutor_ask.html",
@@ -122,11 +151,73 @@ def ask_screen(
             "child": child,
             "subjects": subjects,
             "books": books,
+            "chosen_book": chosen_book["id"] if chosen_book is not None else None,
+            "chosen_subject": chosen_subject,
+            "chosen_place": place[:60],
             "sessions": recent_sessions(conn, child_id, limit=8),
             # Распознанные, но не подтверждённые условия. Без этого блока
             # закрытая после OCR вкладка теряла работу модели: обычная история
             # показывает только разборы, а разбора у черновика нет.
             "drafts": drafts_of(conn, child_id),
+            # Пределы пакета — на страницу: скрипт предупреждает о переборе до
+            # отправки теми же числами, которыми отказывает сервер.
+            "max_attachments": MAX_ATTACHMENTS,
+            "max_attachment_bytes": MAX_ATTACHMENTS_BYTES,
+            # Что экран обещает про оригиналы, зависит от настройки семьи.
+            # Безусловное «удаляются сразу» было неправдой при включённом
+            # сохранении: обещание и поведение расходились молча.
+            "keep_originals": retention_of(conn).keep_originals,
+            "media_days": retention_of(conn).media_days,
+            "view_classes": view_classes(child),
+            "authenticated": True,
+            "is_parent": account["role"] == "parent",
+            "active_page": "ask",
+            **template_globals(),
+        },
+    )
+
+
+# Сколько разборов на странице истории. Экран «последние восемь» остаётся
+# коротким — здесь листают.
+HISTORY_PAGE = 20
+
+
+@router.get("/child/{child_id}/history")
+def history_screen(
+    request: Request,
+    child_id: int,
+    offset: int = 0,
+    only: str = "",
+    account: dict = Depends(current_account),
+    conn: sqlite3.Connection = Depends(get_conn),
+):
+    """Вся история разборов с листанием и фильтром незавершённого.
+
+    Короткие списки на рабочих экранах остаются короткими, но обрывались они
+    насовсем: старый незаконченный разбор или черновик выпадал из навигации,
+    как только появлялись новые, и открыть его можно было только угадав номер
+    в адресе. Родителю здесь же доступно точечное удаление разбора — оно уже
+    было, но дотянуться до старой записи было нечем.
+    """
+    child = _child_or_404(conn, account, child_id)
+    offset = max(offset, 0)
+    only_open = only == "open"
+    sessions = recent_sessions(
+        conn, child_id, limit=HISTORY_PAGE, offset=offset, only_open=only_open
+    )
+    total = count_sessions(conn, child_id, only_open=only_open)
+    return templates.TemplateResponse(
+        request,
+        "tutor_history.html",
+        {
+            "child": child,
+            "sessions": sessions,
+            "drafts": drafts_of(conn, child_id, limit=HISTORY_PAGE, offset=offset),
+            "drafts_total": count_drafts(conn, child_id),
+            "total": total,
+            "offset": offset,
+            "page": HISTORY_PAGE,
+            "only_open": only_open,
             "view_classes": view_classes(child),
             "authenticated": True,
             "is_parent": account["role"] == "parent",
@@ -164,14 +255,13 @@ def create_task(
     Синхронную ручку FastAPI сам уводит в пул потоков.
     """
     _child_or_404(conn, account, child_id)
-    # Предмет проверяется ПЕРВЫМ — до чтения файлов и до единого вызова модели.
-    # Подставленный в форму `subject_id` второго ребёнка проходил насквозь:
-    # внешний ключ подтверждает существование записи, а не то, что она этого
-    # ребёнка, и текст чужой текущей главы уезжал в контекст модели.
-    own_subject(conn, child_id, subject_id)
-    # Книга проверяется ПЕРВОЙ вместе с предметом — до чтения файлов и до
-    # единого вызова модели: иначе страница чужой книги уедет в контекст.
-    own_book(conn, child_id, book_id)
+    # Предмет и книга проверяются ПЕРВЫМИ — до чтения файлов и до единого
+    # вызова модели. Подставленный в форму `subject_id` второго ребёнка
+    # проходил насквозь: внешний ключ подтверждает существование записи, а не
+    # то, что она этого ребёнка, и текст чужой текущей главы уезжал в контекст.
+    # Здесь же они сводятся в один контекст: книга чужого предмета — отказ, а
+    # книга без предмета сама его и задаёт.
+    subject_id, book = agreeing_subject(conn, child_id, subject_id, book_id)
     moment = now()
     sent = [item for item in files if item is not None and item.filename]
 
@@ -198,8 +288,17 @@ def create_task(
     # уборка ходит по строкам и таких файлов не видит.
     pieces: list[_Piece] = []
     budget = MAX_ATTACHMENTS_BYTES
+    # `monotonic`, а не часы: это секундомер, а не календарь, и запрет на
+    # чтение календаря его не касается (см. tests/test_no_wallclock.py).
+    started = monotonic()
     try:
-        for item in sent:
+        for number, item in enumerate(sent):
+            if number and monotonic() - started > MAX_ATTACHMENTS_SECONDS:
+                raise Invalid(
+                    "Распознавание этих файлов заняло слишком много времени, и"
+                    " остальные я уже не успею прочитать. Отправь их отдельной"
+                    " задачей — или приложи меньше файлов за раз."
+                )
             piece, spent = _read_upload(conn, item, budget)
             budget -= spent
             pieces.append(piece)
@@ -216,11 +315,7 @@ def create_task(
         # Текущая глава отмеченного учебника — контекст для правила: ребёнок
         # работает в той главе, которую проходят сейчас. Именно учебника:
         # место отмечают и в тетради, а правило там не написано.
-        chapter = conn.execute(
-            "SELECT ch.id FROM chapter ch JOIN textbook b ON b.id = ch.textbook_id"
-            " WHERE ch.is_current = 1 AND b.subject_id = ? AND b.kind = 'textbook' LIMIT 1",
-            (subject_id,),
-        ).fetchone() if subject_id else None
+        chapter_id = chapter_for_context(conn, subject_id, book)
 
         task_id = add_task(
             conn,
@@ -228,7 +323,7 @@ def create_task(
             condition,
             moment,
             subject_id=subject_id,
-            chapter_id=chapter["id"] if chapter else None,
+            chapter_id=chapter_id,
             source=source,
             book_id=book_id,
             place=place,
@@ -268,7 +363,7 @@ def _settle_attachments(
     if not pieces:
         return
 
-    settled = [(piece, piece.settle(conn)) for piece in pieces]
+    settled = [(piece, piece.settle(conn, moment)) for piece in pieces]
     try:
         with conn:
             for piece, path in settled:
@@ -287,9 +382,9 @@ def _settle_attachments(
                 )
     except Exception:
         conn.execute("DELETE FROM task WHERE id = ?", (task_id,))
-        _remember_to_erase(conn, [path for _, path in settled if path])
+        _remember_to_erase(conn, [path for _, path in settled if path], moment)
         conn.commit()
-        erase_pending(conn)
+        erase_pending(conn, moment)
         raise
 
 
@@ -308,10 +403,17 @@ def _begin(
     Разбор домашки прежде звал `start_session` напрямую, минуя `solve`, — в
     задаче оставался `answer = NULL`, «Проверить» отвечала «сверить нечем», и
     исход «решено» был недостижим.
+
+    Порядок важен: сессия открывается ПЕРВОЙ, и только у новой (без единой
+    реплики) ищется эталон. Прежде `solve` стоял снаружи и звался безусловно —
+    атомарность `start_session` и `confirm_draft` делала однократной запись в
+    базу, но не всю операцию: два подтверждения одного черновика гоняли solver
+    дважды, а повторное открытие домашки пересчитывало эталон уже идущего
+    разбора. Вызов модели не бесплатен и записывается в `llm_usage`.
     """
-    solve(conn, task_id)
     session_id = start_session(conn, child_id, task_id, moment)
     if not history(conn, session_id):
+        solve(conn, task_id)
         hint(conn, session_id, child_id, moment)
     return _back_to_session(session_id)
 
@@ -371,13 +473,13 @@ def drop_draft(
     task = _own_task(conn, task_id, account)
     if task["status"] != "draft":
         raise Invalid("Разбор этой задачи уже начат — удалять надо его.")
-    _erase_task(conn, task_id)
+    _erase_task(conn, task_id, now())
     return RedirectResponse(
         f"{get_settings().base_path}/child/{task['child_id']}/ask", status_code=303
     )
 
 
-def _erase_task(conn: sqlite3.Connection, task_id: int) -> None:
+def _erase_task(conn: sqlite3.Connection, task_id: int, moment) -> None:
     """Удалить задачу вместе с файлами её вложений.
 
     Пути собираются до `DELETE` и уходят в очередь стирания той же транзакцией:
@@ -395,8 +497,8 @@ def _erase_task(conn: sqlite3.Connection, task_id: int) -> None:
     ]
     with conn:
         conn.execute("DELETE FROM task WHERE id = ?", (task_id,))
-        _remember_to_erase(conn, doomed)
-    erase_pending(conn)
+        _remember_to_erase(conn, doomed, moment)
+    erase_pending(conn, moment)
 
 
 def _own_task(conn: sqlite3.Connection, task_id: int, account: dict) -> sqlite3.Row:
@@ -431,12 +533,14 @@ class _Piece:
         if self.staged is not None:
             drop_original(self.staged)
 
-    def settle(self, conn: sqlite3.Connection) -> str | None:
+    def settle(self, conn: sqlite3.Connection, moment) -> str | None:
         """Оставить оригинал на шаре или стереть. Возвращает путь или None."""
         if self.staged is None:
             return None
         if retention_of(conn).keep_originals:
-            return keep_original(self.staged, get_settings().files_root, self.kind)
+            return keep_original(
+                conn, self.staged, get_settings().files_root, self.kind, moment
+            )
         drop_original(self.staged)
         return None
 
@@ -469,10 +573,18 @@ def _read_upload(
     saved = store_upload(data, name, staging, kind=kind)
 
     if kind == "audio":
+        # Исход распознавания записывается здесь: у `transcribe` соединения
+        # нет, а экран «Система» показывает состояние функции по итогам
+        # настоящих операций, а не опроса по расписанию.
         try:
-            return _Piece("audio", name, transcribe(saved), None), len(data)
+            spoken = transcribe(saved)
+        except Exception:
+            note(conn, "voice", ok=False, moment=now())
+            raise
         finally:
             drop_original(saved)
+        note(conn, "voice", ok=True, moment=now())
+        return _Piece("audio", name, spoken, None), len(data)
 
     try:
         text = read_task_from_photo(conn, saved) if kind == "image" else read_document(saved)
@@ -526,6 +638,26 @@ def session_screen(
     )
 
 
+AS_THE_CHILD = (
+    "Это работа ученика, и записывается она ему: отвечать за него отсюда"
+    " нельзя. Объяснить можно своей репликой в разборе — она помечается"
+    " «Взрослый» и открывает разбор заново."
+)
+
+
+def _not_for_the_parent(account: dict) -> None:
+    """Учебное действие родителя не должно попадать в результаты ребёнка.
+
+    Родитель видит детские экраны целиком — так и задумано, иначе он не
+    поймёт, где ребёнок буксует. Но формы на них были полностью рабочими, и
+    проверка интерфейса или показ «смотри, как надо» молча увеличивали детские
+    очки и мастерство: нажатие обычного «Проверить» происхождения не сохраняло
+    (в отличие от реплики взрослого, которая помечена явно).
+    """
+    if account["role"] == "parent":
+        raise Invalid(AS_THE_CHILD)
+
+
 def _session_owner(conn: sqlite3.Connection, session_id: int, account: dict) -> int:
     row = conn.execute("SELECT child_id FROM session WHERE id = ?", (session_id,)).fetchone()
     if row is None:
@@ -554,6 +686,7 @@ def say(
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
     """Реплика ребёнка: «я не понял про знаменатель», «получилось 15?»."""
+    _not_for_the_parent(account)
     hint(conn, session_id, _session_owner(conn, session_id, account), now(), child_note=note)
     return _back_to_session(session_id)
 
@@ -561,11 +694,24 @@ def say(
 @router.post("/session/{session_id}/answer")
 def submit_answer(
     session_id: int,
-    given: str = Form(...),
+    given: str = Form(""),
+    note: str = Form(""),
     account: dict = Depends(current_account),
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
-    check_answer(conn, session_id, _session_owner(conn, session_id, account), given, now())
+    """Сверить ответ. Поле называется `note` или `given` — это одно поле.
+
+    На экране блок ответа один: ребёнок пишет в него мысль или готовый ответ,
+    а куда это уйдёт — в разговор или на сверку — решает нажатая кнопка
+    (`formaction`). Поэтому сюда приходит то же имя поля, что и в `/say`.
+    Прежнее имя принимается по-прежнему: форма не единственный способ сюда
+    попасть, и ломать работающий контракт ради переименования незачем.
+    """
+    _not_for_the_parent(account)
+    answer = given.strip() or note.strip()
+    if not answer:
+        raise Invalid("Напиши ответ — или расскажи мысль кнопкой рядом.")
+    check_answer(conn, session_id, _session_owner(conn, session_id, account), answer, now())
     return _back_to_session(session_id)
 
 
@@ -576,6 +722,7 @@ def confused(
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
     """«Непонятно» — счётчик для родителя и повод объяснить иначе."""
+    _not_for_the_parent(account)
     child_id = _session_owner(conn, session_id, account)
     mark_confused(conn, session_id, child_id)
     hint(
@@ -605,6 +752,7 @@ def finish_session(
     Источник исхода пишется явно: это самоотчёт, а не сверка, и на экране
     родителя он показывается отдельной строкой.
     """
+    _not_for_the_parent(account)
     finish(
         conn,
         session_id,
@@ -755,18 +903,16 @@ def discuss_homework(
         # Разбор уже открывали: продолжаем его, а не начинаем заново.
         return _begin(conn, child_id, row["task_id"], moment)
 
-    chapter = conn.execute(
-        "SELECT ch.id FROM chapter ch JOIN textbook b ON b.id = ch.textbook_id"
-        " WHERE ch.is_current = 1 AND b.subject_id = ? LIMIT 1",
-        (row["subject_id"],),
-    ).fetchone()
+    # Та же сборка контекста, что и у новой задачи. Прежде здесь стоял свой
+    # запрос без фильтра `kind = 'textbook'`, и правилом для домашки могла
+    # стать страница упражнений из тетради.
     task_id = add_task(
         conn,
         child_id,
         row["text"],
         moment,
         subject_id=row["subject_id"],
-        chapter_id=chapter["id"] if chapter else None,
+        chapter_id=chapter_for_context(conn, row["subject_id"], None),
     )
     link_homework_to_task(conn, homework_id, child_id, task_id)
     return _begin(conn, child_id, task_id, moment)
@@ -846,14 +992,29 @@ def quiz_screen(
 
     child = conn.execute("SELECT * FROM child WHERE id = ?", (row["child_id"],)).fetchone()
     right_ones, total = quiz_score(conn, quiz_id)
+    items = quiz_items(conn, quiz_id)
+    # Отвеченное считается отдельно от верного: «0 из 5» в неначатом тесте
+    # результатом не является, а экран показывал именно его.
+    answered = [item for item in items if item["answered_at"] is not None]
+    where = conn.execute(
+        "SELECT s.name AS subject_name, ch.title AS chapter_title, ch.id AS chapter_id"
+        " FROM quiz q LEFT JOIN subject s ON s.id = q.subject_id"
+        " LEFT JOIN chapter ch ON ch.id = q.chapter_id WHERE q.id = ?",
+        (quiz_id,),
+    ).fetchone()
     return templates.TemplateResponse(
         request,
         "quiz.html",
         {
             "child": child,
             "quiz": row,
-            "items": quiz_items(conn, quiz_id),
+            "items": items,
             "right_ones": right_ones,
+            "answered": len(answered),
+            "wrong": [item for item in answered if not item["correct"]],
+            "subject_name": where["subject_name"] if where else None,
+            "chapter_title": where["chapter_title"] if where else None,
+            "chapter_id": where["chapter_id"] if where else None,
             "total": total,
             "view_classes": view_classes(child),
             "authenticated": True,
@@ -877,8 +1038,28 @@ def answer_quiz(
         account["role"] == "child" and account["child_id"] != row["child_id"]
     ):
         raise HTTPException(status_code=404, detail="Такого теста нет.")
+    _not_for_the_parent(account)
     answer_quiz_item(conn, item_id, row["child_id"], given, local_today())
     return RedirectResponse(f"{get_settings().base_path}/quiz/{quiz_id}", status_code=303)
+
+
+@router.post("/quiz/item/{item_id}/discuss")
+def discuss_quiz_item(
+    item_id: int,
+    quiz_id: int = Form(...),
+    account: dict = Depends(current_account),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    """Разобрать вопрос, на который ответ не сошёлся. Итог теста не меняется."""
+    row = conn.execute("SELECT child_id FROM quiz WHERE id = ?", (quiz_id,)).fetchone()
+    if row is None or (
+        account["role"] == "child" and account["child_id"] != row["child_id"]
+    ):
+        raise HTTPException(status_code=404, detail="Такого теста нет.")
+    child_id = int(row["child_id"])
+    moment = now()
+    task_id = task_for_quiz_item(conn, item_id, child_id, moment)
+    return _begin(conn, child_id, task_id, moment)
 
 
 @router.post("/practice/{item_id}")
@@ -889,6 +1070,7 @@ def answer_one(
     account: dict = Depends(current_account),
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
+    _not_for_the_parent(account)
     answer_practice(conn, item_id, _session_owner(conn, session_id, account), given, local_today())
     return _back_to_session(session_id)
 

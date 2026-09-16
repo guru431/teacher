@@ -22,8 +22,13 @@
      «скрепка», «камера» и «микрофон» стоят в самом поле. Раньше это были три
      раскрывающиеся карточки с повторяющимися полями — ребёнок выбирал способ
      раньше, чем видел, куда писать. #}
+  {# Пределы пакета приходят разметкой: скрипт предупреждает о переборе до
+     отправки, а сервер всё равно проверяет их сам — два разных числа в двух
+     местах расходились бы молча. #}
   <form class="composer-form" method="post" enctype="multipart/form-data"
-        action="{{ base }}/child/{{ child['id'] }}/ask" data-recorder>
+        action="{{ base }}/child/{{ child['id'] }}/ask" data-recorder
+        data-max-files="{{ max_attachments }}" data-max-bytes="{{ max_attachment_bytes }}"
+        data-busy="Читаю и готовлю разбор…">
     <div class="composer">
       <label class="visually-hidden" for="task-text">Условие задачи</label>
       <textarea id="task-text" name="text" rows="3" maxlength="2000"
@@ -68,13 +73,14 @@
 
     {# Список прикреплённого: без него непонятно, что уедет на сервер. #}
     <ul class="attachments" data-attachments hidden></ul>
+    <p class="warn-inline" data-attachments-note hidden></p>
 
     {% if subjects %}
     <label class="field field-wide composer-subject">
       <span class="field-label">Предмет <small>чтобы взять правило из нужного учебника</small></span>
       <select name="subject_id">
         <option value="">Не выбран</option>
-        {% for subject in subjects %}<option value="{{ subject['id'] }}">{{ subject['name'] }}</option>{% endfor %}
+        {% for subject in subjects %}<option value="{{ subject['id'] }}"{% if subject['id'] == chosen_subject %} selected{% endif %}>{{ subject['name'] }}</option>{% endfor %}
       </select>
     </label>
     {% endif %}
@@ -84,20 +90,24 @@
       <span class="field-label">Откуда задание <small>учебник или рабочая тетрадь</small></span>
       <select name="book_id">
         <option value="">Не указано</option>
-        {% for book in books %}<option value="{{ book['id'] }}">{{ book['title'] }}{% if book['kind'] == 'workbook' %} · тетрадь{% endif %}</option>{% endfor %}
+        {% for book in books %}<option value="{{ book['id'] }}"{% if book['id'] == chosen_book %} selected{% endif %}>{{ book['title'] }}{% if book['kind'] == 'workbook' %} · тетрадь{% elif book['kind'] == 'tests' %} · тесты{% endif %}</option>{% endfor %}
       </select>
     </label>
     <label class="field composer-subject">
       <span class="field-label">Где <small>например, с. 14 № 5</small></span>
-      <input name="place" type="text" maxlength="60" placeholder="с. 14 № 5">
+      <input name="place" type="text" maxlength="60" value="{{ chosen_place or '' }}" placeholder="с. 14 № 5">
     </label>
     {% endif %}
   </form>
 
   <p class="card-note">
     Можно приложить сразу несколько файлов: фотографии, записи, PDF или текст.
-    Всё читает домашний компьютер — в интернет ничего не уходит, оригиналы удаляются
-    сразу после распознавания.
+    Всё читает домашний компьютер — в интернет ничего не уходит.
+    {# Безусловное «оригиналы удаляются сразу» было неправдой при включённом
+       «сохранять оригиналы»: экран обещал одно, а настройка семьи делала
+       другое. Показывается то, что действительно настроено. #}
+    {% if keep_originals %}Снимки и документы сохраняются на {{ media_days }} дней, запись голоса удаляется всегда.
+    {% else %}Оригиналы удаляются сразу после распознавания — остаётся только текст.{% endif %}
   </p>
 </section>
 
@@ -112,6 +122,7 @@
       <p class="section-kicker">Не начато</p>
       <h2 id="draft-title">Прочитано, но не разобрано</h2>
     </div>
+    <a class="button button-soft button-tiny" href="{{ base }}/child/{{ child['id'] }}/history">Вся история</a>
   </div>
   <ul class="session-list">
     {% for row in drafts %}
@@ -136,6 +147,9 @@
       <p class="section-kicker">История</p>
       <h2 id="past-title">Что уже разбирали</h2>
     </div>
+    {# Список короткий намеренно, но обрывался он насовсем: старый
+       незаконченный разбор выпадал из навигации вместе с появлением новых. #}
+    <a class="button button-soft button-tiny" href="{{ base }}/child/{{ child['id'] }}/history">Показать все</a>
   </div>
   <ul class="session-list">
     {% for row in sessions %}

@@ -219,6 +219,8 @@ def start_school_year(
         ).rowcount
         if not copy_subjects:
             return moved
+        # Явный переход — единственное, что двигает действующий год само.
+        conn.execute("UPDATE child SET active_year = ?", (year,))
 
         for subject in conn.execute(
             "SELECT id, child_id, name, teacher_id FROM subject WHERE year = ?", (year - 1,)
@@ -254,14 +256,23 @@ def add_subject(
     year: int,
     teacher_id: int | None = None,
 ) -> int:
+    chosen = clean_school_year(year)
     cursor = conn.execute(
         "INSERT INTO subject (child_id, name, year, teacher_id) VALUES (?, ?, ?, ?)",
         (
             child_id,
             clean_text(name, field="Название предмета", max_length=SUBJECT_MAX),
-            clean_school_year(year),
+            chosen,
             teacher_id,
         ),
+    )
+    # Первый предмет закрепляет за ребёнком учебный год; дальше его меняет
+    # только явный переход. `WHERE active_year IS NULL` — это seed, а не
+    # перезапись: предмет, заведённый на будущий год заранее, не должен
+    # переключать действующую программу.
+    conn.execute(
+        "UPDATE child SET active_year = ? WHERE id = ? AND active_year IS NULL",
+        (chosen, child_id),
     )
     conn.commit()
     return int(cursor.lastrowid)
@@ -293,14 +304,61 @@ def update_subject(
 def active_year(conn: sqlite3.Connection, child_id: int) -> int | None:
     """Учебный год, по которому ребёнок учится сейчас. None — предметов нет.
 
-    Самый поздний год среди его предметов, а не год по часам: семья может не
-    нажать «начать учебный год» до октября, и тогда календарь объявил бы
-    активным год, которого в базе нет вовсе, — списки стали бы пустыми.
+    Год хранится явно (`child.active_year`), а не считается как максимум по
+    справочнику предметов. Максимум ломался от любой записи будущего года:
+    заведённая заранее биология 2027-го или опечатка в правке одного предмета
+    скрывали всю действующую программу — в рабочих списках оставалась она одна,
+    хотя ни перехода через «Новый учебный год», ни выбора родителя не было.
+
+    Год по часам тоже не годится: семья может не нажать «начать учебный год» до
+    октября, и календарь объявил бы активным год, которого в базе нет вовсе.
+    Поэтому год закрепляется за ребёнком при первом же его предмете и меняется
+    только явно. Если записанный год опустел (предметы удалили), берётся самый
+    поздний из оставшихся — иначе списки были бы пусты при живых записях.
     """
     row = conn.execute(
+        "SELECT active_year FROM child WHERE id = ?", (child_id,)
+    ).fetchone()
+    chosen = row["active_year"] if row is not None else None
+    if chosen is not None and conn.execute(
+        "SELECT 1 FROM subject WHERE child_id = ? AND year = ?", (child_id, chosen)
+    ).fetchone():
+        return int(chosen)
+    fallback = conn.execute(
         "SELECT MAX(year) AS year FROM subject WHERE child_id = ?", (child_id,)
     ).fetchone()
-    return row["year"] if row and row["year"] is not None else None
+    return fallback["year"] if fallback and fallback["year"] is not None else None
+
+
+def subject_years(conn: sqlite3.Connection, child_id: int) -> list[int]:
+    """Учебные годы, по которым у ребёнка заведены предметы, от новых к старым."""
+    return [
+        int(row["year"])
+        for row in conn.execute(
+            "SELECT DISTINCT year FROM subject WHERE child_id = ? ORDER BY year DESC",
+            (child_id,),
+        )
+    ]
+
+
+def set_active_year(conn: sqlite3.Connection, child_id: int, year: int) -> None:
+    """Переключить действующий учебный год ребёнка.
+
+    Нужен там, где переход через «Новый учебный год» не подходит: год заведён
+    заранее, или его выставила опечатка, которую поправили. Пустой год выбрать
+    нельзя — это ровно то состояние, из-за которого списки пустели.
+    """
+    chosen = clean_school_year(year)
+    if not conn.execute(
+        "SELECT 1 FROM subject WHERE child_id = ? AND year = ?", (child_id, chosen)
+    ).fetchone():
+        raise Invalid("В этом учебном году у ученика нет ни одного предмета.")
+    updated = conn.execute(
+        "UPDATE child SET active_year = ? WHERE id = ?", (chosen, child_id)
+    )
+    conn.commit()
+    if updated.rowcount != 1:
+        raise NotFound("Такого ученика нет.")
 
 
 def list_subjects(

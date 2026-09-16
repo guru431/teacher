@@ -1,10 +1,53 @@
 {% extends "base.html" %}
 {% block title %}Тест{% endblock %}
 {% block content %}
+{# Шапка теста сообщала «Правильных ответов: 0 из 5» ещё до первого ответа,
+   не отличая неотвеченное от ошибочного: ноль в неначатом тесте — не
+   результат. Предмет и глава здесь же: без них тест не объясняет, что он
+   проверяет. #}
 <section class="task-banner">
-  <p class="section-kicker">Проверь себя</p>
-  <p class="task-text">Правильных ответов: {{ right_ones }} из {{ total }}</p>
+  <p class="section-kicker">Проверь себя{% if subject_name %} · {{ subject_name }}{% endif %}</p>
+  {% if chapter_title %}<p class="task-text">{{ chapter_title }}</p>{% endif %}
+  {% if answered %}
+  <p class="muted">Ответил на {{ answered }} из {{ total }} — верно {{ right_ones }} из {{ answered }}.</p>
+  {% else %}
+  <p class="muted">Вопросов: {{ total }}. Отвечай по одному, порядок любой.</p>
+  {% endif %}
 </section>
+
+{# Явный итог: раньше после последнего вопроса экран просто переставал
+   показывать формы, и что делать дальше, было неоткуда узнать. #}
+{% if answered == total and total %}
+<section class="section-block" aria-labelledby="result-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Готово</p>
+      <h2 id="result-title">Верно {{ right_ones }} из {{ total }}</h2>
+    </div>
+  </div>
+  {% if wrong %}
+  <p class="card-note">Разберём то, что не сошлось:</p>
+  <ul class="session-list">
+    {% for item in wrong %}
+    <li>
+      <span class="session-text">{{ item['statement'] }}</span>
+      {# Разбор ошибочного вопроса не переписывает результат теста: он уже
+         зафиксирован, и повторный ответ на него ничего не меняет. #}
+      <form class="inline-form" method="post" action="{{ base }}/quiz/item/{{ item['id'] }}/discuss">
+        <input type="hidden" name="quiz_id" value="{{ quiz['id'] }}">
+        <button class="button button-soft button-tiny" type="submit">Разобрать с помощником</button>
+      </form>
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="card-note">Всё верно — тема держится.</p>
+  {% endif %}
+  {% if chapter_id %}
+  <a class="button button-soft" href="{{ base }}/child/{{ child['id'] }}/chapter/{{ chapter_id }}">Перечитать главу</a>
+  {% endif %}
+</section>
+{% endif %}
 
 <section class="section-block">
   <ol class="practice-list">
@@ -23,6 +66,8 @@
       {% elif item['correct'] == 1 %}
       <span class="badge-ok">верно: {{ item['given'] }}</span>
       {% else %}
+      {# Показ эталона после ошибки — сознательно принятое правило: это
+         обратная связь, ради которой тест и существует. #}
       <span class="badge-soft">было «{{ item['given'] }}», верный ответ: {{ item['answer'] }}</span>
       {% endif %}
     </li>

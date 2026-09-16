@@ -3,7 +3,9 @@ import shutil
 import sqlite3
 from datetime import datetime
 from pathlib import Path
+from uuid import uuid4
 
+from app.deletion import _remember_to_erase, erase_pending
 from app.errors import Invalid, NotFound
 from app.validation import (
     AUTHORS_MAX,
@@ -74,6 +76,95 @@ def update_textbook(
     conn.commit()
     if updated.rowcount != 1:
         raise NotFound("Такого учебника нет.")
+
+
+# Насколько лист файла может отстоять от печатной страницы. Обложка, титул,
+# выходные данные — это единицы страниц; двести — заведомо описка, а не книга.
+PAGE_OFFSET_MIN = -50
+PAGE_OFFSET_MAX = 200
+
+
+def identity_of(book: sqlite3.Row) -> str:
+    """Как выглядит издание: название, авторы, редакция, ISBN.
+
+    По этой подписи видно, что учебник сменили после того, как к нему
+    подтвердили тетрадь. Подпись, а не дата: правка даты не меняет, а вот
+    другой ISBN — это другая вёрстка с другой нумерацией задач.
+    """
+    return " | ".join(
+        (book[field] or "").strip()
+        for field in ("title", "authors", "edition", "isbn")
+    )
+
+
+def confirm_companion(
+    conn: sqlite3.Connection, book_id: int, textbook_id: int, source: str | None
+) -> None:
+    """Записать: эта тетрадь подтверждена родителем к этому учебнику."""
+    parent = conn.execute(
+        "SELECT * FROM textbook WHERE id = ?", (textbook_id,)
+    ).fetchone()
+    if parent is None:
+        raise NotFound("Такого учебника нет.")
+    if parent["id"] == book_id:
+        raise Invalid("Книга не может быть спутником самой себя.")
+    updated = conn.execute(
+        "UPDATE textbook SET companion_of = ?, companion_source = ?,"
+        " companion_stamp = ? WHERE id = ?",
+        (textbook_id, source, identity_of(parent), book_id),
+    )
+    conn.commit()
+    if updated.rowcount != 1:
+        raise NotFound("Такой книги нет.")
+
+
+def companion_state(conn: sqlite3.Connection, book: sqlite3.Row) -> dict | None:
+    """К какому учебнику подтверждена книга и не устарело ли подтверждение.
+
+    `None` — подтверждения нет вовсе (так у всех книг, заведённых до того, как
+    связь стали записывать).
+    """
+    if not book["companion_of"]:
+        return None
+    parent = conn.execute(
+        "SELECT * FROM textbook WHERE id = ?", (book["companion_of"],)
+    ).fetchone()
+    if parent is None:
+        return {"title": None, "stale": True, "source": book["companion_source"]}
+    return {
+        "title": parent["title"],
+        "book_id": parent["id"],
+        "source": book["companion_source"],
+        # Учебник сменили или уточнили — подтверждение относилось к другому
+        # изданию. Тетрадь остаётся: это повод посмотреть, а не потерять книгу.
+        "stale": identity_of(parent) != (book["companion_stamp"] or ""),
+    }
+
+
+def set_page_offset(
+    conn: sqlite3.Connection, textbook_id: int, page_offset: int
+) -> None:
+    """Разница между листом файла и страницей, напечатанной в книге.
+
+    Ребёнок пишет «с. 14», имея в виду номер в углу листа, а `book_page`
+    считает листы PDF с обложки. У сканов это разные числа, и помощник получал
+    соседнюю страницу с чужими упражнениями. Границы узкие: это поправка на
+    обложку и титулы, а не произвольное число.
+    """
+    try:
+        shift = int(page_offset)
+    except (TypeError, ValueError):
+        raise Invalid("Смещение страниц — целое число.") from None
+    if not PAGE_OFFSET_MIN <= shift <= PAGE_OFFSET_MAX:
+        raise Invalid(
+            f"Смещение страниц — от {PAGE_OFFSET_MIN} до {PAGE_OFFSET_MAX}."
+        )
+    updated = conn.execute(
+        "UPDATE textbook SET page_offset = ? WHERE id = ?", (shift, textbook_id)
+    )
+    conn.commit()
+    if updated.rowcount != 1:
+        raise NotFound("Такой книги нет.")
 
 
 def list_textbooks(
@@ -240,6 +331,19 @@ def attach_file(
     приходит от браузера и может содержать что угодно, включая `../`. Сам файл
     лежит на шаре (`TEACHER_FILES_ROOT`), а не в базе: PDF учебника — десятки
     мегабайт, и SQLite для этого не место.
+
+    Имя уникально в пределах секунды И попытки: к метке времени добавляется
+    случайный хвост. Одной секунды не хватало — два нажатия подряд писали в
+    один и тот же путь, и второе затирало файл, на который уже сослалась первая
+    запись.
+
+    Замена файла — это ДРУГАЯ книга под той же записью, поэтому весь
+    производный от прежнего файла текст снимается: страницы, тексты глав и
+    счётчик прочитанного. Прежде они оставались, и новый одностраничный PDF
+    поверх распознанного объявлялся готовым, не прочитав ни страницы, — на
+    экране исправная книга, а внутри чужое издание с другой нумерацией задач.
+    Оглавление (номера и названия глав) при этом остаётся: его вводят руками и
+    заново вводить незачем.
     """
     from app.textbooks.pdf import NotAPdf, verify_pdf
 
@@ -259,29 +363,56 @@ def attach_file(
 
     target_dir = files_root / "textbooks"
     target_dir.mkdir(parents=True, exist_ok=True)
-    target = target_dir / f"{textbook_id}-{moment.strftime('%Y%m%d-%H%M%S')}.pdf"
+    stamp = moment.strftime("%Y%m%d-%H%M%S")
+    target = target_dir / f"{textbook_id}-{stamp}-{uuid4().hex[:8]}.pdf"
     shutil.copyfile(source, target)
 
     # Число страниц известно уже здесь — `verify_pdf` его посчитал. Прежде оно
     # записывалось только удавшимся разбором, и у скана, который разобрать
     # нельзя, экран молчал о размере книги: прикинуть, сколько займёт
     # распознавание (секунды на страницу), было не по чему.
-    conn.execute(
-        "UPDATE textbook SET file_path = ?, parse_status = 'pending', page_count = ?"
-        " WHERE id = ?",
-        (str(target), pages, textbook_id),
-    )
-    conn.commit()
-    # Прежний файл больше ни на что не ссылается: имя нового собирается из
-    # времени, и перезалитый учебник оставлял на шаре по копии на попытку.
-    # Стирается он после записи нового пути — не раньше, иначе неудачное
-    # копирование оставляло бы книгу без файла вовсе.
+    with conn:
+        conn.execute(
+            "UPDATE textbook SET file_path = ?, parse_status = 'pending',"
+            " parse_error = NULL, page_count = ?, pages_read = 0 WHERE id = ?",
+            (str(target), pages, textbook_id),
+        )
+        _forget_derived_text(conn, textbook_id)
+    # Прежний файл стирается только тогда, когда на него не осталось ссылок:
+    # книга, продолженная в следующем году, — это вторая запись с ТЕМ ЖЕ путём,
+    # и безусловное удаление оставляло её со ссылкой на несуществующий PDF.
+    # Ровно та же проверка стоит при удалении записей (`app/deletion.py`), а
+    # при замене её не было. Стирается после записи нового пути — не раньше,
+    # иначе неудачное копирование оставляло бы книгу без файла вовсе.
     if book["file_path"] and book["file_path"] != str(target):
-        Path(book["file_path"]).unlink(missing_ok=True)
+        shared = conn.execute(
+            "SELECT 1 FROM textbook WHERE file_path = ? AND id <> ?",
+            (book["file_path"], textbook_id),
+        ).fetchone()
+        if shared is None:
+            _remember_to_erase(conn, [book["file_path"]], moment)
+            conn.commit()
+            erase_pending(conn, moment)
     return target
 
 
-def parse_file(conn: sqlite3.Connection, textbook_id: int) -> int:
+def _forget_derived_text(conn: sqlite3.Connection, textbook_id: int) -> None:
+    """Снять с книги всё, что вычислено из прежнего файла.
+
+    Оглавление остаётся, текст — нет: номера и названия глав вводит человек и
+    они верны для любого издания, а текст главы, границы страниц и сами
+    страницы принадлежат конкретному файлу. Индекс полнотекстового поиска
+    обновляется вместе с `chapter.text` — он на нём и построен.
+    """
+    conn.execute("DELETE FROM book_page WHERE textbook_id = ?", (textbook_id,))
+    conn.execute(
+        "UPDATE chapter SET text = NULL, page_from = NULL, page_to = NULL"
+        " WHERE textbook_id = ?",
+        (textbook_id,),
+    )
+
+
+def parse_file(conn: sqlite3.Connection, textbook_id: int, moment: datetime) -> int:
     """Разобрать приложенный PDF на главы с текстом. Возвращает число глав.
 
     Статус разбора хранится в `textbook.parse_status`, чтобы родитель на экране
@@ -303,10 +434,7 @@ def parse_file(conn: sqlite3.Connection, textbook_id: int) -> int:
         pages = read_pages(Path(book["file_path"]))
         pieces = split_into_chapters(pages)
     except NoTextLayer:
-        conn.execute(
-            "UPDATE textbook SET parse_status = 'failed' WHERE id = ?", (textbook_id,)
-        )
-        conn.commit()
+        _mark_failed(conn, textbook_id, "scan")
         raise Invalid(
             "В этом файле нет текстового слоя — это скан страниц. Разобрать его"
             " можно распознаванием: `python -m app.textbooks.ocr --textbook N`."
@@ -314,22 +442,62 @@ def parse_file(conn: sqlite3.Connection, textbook_id: int) -> int:
     except Exception as error:
         # Структурная ошибка разборщика — это состояние файла, а не сервиса:
         # наружу уходит 400 с честным статусом, а не пятисотка.
-        conn.execute(
-            "UPDATE textbook SET parse_status = 'failed' WHERE id = ?", (textbook_id,)
-        )
-        conn.commit()
+        _mark_failed(conn, textbook_id, "broken")
         raise Invalid(
             f"Файл не разбирается ({type(error).__name__}) — похоже, он повреждён."
         ) from None
 
     _store_pieces(conn, textbook_id, pieces)
+    _store_pages(conn, textbook_id, pages, moment)
     conn.execute(
-        "UPDATE textbook SET parse_status = 'done', page_count = ?, pages_read = ?"
-        " WHERE id = ?",
+        "UPDATE textbook SET parse_status = 'done', parse_error = NULL,"
+        " page_count = ?, pages_read = ? WHERE id = ?",
         (len(pages), len(pages), textbook_id),
     )
     conn.commit()
     return len(pieces)
+
+
+def _store_pages(
+    conn: sqlite3.Connection, textbook_id: int, pages: list[str], moment: datetime
+) -> None:
+    """Постраничный текст обычного PDF — в ту же таблицу, что и распознанный.
+
+    `book_page` наполняло только распознавание, и обычный PDF с текстовым слоем
+    получал статус `done`, а «тетрадь, с. 14» возвращала `None`: страницы не
+    было ни одной. Между тем берётся текст оттуда одинаково, каким бы способом
+    книга ни разбиралась, — иначе жизненный цикл у страницы зависит от того,
+    был ли у файла текстовый слой.
+    """
+    stamp = moment.isoformat()
+    with conn:
+        for number, text in enumerate(pages, start=1):
+            conn.execute(
+                "INSERT OR REPLACE INTO book_page (textbook_id, number, text, read_at)"
+                " VALUES (?, ?, ?, ?)",
+                (textbook_id, number, text, stamp),
+            )
+
+
+# Почему разбор не удался. Ограниченный список кодов, а не текст ошибки:
+# экран объясняет каждый своими словами, а Python-исключение ребёнку и
+# родителю не говорит ничего. Прежде код был один — `failed`, — и интерфейс
+# все четыре причины подписывал «скан без текста»: родитель не понимал, поможет
+# ли повтор, другой файл или починка модели.
+PARSE_ERRORS = {
+    "scan": "в файле нет текстового слоя — это скан страниц",
+    "broken": "файл не читается — похоже, он повреждён",
+    "model": "модель распознавания не ответила",
+    "interrupted": "распознавание прервалось на середине",
+}
+
+
+def _mark_failed(conn: sqlite3.Connection, textbook_id: int, reason: str) -> None:
+    conn.execute(
+        "UPDATE textbook SET parse_status = 'failed', parse_error = ? WHERE id = ?",
+        (reason, textbook_id),
+    )
+    conn.commit()
 
 
 def _store_pieces(conn: sqlite3.Connection, textbook_id: int, pieces: list) -> None:
@@ -407,9 +575,11 @@ def continue_book(
     with conn:
         fresh = conn.execute(
             "INSERT INTO textbook (subject_id, title, authors, edition, year, kind,"
-            " isbn, file_path, parse_status, page_count, pages_read)"
+            " isbn, file_path, parse_status, parse_error, page_count, pages_read,"
+            " page_offset)"
             " SELECT ?, title, authors, edition, year, kind, isbn, file_path,"
-            " parse_status, page_count, pages_read FROM textbook WHERE id = ?",
+            " parse_status, parse_error, page_count, pages_read, page_offset"
+            " FROM textbook WHERE id = ?",
             (subject_id, textbook_id),
         ).lastrowid
         # Главы с текстом переезжают вместе с книгой — ради них всё и делается.
@@ -418,6 +588,14 @@ def continue_book(
             "INSERT INTO chapter (textbook_id, number, title, text, page_from, page_to)"
             " SELECT ?, number, title, text, page_from, page_to FROM chapter"
             " WHERE textbook_id = ? ORDER BY id",
+            (fresh, textbook_id),
+        )
+        # Страницы — тоже. Без них у продолженной книги «с. 14» не находило
+        # ничего: главы и счётчики копировались, а `book_page` оставалась у
+        # исходной записи, и половина книги переезжала, а половина нет.
+        conn.execute(
+            "INSERT INTO book_page (textbook_id, number, text, read_at)"
+            " SELECT ?, number, text, read_at FROM book_page WHERE textbook_id = ?",
             (fresh, textbook_id),
         )
     return int(fresh)

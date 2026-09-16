@@ -8,13 +8,25 @@
   {% if session['place'] or session['book_title'] %}
   <p class="muted">{{ session['book_title'] or '' }}{% if session['book_title'] and session['place'] %}, {% endif %}{{ session['place'] or '' }}</p>
   {% endif %}
+  {# Ступень названа словом о том, ЧТО сейчас делаем. Один номер «2 из 5»
+     читается как процент освоения, которым он не является: лестница — это
+     способ объяснять, а не шкала знаний. #}
   <div class="stage-strip" aria-label="Ступень разбора">
     {% for step in range(1, last_stage + 1) %}
     <span class="stage-dot{% if step <= session['stage'] %} is-done{% endif %}{% if step == session['stage'] %} is-now{% endif %}" aria-hidden="true"></span>
     {% endfor %}
-    <span class="stage-name">{{ stage_title }}</span>
+    <span class="stage-name">Шаг {{ session['stage'] }} из {{ last_stage }} · {{ stage_title }}</span>
   </div>
 </section>
+
+{# Родитель видит детский экран целиком — иначе он не поймёт, где ребёнок
+   буксует, — но отвечать отсюда за ребёнка нельзя: результат записывается ему.
+   Свой канал у взрослого есть, и он помечается явно. #}
+{% if is_parent %}
+<p class="warn-inline"><strong>Просмотр ученика.</strong>
+  Отвечать за ребёнка отсюда нельзя — результат записывается ему. Объяснить
+  можно своей репликой: блок «Объяснить самому» ниже.</p>
+{% endif %}
 
 <section class="section-block" aria-labelledby="talk-title">
   <h2 id="talk-title" class="visually-hidden">Разговор с помощником</h2>
@@ -31,59 +43,63 @@
   </ol>
 </section>
 
-{% if not session['ended_at'] %}
-<section class="section-block" aria-labelledby="do-title">
+{# Детские формы родителю не показываются вовсе: сервер их всё равно отвергнет
+   (результат записывается ребёнку), а кнопка, которая заведомо откажет, — это
+   ловушка. Взрослому оставлен его собственный канал ниже. #}
+{% if not session['ended_at'] and not is_parent %}
+<section class="section-block" aria-labelledby="do-title" id="now">
   <div class="section-heading">
     <div>
       <p class="section-kicker">Что дальше</p>
-      <h2 id="do-title">Твой ход</h2>
+      <h2 id="do-title">Напиши сюда</h2>
     </div>
   </div>
 
-  <div class="action-grid">
-    <form method="post" action="{{ base }}/session/{{ session['id'] }}/say" class="compact-form">
-      <label class="field field-wide">
-        <span class="field-label">Сказать помощнику</span>
-        <textarea name="note" rows="2" maxlength="1000" required
-                  placeholder="Например: я не понял, что такое знаменатель"></textarea>
-      </label>
-      <button class="button button-primary" type="submit">Отправить</button>
-    </form>
-
-    <form method="post" action="{{ base }}/session/{{ session['id'] }}/answer" class="compact-form">
-      <label class="field">
-        <span class="field-label">Я решил, мой ответ</span>
-        <input name="given" maxlength="200" required placeholder="15">
-      </label>
-      <button class="button button-primary" type="submit">Проверить</button>
-    </form>
-  </div>
+  {# ОДИН блок ответа вместо двух равнозначных форм. Прежде «Отправить» и
+     «Проверить» стояли рядом с одинаковым весом, и ребёнок сам должен был
+     догадаться, какая из них про «рассказать мысль», а какая про
+     окончательный ответ. Теперь поле одно, а кнопки называют действие: то же
+     поле уходит либо в разговор, либо на сверку — решает нажатая кнопка
+     (`formaction`), и никакого JavaScript для этого не нужно. #}
+  <form method="post" action="{{ base }}/session/{{ session['id'] }}/say" class="compact-form"
+        data-busy="Готовлю подсказку…">
+    <label class="field field-wide">
+      <span class="field-label">Что напишешь <small>мысль, вопрос — или готовый ответ</small></span>
+      <textarea name="note" rows="2" maxlength="1000" required autofocus
+                placeholder="Например: я не понял, что такое знаменатель"></textarea>
+    </label>
+    <div class="button-row">
+      <button class="button button-primary" type="submit">Рассказать помощнику</button>
+      <button class="button button-soft" type="submit"
+              formaction="{{ base }}/session/{{ session['id'] }}/answer">Это мой ответ — проверить</button>
+    </div>
+  </form>
 
   <div class="button-row">
-    <form method="post" action="{{ base }}/session/{{ session['id'] }}/hint">
+    <form method="post" action="{{ base }}/session/{{ session['id'] }}/confused" data-busy="Объясняю иначе…">
+      <button class="button button-soft" type="submit">Объясни иначе</button>
+    </form>
+    <form method="post" action="{{ base }}/session/{{ session['id'] }}/hint" data-busy="Готовлю подсказку…">
       <input type="hidden" name="advance" value="true">
       <button class="button button-soft" type="submit"
-              {% if session['stage'] >= last_stage %}disabled{% endif %}>Ещё подсказка</button>
+              {% if session['stage'] >= last_stage %}disabled{% endif %}>Следующий шаг</button>
     </form>
-    <form method="post" action="{{ base }}/session/{{ session['id'] }}/confused">
-      <button class="button button-soft" type="submit">Непонятно</button>
-    </form>
-    {# «Решил сам» нужна и при работающем solver: эталон бывает не найден
-       (модель молчала, задача не решается однозначно), и без этой кнопки
-       разбор висел бы «в работе» вечно — вместе с очками и серией дней. #}
-    <form method="post" action="{{ base }}/session/{{ session['id'] }}/finish">
-      <input type="hidden" name="outcome" value="solved">
-      <button class="button button-soft" type="submit">Я решил сам</button>
-    </form>
-    {# «Я совсем застрял» не раскрывает решение — зовёт родителя, как и обещано
-       в разделе 4 спецификации. #}
+    {# «Позвать взрослого» доступно всегда и стоит рядом: это не «сдаться», а
+       нормальный выход из тупика. #}
     <form method="post" action="{{ base }}/session/{{ session['id'] }}/finish">
       <input type="hidden" name="outcome" value="gave_up">
-      <button class="button button-soft" type="submit">Я совсем застрял — позвать взрослого</button>
+      <button class="button button-soft" type="submit">Позвать взрослого</button>
     </form>
   </div>
+
+  {# Завершение без сверки вынесено отдельно и так и подписано: это самоотчёт,
+     и на экране родителя он показан отдельной строкой от проверенного. #}
+  <form class="inline-form" method="post" action="{{ base }}/session/{{ session['id'] }}/finish">
+    <input type="hidden" name="outcome" value="solved">
+    <button class="link-quiet" type="submit">Закончить без проверки — я решил сам</button>
+  </form>
 </section>
-{% else %}
+{% elif session['ended_at'] %}
 <section class="section-block">
   <div class="empty-state">
     <span class="empty-icon" aria-hidden="true">{% if session['outcome'] == 'solved' %}★{% else %}✦{% endif %}</span>
@@ -138,7 +154,18 @@
       {% if item['correct'] == 0 %}
       <span class="badge-soft">попробуй ещё: было «{{ item['given'] }}»</span>
       {% endif %}
-      {% if item['attempts'] < practice_attempts_max %}
+      {% if not (item['answer'] or '').strip() %}
+      {# Эталона нет: упражнение взято из тетради, а solver его не решил.
+         Сверять нечем, и проверка честно отвечает 400, не тратя попытку, —
+         поэтому кнопка «Разобрать» должна быть доступна сразу. Прежде она
+         появлялась только после исчерпания попыток, а попытки здесь не
+         тратятся никогда: штатным интерфейсом до этого задания было не дойти. #}
+      <p class="muted">Ответа на это задание у меня нет — сверить не с чем, зато разобрать можно.</p>
+      <form class="inline-form" method="post" action="{{ base }}/practice/{{ item['id'] }}/discuss">
+        <input type="hidden" name="session_id" value="{{ session['id'] }}">
+        <button class="button button-primary button-tiny" type="submit">Разобрать это задание</button>
+      </form>
+      {% elif item['attempts'] < practice_attempts_max %}
       <form class="compact-form" method="post" action="{{ base }}/practice/{{ item['id'] }}">
         <input type="hidden" name="session_id" value="{{ session['id'] }}">
         <label class="field field-small">

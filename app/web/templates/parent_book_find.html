@@ -9,6 +9,24 @@
     </div>
   </div>
 
+  {# Исходный учебник стоит рядом с кандидатами: соответствие упражнениям
+     подтверждает человек, и подтвердить его, не видя, к ЧЕМУ подбираем,
+     нельзя. Совпадение автора единственным признаком тоже не служит — у
+     тетради автор часто другой, а УМК тот же. #}
+  {% if new_book_for %}
+  <div class="card-note">
+    <p><strong>Подбираем к учебнику:</strong> {{ book['title'] }}</p>
+    <p class="muted">
+      {{ book['authors'] or 'авторы не указаны' }}{% if book['edition'] %} · {{ book['edition'] }}{% endif %}{% if book['year'] %} · {{ book['year'] }}{% endif %}
+    </p>
+    <p class="muted">
+      Проверить нечем: ISBN на страницах каталога нет, и класс с предметом
+      соответствия упражнениям не доказывают. Сверяйте УМК и редакцию глазами —
+      в заголовке тетради обычно написано, к какому учебнику она.
+    </p>
+  </div>
+  {% endif %}
+
   {% if candidates %}
   {# Сам сервис прикладывает книгу только при совпавшем ISBN: по названию
      вёрстку не отличить, а в чужой вёрстке «упражнение 12» — другая задача.
@@ -32,8 +50,11 @@
         <input type="hidden" name="child_id" value="{{ child_id or '' }}">
         <input type="hidden" name="url" value="{{ file_url }}">
         <input type="hidden" name="page_url" value="{{ candidate.row.url }}">
-        {% if new_book_for %}<input type="hidden" name="title" value="{{ candidate.row.title }}"><input type="hidden" name="kind" value="{{ new_book_kind }}">{% endif %}
-        <button class="button" type="submit">{% if candidate.files|length > 1 %}Часть {{ loop.index }} — приложить{% else %}Это она — приложить{% endif %}</button>
+        {% if new_book_for %}<input type="hidden" name="title" value="{{ candidate.row.title }}"><input type="hidden" name="kind" value="{{ new_book_kind }}"><input type="hidden" name="companion_of" value="{{ book['id'] }}">{% endif %}
+        {# Подтверждение называет то, что родитель подтверждает: не «это она»
+           вообще, а «подходит к этому учебнику». Связь и источник сохраняются
+           вместе с книгой. #}
+        <button class="button" type="submit">{% if candidate.files|length > 1 %}Часть {{ loop.index }} — {% endif %}{% if new_book_for %}подходит к этому учебнику{% else %}это она — приложить{% endif %}</button>
       </form>
       {% endfor %}
       {% else %}

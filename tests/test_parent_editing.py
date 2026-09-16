@@ -5,7 +5,11 @@
 делался вовсе.
 """
 
+from datetime import UTC, datetime
+
 import pytest
+
+NOW = datetime(2026, 9, 7, 10, 0, tzinfo=UTC)
 
 
 @pytest.fixture
@@ -300,7 +304,7 @@ def test_deleting_one_session_keeps_the_files_of_a_shared_task(
         )
         conn.commit()
 
-        delete_record(conn, "session", first)
+        delete_record(conn, "session", first, NOW)
 
         assert conn.execute("SELECT COUNT(*) FROM task").fetchone()[0] == 1
     assert snapshot.exists(), "файл ещё нужен второму разбору"
@@ -346,14 +350,14 @@ def test_a_file_that_would_not_erase_stays_in_the_queue(
         conn.commit()
 
         monkeypatch.setattr(Path, "unlink", refuses)
-        delete_record(conn, "session", session)
+        delete_record(conn, "session", session, NOW)
 
         assert snapshot.exists()
         assert pending_erasures(conn) == 1, "путь не потерян — он в очереди"
 
         # Помеха ушла: следующая уборка доделывает работу.
         monkeypatch.setattr(Path, "unlink", real_unlink)
-        assert erase_pending(conn) == 1
+        assert erase_pending(conn, NOW) == 1
         assert pending_erasures(conn) == 0
     assert not snapshot.exists()
 
@@ -382,7 +386,7 @@ def test_two_parallel_deletions_leave_a_parent_behind(client, conn_factory, acco
         with conn_factory() as own:
             ready.wait(timeout=5)
             try:
-                delete_record(own, "account", account_id)
+                delete_record(own, "account", account_id, NOW)
             except Exception as error:  # noqa: BLE001 — нам важен сам факт отказа
                 failures.append(error)
 

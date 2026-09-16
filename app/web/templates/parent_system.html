@@ -68,5 +68,41 @@
   </ul>
 </section>
 
+{# Состояние учебных функций — отдельно от инфраструктуры. База, схема, каталог
+   файлов и копии бывают в полном порядке при неработающем главном действии:
+   модель на storage-host молчит, Whisper лежит, каталог учебников недоступен — а
+   экран выглядел исправным. Спрашивать модель по расписанию нельзя (это
+   секунды ожидания и загрузка модели на каждый анонимный /ready), поэтому
+   состояние берётся из настоящих операций, а «не проверялось» — отдельный
+   ответ, а не «работает». #}
+<section class="section-block" aria-labelledby="features-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Функции</p>
+      <h2 id="features-title">Что сейчас работает</h2>
+    </div>
+  </div>
+  <ul class="status-list">
+    {% for feature in features %}
+    <li class="status-{{ 'good' if feature['state'] == 'ok' else ('bad' if feature['state'] == 'failed' else 'warn') }}">
+      <span class="status-dot" aria-hidden="true"></span>
+      <span>
+        <strong>{{ feature['title'] }}</strong>
+        <small>
+          {%- if feature['state'] == 'unknown' %}Ещё не проверялось — {{ feature['what'] }} с последнего запуска не запрашивали.
+          {%- elif feature['state'] == 'ok' %}Работало {{ feature['at'][:16]|replace('T', ' ') }} — {{ feature['what'] }}.
+          {%- else %}Не ответило {{ feature['at'][:16]|replace('T', ' ') }} — {{ feature['what'] }}.
+          Разбор и тесты пока не получатся; расписание, домашка и книги работают.{% endif -%}
+        </small>
+      </span>
+    </li>
+    {% endfor %}
+  </ul>
+  <p class="muted">
+    Состояние обновляется само, когда функцией пользуются: отдельных проверок
+    по расписанию сервис не делает — они грузили бы модель без повода.
+  </p>
+</section>
+
 <a class="back-link" href="{{ base }}/parent/children"><span aria-hidden="true">←</span> К настройкам</a>
 {% endblock %}

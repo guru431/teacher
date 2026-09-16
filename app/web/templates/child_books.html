@@ -1,0 +1,84 @@
+{% extends "base.html" %}
+{% block title %}{{ child['name'] }} · Книги{% endblock %}
+{% block content %}
+{# Полка вместо трёх списков на карточке. Ребёнку важнее открыть нужную книгу и
+   место чтения, чем видеть весь справочник вместе с сообщением «Пока не
+   добавлены» под каждым пустым предметом. #}
+<section class="section-block" aria-labelledby="shelf-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Книги</p>
+      <h2 id="shelf-title">Учебники, тетради и тесты</h2>
+    </div>
+    <span class="count-badge">{{ books|length }}</span>
+  </div>
+
+  <form class="compact-form" method="get" action="{{ base }}/child/{{ child['id'] }}/books">
+    <label class="field field-small">
+      <span class="field-label">Предмет</span>
+      <select name="subject">
+        <option value="">Все</option>
+        {% for row in subjects %}
+        <option value="{{ row['id'] }}"{% if row['id'] == chosen_subject %} selected{% endif %}>{{ row['name'] }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label class="field field-small">
+      <span class="field-label">Вид</span>
+      <select name="kind">
+        <option value="">Все</option>
+        {% for value, title in kinds %}
+        <option value="{{ value }}"{% if value == chosen_kind %} selected{% endif %}>{{ title }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label class="field">
+      <span class="field-label">Название или автор</span>
+      <input name="q" type="search" maxlength="80" value="{{ query }}" placeholder="Виленкин">
+    </label>
+    <button class="button button-soft" type="submit">Показать</button>
+  </form>
+
+  {% if books %}
+  <ul class="session-list">
+    {% for book in books %}
+    <li>
+      <a class="session-link" href="{{ base }}/child/{{ child['id'] }}/book/{{ book['id'] }}">
+        <span class="session-text">{{ book['title'] }}</span>
+        <span class="session-meta">
+          <small>{{ book['subject_name'] }}{% if book['kind'] == 'workbook' %} · тетрадь{% elif book['kind'] == 'tests' %} · тесты{% endif %}</small>
+          {# Состояние коротко и по делу: читать книгу можно только с файлом,
+             и «файла пока нет» — это ответ, а не пустое место. #}
+          {% if book['file_path'] %}<span class="badge-ok">можно читать</span>
+          {% else %}<span class="badge-soft">файла пока нет</span>{% endif %}
+        </span>
+      </a>
+      {% if book['last_chapter_title'] %}
+      <a class="link-quiet" href="{{ base }}/child/{{ child['id'] }}/chapter/{{ book['last_chapter_id'] }}">Продолжить: {{ book['last_chapter_title'] }}</a>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="muted">Ничего не нашлось. Попробуй убрать фильтры.</p>
+  {% endif %}
+</section>
+
+<section class="section-block" aria-labelledby="find-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Если не помнишь книгу</p>
+      <h2 id="find-title">Найти правило по словам</h2>
+    </div>
+  </div>
+  <form class="compact-form" method="get" action="{{ base }}/child/{{ child['id'] }}/search">
+    <label class="field field-wide">
+      <span class="field-label">Что ищем</span>
+      <input name="q" type="search" maxlength="100" placeholder="площадь прямоугольника">
+    </label>
+    <button class="button button-soft" type="submit">Искать по учебникам</button>
+  </form>
+</section>
+
+<a class="back-link" href="{{ base }}/child/{{ child['id'] }}"><span aria-hidden="true">←</span> К карточке</a>
+{% endblock %}

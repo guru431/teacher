@@ -25,7 +25,7 @@
   <form class="compact-form" method="post" action="{{ base }}/parent/data/retention">
     <input type="hidden" name="child_id" value="{{ child['id'] }}">
     <label class="field field-small">
-      <span class="field-label">Хранить снимки, дней</span>
+      <span class="field-label">Хранить снимки, дней <small>одна настройка на всю семью</small></span>
       <input name="media_days" type="number" min="1" max="3650" value="{{ retention.media_days }}" required>
     </label>
     <label class="field-check">
@@ -37,7 +37,8 @@
 
   <p class="muted">
     По умолчанию оригинал снимка удаляется сразу после распознавания — остаётся только текст задачи.
-    Запись голоса удаляется всегда. Удалённое живёт ещё {{ backup_days }} суток в резервных копиях базы:
+    Запись голоса удаляется всегда. Срок действует на файлы; распознанный текст им не ограничен и
+    уходит вместе с задачей. Удалённое живёт ещё {{ backup_days }} суток в резервных копиях базы:
     это цена восстановления после ошибки.
   </p>
 </section>
@@ -79,10 +80,16 @@
     </div>
   </div>
   <div class="button-row">
-    <a class="button button-soft" href="{{ base }}/parent/data/{{ child['id'] }}/export">Выгрузить всё одним файлом</a>
-    <form method="post" action="{{ base }}/parent/data/{{ child['id'] }}/forget-media">
-      <button class="button button-soft" type="submit">Удалить все снимки сейчас</button>
-    </form>
+    <a class="button button-soft" href="{{ base }}/parent/data/{{ child['id'] }}/export">Выгрузить текстовые данные</a>
+    {# Кнопка называлась «Выгрузить всё одним файлом», и это было обещание,
+       которого файл не выполняет: снимки, записи и PDF в JSON не помещаются. #}
+    <p class="muted">Файлы в выгрузку не входят — в JSON они не помещаются, от них остаются пути.
+      Книгу можно скачать с её экрана.</p>
+    {# Ссылка на экран подтверждения, а не сразу удаляющий POST. Снимки и PDF
+       в копию базы не входят, и случайное нажатие нельзя отменить обычным
+       восстановлением: для одной записи подтверждение было предусмотрено, для
+       массового удаления — нет, а выглядели обе кнопки одинаково спокойно. #}
+    <a class="button button-danger" href="{{ base }}/parent/data/{{ child['id'] }}/forget-media">Удалить все снимки…</a>
   </div>
   <p class="muted">Удаление действительно удаляет: файлы стираются, страницы базы перезаписываются, журнал дожимается.</p>
 </section>

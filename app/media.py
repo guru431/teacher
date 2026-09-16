@@ -12,7 +12,7 @@ import sys
 
 
 def _main() -> None:
-    from app.clock import today
+    from app.clock import now, today
     from app.config import get_settings
     from app.db import connect
     from app.deletion import erase_pending, pending_erasures
@@ -21,13 +21,14 @@ def _main() -> None:
     if "--purge" not in sys.argv:
         raise SystemExit("использование: python -m app.media --purge")
 
+    moment = now()
     conn = connect(get_settings().db_path)
     try:
-        purged = purge_media(conn, today())
+        purged = purge_media(conn, today(), moment)
         # Файлы, которые не стёрлись вместе со своими записями (не было прав,
         # отваливалась шара). Путь лежит в очереди, и ночная уборка — как раз то
         # место, где её надо разгребать: в запросном пути ждать шару нельзя.
-        erased = erase_pending(conn)
+        erased = erase_pending(conn, moment)
         left = pending_erasures(conn)
     except sqlite3.OperationalError as error:
         # Схема ещё старая: сервис не перезапускался после выкладки. Это не

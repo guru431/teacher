@@ -25,6 +25,7 @@ import urllib.request
 from dataclasses import dataclass
 
 from app.clock import now, today as local_today
+from app.features import note_role
 
 log = logging.getLogger("teacher.llm")
 
@@ -136,6 +137,10 @@ def ask(
     except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as error:
         # В журнал — тип и роль, без текста задачи: он школьный, но всё же детский.
         log.warning("llm: роль %s, модель %s не ответила (%s)", role, model, type(error).__name__)
+        # Исход настоящей операции — то, из чего экран «Система» узнаёт,
+        # работает ли функция. Опрашивать модель по расписанию нельзя: это
+        # секунды ожидания и загрузка модели без повода.
+        note_role(conn, role, ok=False, moment=now())
         raise LLMUnavailable("помощник сейчас не отвечает") from error
 
     tokens_in = int(body.get("prompt_eval_count") or 0)
@@ -150,9 +155,11 @@ def ask(
         # ровно для тех вызовов, которые чаще всего и повторяют.
         _record(conn, model, tokens_in, tokens_out, cost)
         log.warning("llm: роль %s вернула пустой ответ", role)
+        note_role(conn, role, ok=False, moment=now())
         raise LLMUnavailable("помощник сейчас не отвечает")
 
     _record(conn, model, tokens_in, tokens_out, cost)
+    note_role(conn, role, ok=True, moment=now())
     log.info(
         "llm: роль %s, модель %s, %d+%d токенов, %.1f с",
         role, model, tokens_in, tokens_out, time.monotonic() - started,

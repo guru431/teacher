@@ -278,7 +278,7 @@ def test_deleting_subject_removes_its_lessons(school):
 
     conn = school["conn"]
     add_slot(conn, school["period_id"], weekday=1, lesson_no=1, subject_id=school["math"])
-    delete_record(conn, "subject", school["math"])
+    delete_record(conn, "subject", school["math"], NOW)
 
     assert day_schedule(conn, school["child_id"], MONDAY) == []
 
@@ -461,3 +461,43 @@ def test_a_period_can_be_copied_into_the_next_one(school):
     # Разовые отмены привязаны к датам прошлой четверти и не копируются.
     assert list_overrides(conn, child, "2026-10-01", "2026-10-31") == []
     assert len(list_slots(conn, school["period_id"])) == 2, "старый период не тронут"
+
+
+# --- занятость места назначения (аудит 2026-09-16) --------------------------
+
+
+def test_two_added_lessons_cannot_take_the_same_slot(school):
+    """`moving=None` исключал из проверки ВСЕ разовые уроки — у них `slot_id` тоже None."""
+    conn, child = school["conn"], school["child_id"]
+    add_lesson(
+        conn, child, MONDAY, new_subject_id=school["math"], new_lesson_no=1
+    )
+
+    with pytest.raises(Conflict):
+        add_lesson(
+            conn, child, MONDAY, new_subject_id=school["russian"], new_lesson_no=1
+        )
+
+
+def test_moving_a_weekly_lesson_onto_its_own_next_occurrence_is_refused(school):
+    """Из проверки исключался слот целиком, а не переносимое занятие.
+
+    Еженедельный урок, перенесённый с 7 на 14 сентября, попадал в день, где то
+    же самое стоит по сетке: в 14-м оказывалось два урока №1.
+    """
+    conn, child = school["conn"], school["child_id"]
+    slot = add_slot(conn, school["period_id"], 1, 1, school["math"])
+
+    with pytest.raises(Conflict):
+        move_lesson(conn, child, slot, MONDAY, new_date=NEXT_MONDAY, new_lesson_no=1)
+
+
+def test_moving_a_lesson_within_its_own_day_is_still_allowed(school):
+    """Само переносимое занятие себе не мешает — иначе перенести нельзя ничего."""
+    conn, child = school["conn"], school["child_id"]
+    slot = add_slot(conn, school["period_id"], 1, 1, school["math"])
+
+    move_lesson(conn, child, slot, MONDAY, new_lesson_no=3)
+
+    numbers = [lesson.lesson_no for lesson in day_schedule(conn, child, MONDAY)]
+    assert numbers == [3]

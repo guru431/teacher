@@ -171,8 +171,19 @@ def _main() -> None:
 
     # Настройки читаются после разбора: `--help` не должен требовать .env.
     settings = get_settings()
+    stamp = now()
     dest = args.dest or settings.backup_dir
-    path = backup_database(settings.db_path, dest, now(), keep_days=args.keep_days)
+    path = backup_database(settings.db_path, dest, stamp, keep_days=args.keep_days)
+    # Страховочные копии перед миграциями лежат НЕ здесь, а на локальном диске
+    # рядом с базой (`migrate(..., backup_dir=...)` в `create_app`). Уборка
+    # ходила только по каталогу назначения, и одинаковый префикс два каталога
+    # не объединяет: при отсутствии новых миграций локальные копии лежали
+    # месяцами, вопреки обещанным родителю двум неделям, и их возраст не был
+    # виден даже на экране «Система».
+    local = settings.db_path.parent / "backups"
+    if local.exists() and local.resolve() != dest.resolve():
+        for stale in _prune(local, args.keep_days, stamp):
+            print(f"убрана локальная копия перед миграцией: {stale.name}")
     # Копия уже проверена внутри — на локальном диске. Открывать её здесь ещё
     # раз нельзя: каталог назначения на CIFS, и SQLite оставил бы там пару
     # `-wal`/`-shm` рядом с копией (замечено на живой шаре 2026-08-20).

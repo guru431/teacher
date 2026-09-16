@@ -371,3 +371,42 @@ def test_failed_migration_leaves_no_half_applied_schema(tmp_path):
 
     assert "b" not in tables, "половина упавшей миграции осталась в схеме"
     assert applied == {"001_ok.sql"}
+
+
+def test_migration_backups_are_pruned_by_the_same_rule(tmp_path, monkeypatch, capsys):
+    """Страховочные копии перед миграциями лежат НЕ в каталоге назначения.
+
+    Ночная уборка ходила только по `TEACHER_BACKUP_DIR` на шаре, а копии перед
+    миграциями пишутся рядом с базой, на локальном диске: одинаковый префикс
+    двух каталогов не объединяет. При отсутствии новых миграций они хранились
+    месяцами, вопреки обещанным родителю двум неделям, и их возраст не был
+    виден даже на экране «Система».
+    """
+    import app.clock
+    import app.config
+    from app.backup import _main
+
+    data = tmp_path / "data"
+    data.mkdir()
+    source = data / "teacher.db"
+    conn = connect(source)
+    migrate(conn, MIGRATIONS)
+    conn.close()
+
+    local = data / "backups"
+    share = tmp_path / "share"
+    for day in (1, 2, 3):
+        backup_database(source, local, STAMP.replace(day=day), label="before-014")
+
+    monkeypatch.setattr(app.clock, "now", lambda: STAMP)
+    monkeypatch.setattr(
+        app.config, "get_settings",
+        lambda: type("S", (), {"db_path": source, "backup_dir": share})(),
+    )
+    monkeypatch.setattr("sys.argv", ["app.backup", "--keep-days", "7"])
+    _main()
+
+    left = sorted(path.name for path in local.glob("teacher-*.db"))
+    # Копии от 1–3 августа старше недели от 20-го: остаётся только самая
+    # свежая — её не трогают никогда.
+    assert left == ["teacher-20260803-030000-before-014.db"]

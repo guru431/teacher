@@ -37,6 +37,9 @@ from app.errors import Invalid
 log = logging.getLogger("teacher.books")
 
 CATALOGUE = "https://11klasov.net/index.php"
+# Хосты каталога: страницы книг и зеркало файлов. Закрытый список — см.
+# `from_catalogue`.
+CATALOGUE_HOSTS = ("11klasov.net",)
 # Каталог отвечает медленно, но не бесконечно; родитель ждёт этот запрос,
 # глядя на пустой экран, поэтому пятнадцати секунд достаточно.
 SEARCH_TIMEOUT = 15
@@ -137,9 +140,19 @@ def direct_files(page: str) -> list[str]:
 
 
 def _fetch_text(url: str, data: bytes | None = None) -> str:
+    """Страница каталога. Политика исходящих та же, что у скачивания файла.
+
+    Исходный адрес проверяет `is_public_url` у вызывающего, но `urlopen` по
+    умолчанию идёт по редиректам, нового адреса не сверяя: публичная страница
+    кандидата, отвечающая 302 на `http://127.0.0.1:18080/…`, уводила запрос
+    внутрь дома — к forward proxy, который пускает всю LAN без пароля. Безопасный
+    opener стоял только на скачивании PDF, а HTML читался голым `urlopen`;
+    политика должна быть одна на оба случая, иначе дыра остаётся ровно в том,
+    что проверяют реже.
+    """
     request = urllib.request.Request(url, data=data, headers={"User-Agent": AGENT})
     try:
-        with urllib.request.urlopen(request, timeout=SEARCH_TIMEOUT) as answer:
+        with _opener().open(request, timeout=SEARCH_TIMEOUT) as answer:
             # Кодировку каталог объявляет не всегда; «сломанные» байты заменяются,
             # а не роняют поиск целиком.
             return answer.read().decode("utf-8", errors="replace")
@@ -281,6 +294,20 @@ class Look:
     isbn_matches: bool
 
 
+def from_catalogue(url: str) -> bool:
+    """Адрес принадлежит каталогу — ему самому или его зеркалу файлов.
+
+    Страницы книг живут на `11klasov.net`, файлы на `so.11klasov.net`, и оба
+    адреса сервис получает от самого каталога, а не от человека. Список хостов
+    поэтому закрыт: `is_public_url` разрешает имя по DNS отдельно от
+    соединения, и между проверкой и запросом остаётся окно, в которое можно
+    подставить внутренний адрес. Имени, которого нет в списке, это окно не
+    поможет — до разрешения дело не дойдёт.
+    """
+    host = (urllib.parse.urlparse(url).hostname or "").casefold()
+    return any(host == known or host.endswith(f".{known}") for known in CATALOGUE_HOSTS)
+
+
 def look_at(page_url: str, isbn: str | None) -> Look:
     """Открыть страницу кандидата: какие файлы на ней и та ли это книга.
 
@@ -288,7 +315,14 @@ def look_at(page_url: str, isbn: str | None) -> Look:
     несколько вёрсток с разной нумерацией задач, и различает их только ISBN —
     поэтому сам он и заведён отдельным полем. Заголовок «Математика. 5 класс»
     одинаков у всех, размер и подпись `%PDF` про редакцию не говорят ничего.
+
+    Осматриваются только страницы каталога. Адрес кандидата сервис берёт из
+    его же выдачи, человек сюда ничего не вводит, и сужать здесь нечего —
+    зато лишний хост в этом месте означал бы запрос по чужому адресу от имени
+    сервера.
     """
+    if not from_catalogue(page_url):
+        raise Invalid("Эта ссылка не из каталога учебников — страница не открывается.")
     page = _fetch_text(page_url)
     return Look(
         file_urls=tuple(direct_files(page)),
@@ -485,7 +519,7 @@ def attach_from_url(
         fetch_pdf_to(url, staged_path, page_url=page_url)
         attach_file(conn, textbook_id, staged_path, files_root, moment)
         try:
-            parse_file(conn, textbook_id)
+            parse_file(conn, textbook_id, moment)
         except Invalid:
             # Скан: `parse_file` уже записал `parse_status = 'failed'`.
             log.info("книга %s приложена без текстового слоя", textbook_id)

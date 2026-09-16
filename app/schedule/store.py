@@ -565,6 +565,7 @@ def _add_override(
                 target_day or when,
                 clean_lesson_no(new_lesson_no) if new_lesson_no is not None else None,
                 moving=slot_id,
+                origin_day=when,
             )
         cursor = conn.execute(
             "INSERT INTO schedule_override (child_id, date, slot_id, action, new_date,"
@@ -595,6 +596,7 @@ def _refuse_occupied(
     lesson_no: int | None,
     *,
     moving: int | None,
+    origin_day: str,
 ) -> None:
     """Место назначения должно быть свободно.
 
@@ -603,13 +605,22 @@ def _refuse_occupied(
     первого урока на второй при уже стоящем втором: в дне оказывалось два
     урока №2. Уникальный индекс здесь не помогает: в `schedule_override`
     это разные строки, а сетка и замены складываются только при чтении дня.
+
+    Из проверки исключается ровно ОДНО занятие — то самое, которое переносят:
+    его слот и его дата. Прежде сравнивался только идентификатор слота, и это
+    давало два промаха. При добавлении разового урока `moving` равен `None`, а
+    `slot_id` у всех разовых уроков тоже `None` — под исключение попадали они
+    все, и два добавления на один и тот же урок проходили. А при переносе на
+    другую дату исключалось обычное повторение того же слота в дне назначения:
+    перенос еженедельного урока с 7 на 14 сентября ставил в 14-е второй урок №1.
     """
     if lesson_no is None:
         return
     occupied = [
         lesson
         for lesson in day_schedule(conn, child_id, date.fromisoformat(day), with_cancelled=False)
-        if lesson.lesson_no == lesson_no and lesson.slot_id != moving
+        if lesson.lesson_no == lesson_no
+        and not (moving is not None and lesson.slot_id == moving and day == origin_day)
     ]
     if occupied:
         raise Conflict(

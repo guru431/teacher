@@ -32,16 +32,44 @@
       </a>
 
       {% if authenticated %}
+      {# Навигация — карта сервиса, а не набор возвратов. У ребёнка рабочие
+         разделы были доступны только через карточку, и после разбора он
+         возвращался на неё, чтобы открыть домашку. Активный пункт помечен и
+         визуально, и `aria-current`. «Выйти» — действие над входом, а не
+         раздел, поэтому стоит после разделителя. #}
       <nav class="main-nav" aria-label="Основная навигация">
-        <a class="nav-link{% if active_page == 'home' %} is-active{% endif %}" href="{{ base }}/">
-          <span aria-hidden="true">⌂</span> Главная
-        </a>
         {% if is_parent %}
-        <a class="nav-link{% if active_page == 'schedule' %} is-active{% endif %}" href="{{ base }}/parent/schedule">
+        <a class="nav-link{% if active_page == 'home' %} is-active{% endif %}"
+           {% if active_page == 'home' %}aria-current="page"{% endif %} href="{{ base }}/">
+          <span aria-hidden="true">⌂</span> Семья
+        </a>
+        <a class="nav-link{% if active_page == 'schedule' %} is-active{% endif %}"
+           {% if active_page == 'schedule' %}aria-current="page"{% endif %} href="{{ base }}/parent/schedule">
           <span aria-hidden="true">▦</span> Расписание
         </a>
-        <a class="nav-link{% if active_page == 'parent' %} is-active{% endif %}" href="{{ base }}/parent/children">
+        <a class="nav-link{% if active_page == 'parent' %} is-active{% endif %}"
+           {% if active_page == 'parent' %}aria-current="page"{% endif %} href="{{ base }}/parent/children">
           <span aria-hidden="true">⚙</span> Настройки
+        </a>
+        {% elif child %}
+        {# Четыре подписанных пункта — ровно те, между которыми ребёнок ходит
+           каждый день. Расписание — заметная ссылка внутри «Сегодня»: это
+           часть ответа на «что сейчас», а не пятый раздел. #}
+        <a class="nav-link{% if active_page == 'child' %} is-active{% endif %}"
+           {% if active_page == 'child' %}aria-current="page"{% endif %} href="{{ base }}/child/{{ child['id'] }}">
+          <span aria-hidden="true">⌂</span> Сегодня
+        </a>
+        <a class="nav-link{% if active_page == 'ask' %} is-active{% endif %}"
+           {% if active_page == 'ask' %}aria-current="page"{% endif %} href="{{ base }}/child/{{ child['id'] }}/ask">
+          <span aria-hidden="true">✦</span> Помощник
+        </a>
+        <a class="nav-link{% if active_page == 'homework' %} is-active{% endif %}"
+           {% if active_page == 'homework' %}aria-current="page"{% endif %} href="{{ base }}/child/{{ child['id'] }}/homework">
+          <span aria-hidden="true">☑</span> Задания
+        </a>
+        <a class="nav-link{% if active_page == 'books' %} is-active{% endif %}"
+           {% if active_page == 'books' %}aria-current="page"{% endif %} href="{{ base }}/child/{{ child['id'] }}/books">
+          <span aria-hidden="true">▤</span> Книги
         </a>
         {% endif %}
         <form class="logout-form" method="post" action="{{ base }}/logout">
@@ -52,6 +80,19 @@
       </nav>
       {% endif %}
     </header>
+
+    {# Чей раздел открыт — видно всегда, а не угадывается по имени в заголовке.
+       У родителя два ребёнка и одинаковые на вид экраны: перепутать, чью
+       домашку он правит, было легко. #}
+    {% if authenticated and is_parent and child %}
+    <nav class="pupil-bar" aria-label="Разделы ученика">
+      <span class="pupil-bar-name">{{ child['name'] }}</span>
+      <a class="nav-link{% if active_page == 'child' %} is-active{% endif %}" href="{{ base }}/child/{{ child['id'] }}">Обзор</a>
+      <a class="nav-link{% if active_page == 'parent' %} is-active{% endif %}" href="{{ base }}/parent/child/{{ child['id'] }}">Учёба</a>
+      <a class="nav-link" href="{{ base }}/parent/progress/{{ child['id'] }}">Успехи</a>
+      <a class="nav-link" href="{{ base }}/parent/data/{{ child['id'] }}">Данные</a>
+    </nav>
+    {% endif %}
 
     <main id="main-content" class="{% block main_class %}content-shell{% endblock %}">
       {% block content %}{% endblock %}

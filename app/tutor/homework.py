@@ -10,7 +10,7 @@ from datetime import date, datetime
 
 from app.errors import Invalid, NotFound
 from app.llm import LLMUnavailable, ask
-from app.tutor import numbers
+from app.tutor import excerpt, numbers
 from app.tutor.store import (
     UNREADABLE,
     _parse_items,
@@ -24,7 +24,8 @@ HOMEWORK_TEXT_MAX = 2000
 HOMEWORK_STATES = ("open", "done", "cancelled")
 # Столько текста главы уходит в запрос теста. Целая глава распознанного
 # учебника — это десятки тысяч знаков, и локальная модель на 12B столько не
-# держит; берётся начало главы, и это прямо сказано на экране.
+# держит; куски берутся по всей главе (`app.tutor.excerpt.spread`), а не её
+# началом, и это прямо сказано на экране.
 CHAPTER_EXCERPT_MAX = 3000
 
 
@@ -65,21 +66,36 @@ def update_homework(
     """Поправить срок и текст задания.
 
     Опечатку в сроке и «учитель перенёс на среду» нечем было исправить штатной
-    формой: задание заводилось один раз и жило как есть. История при этом не
-    теряется — связанный разбор остаётся на месте, меняются только срок и текст.
+    формой: задание заводилось один раз и жило как есть.
+
+    Изменённое УСЛОВИЕ отвязывает задание от прежнего разбора. Тот разбор не
+    удаляется — он остаётся в истории ребёнка со своим (прежним) условием, — но
+    «Разобрать» после правки открывает новую задачу с новым текстом. Прежде
+    `task_id` сохранялся, и правка «2+2» на «3+3» молча возвращала ребёнка в
+    разбор старого условия: кнопка обещала разобрать то, что написано в
+    задании, а показывала другое. Правка одного срока связь не рвёт — условие
+    то же самое.
     """
-    updated = conn.execute(
-        "UPDATE homework SET due_date = ?, text = ? WHERE id = ? AND child_id = ?",
+    row = conn.execute(
+        "SELECT text FROM homework WHERE id = ? AND child_id = ?",
+        (homework_id, child_id),
+    ).fetchone()
+    if row is None:
+        raise NotFound("Такого задания нет.")
+    fresh = clean_multiline_text(text, field="Задание", max_length=HOMEWORK_TEXT_MAX)
+    conn.execute(
+        "UPDATE homework SET due_date = ?, text = ?,"
+        " task_id = CASE WHEN ? THEN task_id ELSE NULL END"
+        " WHERE id = ? AND child_id = ?",
         (
             clean_date(due_date, field="Срок"),
-            clean_multiline_text(text, field="Задание", max_length=HOMEWORK_TEXT_MAX),
+            fresh,
+            int(fresh == row["text"]),
             homework_id,
             child_id,
         ),
     )
     conn.commit()
-    if updated.rowcount != 1:
-        raise NotFound("Такого задания нет.")
 
 
 def list_homework(
@@ -199,11 +215,18 @@ def make_quiz(
         "Вопросы должны требовать одного короткого ответа — числа или слова.\n"
         'Ответь ТОЛЬКО массивом JSON вида [{"statement": "...", "answer": "..."}].'
     )
-    excerpt = (chosen["text"] or "").strip() if chosen is not None else ""
-    if excerpt:
+    # Куски берутся по ВСЕЙ главе, а не её началом. Прежде в запрос уходили
+    # первые 3000 знаков, и повторные тесты по одной теме проверяли
+    # преимущественно введение: вторая половина главы не спрашивалась никогда.
+    material = excerpt.spread(
+        (chosen["text"] or "").strip() if chosen is not None else "",
+        limit=CHAPTER_EXCERPT_MAX,
+    )
+    if material:
         prompt += (
-            "\n\nСпрашивай по этому тексту главы учебника, а не по теме вообще:\n"
-            f"{excerpt[:CHAPTER_EXCERPT_MAX]}"
+            "\n\nСпрашивай по этому тексту главы учебника, а не по теме вообще."
+            " Распредели вопросы по разным его частям:\n"
+            f"{material}"
         )
     try:
         reply = ask(conn, "quiz", [{"role": "user", "content": prompt}], max_tokens=900)
@@ -288,6 +311,45 @@ def answer_quiz_item(
     if item["topic_id"] is not None:
         update_mastery(conn, child_id, item["topic_id"], correct=correct, today=today)
     return correct
+
+
+def task_for_quiz_item(
+    conn: sqlite3.Connection, item_id: int, child_id: int, moment: datetime
+) -> int:
+    """Задача для разбора ошибочного вопроса теста. Повтор открывает ту же.
+
+    Итог теста при этом не меняется: `quiz_item` уже зафиксирован, разбор идёт
+    отдельной задачей. Прежде экран после ошибки показывал эталон и на этом
+    заканчивался — понять, ПОЧЕМУ сходится именно так, было негде.
+
+    Эталон брать у модели не надо: верный ответ вопроса уже известен.
+    """
+    from app.tutor.store import add_task
+
+    item = conn.execute(
+        "SELECT qi.*, q.child_id, q.subject_id, q.chapter_id"
+        " FROM quiz_item qi JOIN quiz q ON q.id = qi.quiz_id WHERE qi.id = ?",
+        (item_id,),
+    ).fetchone()
+    if item is None or item["child_id"] != child_id:
+        raise NotFound("Такого вопроса нет.")
+    if item["discussion_task_id"] is not None:
+        return int(item["discussion_task_id"])
+
+    task_id = add_task(
+        conn,
+        child_id,
+        item["statement"],
+        moment,
+        subject_id=item["subject_id"],
+        chapter_id=item["chapter_id"],
+        answer=item["answer"],
+    )
+    conn.execute(
+        "UPDATE quiz_item SET discussion_task_id = ? WHERE id = ?", (task_id, item_id)
+    )
+    conn.commit()
+    return task_id
 
 
 def quiz_score(conn: sqlite3.Connection, quiz_id: int) -> tuple[int, int]:

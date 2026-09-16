@@ -23,6 +23,18 @@
   <p class="muted">Файл к этой книге не приложен — есть только описание и оглавление.</p>
   {% endif %}
 
+  <p class="button-row">
+    {# Переход «читаю → не понимаю → спрашиваю» переносит контекст: предмет и
+       книга приходят проверенными, ребёнку остаётся написать условие. Прежде
+       тот же учебник приходилось заново искать в общем списке формы. #}
+    <a class="button button-soft" href="{{ base }}/child/{{ child['id'] }}/ask?book_id={{ book['id'] }}">Разобрать задание отсюда</a>
+    {% if last_chapter %}
+    <a class="button button-soft" href="{{ base }}/child/{{ child['id'] }}/chapter/{{ last_chapter['id'] }}">Продолжить чтение: {{ last_chapter['title'] }}</a>
+    {% endif %}
+  </p>
+
+  <h2 class="section-kicker">Оглавление</h2>
+
   {% if chapters %}
   <ul class="chapter-list">
     {% for chapter in chapters %}
@@ -42,5 +54,5 @@
   {% endif %}
 </section>
 
-<a class="back-link" href="{{ base }}/child/{{ child['id'] }}"><span aria-hidden="true">←</span> К карточке</a>
+<a class="back-link" href="{{ base }}/child/{{ child['id'] }}/books"><span aria-hidden="true">←</span> К книгам</a>
 {% endblock %}

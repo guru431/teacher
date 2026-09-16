@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block title %}Удаление снимков{% endblock %}
+{% block content %}
+{# Тот же экран подтверждения, что и у удаления одной записи. Снимки, записи
+   голоса и PDF в резервную копию базы не входят вовсе, поэтому случайное
+   нажатие здесь необратимо в прямом смысле — восстановление базы их не
+   вернёт. #}
+<section class="confirm-card">
+  <p class="section-kicker">Подтверждение</p>
+  <h1>Удалить все снимки: {{ child['name'] }}?</h1>
+
+  {% if total %}
+  <p class="confirm-note">Будет стёрто файлов: {{ total }}.</p>
+  <ul class="confirm-list">
+    {% for kind, count in by_kind %}<li>{{ kind }}: {{ count }}</li>{% endfor %}
+  </ul>
+  <p class="confirm-warning">
+    Снимки, записи и документы не входят в резервную копию базы — восстановить
+    их после удаления нельзя ничем.
+  </p>
+  <p class="confirm-note">
+    Останется всё остальное: распознанный текст, разборы с помощником, домашка,
+    тесты и расписание. Пропадут только сами файлы.
+  </p>
+  <div class="confirm-actions">
+    <form method="post" action="{{ base }}/parent/data/{{ child['id'] }}/forget-media">
+      <button class="button button-danger" type="submit">Да, удалить {{ total }}</button>
+    </form>
+    <a class="button button-soft" href="{{ base }}/parent/data/{{ child['id'] }}">Отмена</a>
+  </div>
+  {% else %}
+  <p class="confirm-note">Хранящихся файлов нет — удалять нечего.</p>
+  <a class="button button-primary" href="{{ base }}/parent/data/{{ child['id'] }}">Вернуться</a>
+  {% endif %}
+</section>
+{% endblock %}

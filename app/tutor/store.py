@@ -14,7 +14,7 @@ from datetime import date, datetime, timedelta
 from app.clock import local_date
 from app.errors import Invalid, NotFound
 from app.llm import LLMUnavailable, ask
-from app.tutor import dialog, guard, numbers
+from app.tutor import dialog, excerpt, guard, numbers
 from app.validation import PLACE_MAX, clean_multiline_text, clean_optional_text
 
 log = logging.getLogger("teacher.tutor")
@@ -151,6 +151,67 @@ def own_book(
     return row
 
 
+def chapter_for_context(
+    conn: sqlite3.Connection, subject_id: int | None, book: sqlite3.Row | None
+) -> int | None:
+    """Текущая глава, из которой брать правило. `None` — брать неоткуда.
+
+    Одна функция на все входы разбора: и на новую задачу, и на домашку. Прежде
+    каждый вход собирал контекст сам, и они разошлись — у домашки в запросе не
+    было фильтра `kind = 'textbook'`, и правилом для неё могла стать страница
+    упражнений из тетради.
+
+    Правило написано в УЧЕБНИКЕ, поэтому ищется только среди них. Если ребёнок
+    указал сам учебник, берётся отмеченная в нём глава: это точнее любой
+    догадки по предмету. Иначе — единственная отмеченная в предмете; при
+    нескольких не берётся никакая. Произвольная первая — это чужая тема в
+    контексте модели, а не «лучше, чем ничего».
+    """
+    if book is not None and book["kind"] == "textbook":
+        own = conn.execute(
+            "SELECT id FROM chapter WHERE textbook_id = ? AND is_current = 1",
+            (book["id"],),
+        ).fetchone()
+        if own is not None:
+            return int(own["id"])
+    if subject_id is None:
+        return None
+    marked = list(
+        conn.execute(
+            "SELECT ch.id FROM chapter ch JOIN textbook b ON b.id = ch.textbook_id"
+            " WHERE ch.is_current = 1 AND b.subject_id = ? AND b.kind = 'textbook'"
+            " ORDER BY ch.id",
+            (subject_id,),
+        )
+    )
+    return int(marked[0]["id"]) if len(marked) == 1 else None
+
+
+def agreeing_subject(
+    conn: sqlite3.Connection, child_id: int, subject_id: int | None, book_id: int | None
+) -> tuple[int | None, sqlite3.Row | None]:
+    """Свести предмет и книгу в один контекст. Противоречие — отказ.
+
+    Оба списка формы независимы, а сервер проверял только принадлежность
+    ребёнку: задача по математике с тетрадью по русскому принималась, и в
+    контекст модели уезжало место из книги другого предмета. Книга при этом
+    сама знает свой предмет, поэтому выбранная без предмета его и задаёт —
+    прежде в таком случае правило не подставлялось вовсе.
+    """
+    own_subject(conn, child_id, subject_id)
+    book = own_book(conn, child_id, book_id)
+    if book is None:
+        return subject_id, None
+    if subject_id is None:
+        return int(book["subject_id"]), book
+    if int(book["subject_id"]) != subject_id:
+        raise Invalid(
+            "Эта книга относится к другому предмету. Выбери ту, из которой"
+            " задание, — или смени предмет."
+        )
+    return subject_id, book
+
+
 # «с. 14», «стр. 14», «страница 14». Номер берётся только тогда, когда он
 # назван однозначно: «упражнение 5» — это номер задания, а не страницы, и
 # подставлять по нему чужую страницу хуже, чем не подставлять ничего.
@@ -160,14 +221,23 @@ _PAGE_IN_PLACE = re.compile(r"\b(?:с|стр|страница)\.?\s*(\d{1,4})\b"
 def page_text_for(
     conn: sqlite3.Connection, book_id: int | None, place: str | None
 ) -> str | None:
-    """Текст страницы, названной в пометке задачи. `None` — подставлять нечего."""
+    """Текст страницы, названной в пометке задачи. `None` — подставлять нечего.
+
+    Ребёнок называет ПЕЧАТНУЮ страницу — ту, что напечатана в углу листа, — а
+    `book_page.number` считает листы файла, начиная с обложки. У сканов это
+    разные числа: два титульных листа сдвигают всю книгу на два, и «с. 14»
+    отдавала помощнику соседнюю страницу с чужими упражнениями. Разницу хранит
+    `textbook.page_offset`, её задаёт родитель, проверив по двум страницам;
+    ноль — нумерация файла и книги совпадают.
+    """
     if not book_id or not place:
         return None
     found = _PAGE_IN_PLACE.search(place)
     if not found:
         return None
     row = conn.execute(
-        "SELECT text FROM book_page WHERE textbook_id = ? AND number = ?",
+        "SELECT p.text FROM book_page p JOIN textbook b ON b.id = p.textbook_id"
+        " WHERE p.textbook_id = ? AND p.number = ? + b.page_offset",
         (book_id, int(found.group(1))),
     ).fetchone()
     return (row["text"] or None) if row else None
@@ -294,7 +364,9 @@ def confirm_draft(
     return changed.rowcount == 1
 
 
-def drafts_of(conn: sqlite3.Connection, child_id: int, limit: int = 5) -> list[sqlite3.Row]:
+def drafts_of(
+    conn: sqlite3.Connection, child_id: int, limit: int = 5, *, offset: int = 0
+) -> list[sqlite3.Row]:
     """Распознанные, но не подтверждённые условия. Работа модели не теряется.
 
     Закрытая после распознавания вкладка прежде оставляла задачу невидимой:
@@ -304,10 +376,16 @@ def drafts_of(conn: sqlite3.Connection, child_id: int, limit: int = 5) -> list[s
     return list(
         conn.execute(
             "SELECT * FROM task WHERE child_id = ? AND status = 'draft'"
-            " ORDER BY id DESC LIMIT ?",
-            (child_id, limit),
+            " ORDER BY id DESC LIMIT ? OFFSET ?",
+            (child_id, limit, offset),
         )
     )
+
+
+def count_drafts(conn: sqlite3.Connection, child_id: int) -> int:
+    return conn.execute(
+        "SELECT COUNT(*) FROM task WHERE child_id = ? AND status = 'draft'", (child_id,)
+    ).fetchone()[0]
 
 
 def session_of(conn: sqlite3.Connection, session_id: int, child_id: int) -> sqlite3.Row:
@@ -372,6 +450,11 @@ def hint(
         raise Invalid("Этот разбор уже закончен.")
 
     stage = dialog.next_stage(session["stage"]) if advance else session["stage"]
+    # История читается ДО записи новой реплики. Иначе текущее сообщение ребёнка
+    # уходило в запрос дважды: один раз из истории, второй — параметром
+    # `child_note`, который `dialog.build` добавляет отдельно. Лишняя копия и
+    # раздувала контекст, и удваивала вес последнего сообщения.
+    past = [(row["role"], row["content"]) for row in history(conn, session_id)]
     if child_note:
         child_note = clean_multiline_text(
             child_note, field="Сообщение", max_length=NOTE_TO_HELPER_MAX
@@ -383,7 +466,15 @@ def hint(
         chapter = conn.execute(
             "SELECT text FROM chapter WHERE id = ?", (session["chapter_id"],)
         ).fetchone()
-        chapter_text = chapter["text"] if chapter else None
+        # Из главы берётся то, что относится к вопросу, а не всегда её начало.
+        # Глава распознанного учебника — десятки тысяч знаков, и правило из её
+        # середины в контекст не попадало, даже если ребёнок спрашивал именно
+        # о нём: срезались первые 4000 и на этом всё.
+        chapter_text = excerpt.about(
+            chapter["text"] if chapter else None,
+            f"{session['task_text']} {session['place'] or ''} {child_note or ''}",
+            limit=dialog.CHAPTER_TEXT_LIMIT,
+        )
 
     # Тетрадь: сперва названная в пометке страница, иначе отмеченное в тетради
     # место. Чужая книга сюда не попадёт — `book_id` проверен `own_book` при
@@ -401,7 +492,7 @@ def hint(
         stage=stage,
         grade=session["grade"],
         task_text=session["task_text"],
-        history=[(row["role"], row["content"]) for row in history(conn, session_id)],
+        history=past,
         chapter_text=chapter_text,
         workbook_text=workbook_text,
         child_note=child_note,
@@ -467,8 +558,16 @@ def finish(
     if source not in ("checked", "self_report", "parent"):
         raise Invalid("Неизвестный источник исхода.")
     session_of(conn, session_id, child_id)
+    # Завершается только ОТКРЫТЫЙ разбор. Прежде `finish` переписывал любой, в
+    # том числе давно законченный: повтор формы из старой вкладки заменял
+    # проверенный `checked/solved` на `self_report/gave_up`, а повтор «решил
+    # сам» переносил дату завершения на другую неделю — менялись статистика,
+    # очки и семейная цель без единого нового учебного действия. Повтор теперь
+    # ничего не делает и оставляет прежний результат; заново открыть разбор
+    # может только взрослый (`reopen_with_parent`) — это отдельный переход.
     conn.execute(
-        "UPDATE session SET ended_at = ?, outcome = ?, outcome_source = ? WHERE id = ?",
+        "UPDATE session SET ended_at = ?, outcome = ?, outcome_source = ?"
+        " WHERE id = ? AND ended_at IS NULL",
         (moment.isoformat(), outcome, source, session_id),
     )
     conn.commit()
@@ -938,39 +1037,75 @@ def _score_topic(
         update_mastery(conn, task["child_id"], topic_id, correct=correct, today=today)
 
 
+# Какую долю верных ответов считать успешным подходом к теме. Три из пяти —
+# не «выучил», но и не «не знает»: шаг вперёд заслужен, а дальше решит
+# следующее повторение.
+MASTERY_PASS_SHARE = 0.6
+
+
 def update_mastery(
     conn: sqlite3.Connection, child_id: int, topic_id: int, *, correct: bool, today: date
 ) -> None:
     """Интервальное повторение: успех отодвигает тему, ошибка приближает.
 
-    Ошибка не обнуляет серию, а откатывает её на шаг: иначе один промах на
-    хорошо знакомой теме возвращает её в ежедневную очередь и вытесняет то,
-    что действительно шатко.
+    Считается ИТОГ подхода за день, а не каждый ответ по отдельности. Прежнее
+    правило было несимметричным: успех двигал серию не чаще раза в сутки, а
+    каждая ошибка уменьшала её отдельно и без такого ограничения. Из этого
+    выходило две неправды об ученике. Первая ошибка ставила сегодняшнюю дату, и
+    последующие верные ответы в тот же день серию уже не растили — итог зависел
+    от порядка. А тест из пяти вопросов с пятью промахами снимал несколько
+    ступеней разом: длинный тест наказывал сильнее короткого одним только
+    числом вопросов.
+
+    Теперь попытки дня копятся, и серия пересчитывается от того, какой она была
+    на НАЧАЛО дня: доля верных выше порога — шаг вперёд, ниже — шаг назад, и
+    ровно один шаг в любую сторону. Перестановка того же набора ответов итог не
+    меняет. Отдельные попытки не теряются — они лежат в `quiz_item` и
+    `practice_item`, здесь только сводка.
+
+    Ошибка по-прежнему не обнуляет серию, а откатывает её на шаг: иначе один
+    промах на хорошо знакомой теме возвращает её в ежедневную очередь и
+    вытесняет то, что действительно шатко.
     """
     row = conn.execute(
-        "SELECT streak, updated_at FROM mastery WHERE child_id = ? AND topic_id = ?",
+        "SELECT streak, streak_before, day_date, day_right, day_total"
+        " FROM mastery WHERE child_id = ? AND topic_id = ?",
         (child_id, topic_id),
     ).fetchone()
-    was = row["streak"] if row else 0
-    # Серия растёт не больше раза в сутки. Интервальное повторение измеряет
-    # воспроизведение через день и через неделю, а пять верных ответов за один
-    # вечер — это один успешный день: прежде они одни отодвигали тему на месяц,
-    # и «повторить» она не просила уже никогда.
-    scored_today = row is not None and row["updated_at"] == today.isoformat()
-    if correct:
-        streak = was if scored_today else was + 1
+    fresh_day = row is None or row["day_date"] != today.isoformat()
+    if fresh_day:
+        # Точка отсчёта на сегодня — то, чем серия закончила вчера.
+        before, right, total = (row["streak"] if row else 0), 0, 0
     else:
-        streak = max(was - 1, 0)
+        before, right, total = row["streak_before"], row["day_right"], row["day_total"]
+
+    right += int(bool(correct))
+    total += 1
+    streak = before + 1 if right / total >= MASTERY_PASS_SHARE else max(before - 1, 0)
     level = "known" if streak >= 3 else ("shaky" if streak else "unknown")
     due = today + timedelta(days=INTERVALS[min(streak, len(INTERVALS) - 1)])
 
     conn.execute(
-        "INSERT INTO mastery (child_id, topic_id, level, due_date, streak, updated_at)"
-        " VALUES (?, ?, ?, ?, ?, ?)"
+        "INSERT INTO mastery (child_id, topic_id, level, due_date, streak, updated_at,"
+        " streak_before, day_date, day_right, day_total)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         " ON CONFLICT (child_id, topic_id) DO UPDATE SET level = excluded.level,"
         " due_date = excluded.due_date, streak = excluded.streak,"
-        " updated_at = excluded.updated_at",
-        (child_id, topic_id, level, due.isoformat(), streak, today.isoformat()),
+        " updated_at = excluded.updated_at, streak_before = excluded.streak_before,"
+        " day_date = excluded.day_date, day_right = excluded.day_right,"
+        " day_total = excluded.day_total",
+        (
+            child_id,
+            topic_id,
+            level,
+            due.isoformat(),
+            streak,
+            today.isoformat(),
+            before,
+            today.isoformat(),
+            right,
+            total,
+        ),
     )
     conn.commit()
 
@@ -1008,15 +1143,44 @@ def topic_of(conn: sqlite3.Connection, child_id: int, topic_id: int) -> sqlite3.
     return row
 
 
-def recent_sessions(conn: sqlite3.Connection, child_id: int, limit: int = 20) -> list[sqlite3.Row]:
-    return list(
-        conn.execute(
-            "SELECT s.*, t.text AS task_text,"
-            " (SELECT COUNT(*) FROM message m WHERE m.session_id = s.id) AS turns,"
-            " (SELECT COUNT(*) FROM message m WHERE m.session_id = s.id"
-            "  AND m.guard_verdict = 'redacted') AS redacted"
-            " FROM session s JOIN task t ON t.id = s.task_id"
-            " WHERE s.child_id = ? ORDER BY s.id DESC LIMIT ?",
-            (child_id, limit),
-        )
+def recent_sessions(
+    conn: sqlite3.Connection,
+    child_id: int,
+    limit: int = 20,
+    *,
+    offset: int = 0,
+    only_open: bool = False,
+) -> list[sqlite3.Row]:
+    """Разборы ребёнка, от свежих к старым.
+
+    `offset` — чтобы за короткий список на экране можно было заглянуть. Прежде
+    его не было вовсе: ребёнок видел последние восемь разборов, родитель —
+    двадцать пять, и незаконченный разбор недельной давности выпадал из
+    навигации совсем — открыть его можно было, только угадав номер в адресе.
+
+    `only_open` — незавершённые: именно они теряются первыми и именно к ним
+    возвращаются.
+    """
+    query = (
+        "SELECT s.*, t.text AS task_text,"
+        " (SELECT COUNT(*) FROM message m WHERE m.session_id = s.id) AS turns,"
+        " (SELECT COUNT(*) FROM message m WHERE m.session_id = s.id"
+        "  AND m.guard_verdict = 'redacted') AS redacted"
+        " FROM session s JOIN task t ON t.id = s.task_id"
+        " WHERE s.child_id = ?"
     )
+    if only_open:
+        query += " AND s.ended_at IS NULL"
+    return list(
+        conn.execute(query + " ORDER BY s.id DESC LIMIT ? OFFSET ?", (child_id, limit, offset))
+    )
+
+
+def count_sessions(
+    conn: sqlite3.Connection, child_id: int, *, only_open: bool = False
+) -> int:
+    """Сколько всего разборов. Нужно, чтобы «Показать ещё» знала, когда кончилось."""
+    query = "SELECT COUNT(*) FROM session WHERE child_id = ?"
+    if only_open:
+        query += " AND ended_at IS NULL"
+    return conn.execute(query, (child_id,)).fetchone()[0]

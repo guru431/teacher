@@ -27,6 +27,13 @@
 * **Обозначение величины.** «x=3, y=2» и «x=2, y=3» — разные ответы, хотя
   множество чисел у них одно. Если обозначения есть с обеих сторон, они
   обязаны совпасть.
+* **Предмет счёта** — но только там, где чисел несколько. «15 груш и 3 яблока»
+  и «15 яблок и 3 груши» различаются ровно им, а при одном числе он ничего не
+  уточняет и лишь грозит объявить неверным правильный ответ, названный другим
+  словом. Сравниваются основы: падеж у предмета свой в каждом ответе.
+
+Знак читается и словом: «минус пять» — это −5. Прежде словесная ветка строила
+голое значение без знака, единицы и предмета, и «минус пять» сходилось с «5».
 
 Процент читается однозначно: «50 %» — это 0,5. Прежде он имел сразу два
 значения (50 и 0,5), и «50 %» сходилось с «50».
@@ -88,6 +95,14 @@ _MEASURES = {
 }
 # Единица сразу за числом: знак процента, градус или слово из списка.
 _UNIT_AFTER = re.compile(r"^\s*(%|°|[A-Za-zА-Яа-яЁё]{1,8}[²³]?)", re.UNICODE)
+# Предмет счёта сразу за числом: «15 яблок». Единицей он не считается (см.
+# `_MEASURES`), но два числа друг от друга отличает только он.
+_NOUN_AFTER = re.compile(r"^\s*([A-Za-zА-Яа-яЁё]{3,})\b", re.UNICODE)
+# «минус» словом перед числом — хоть перед цифрой, хоть перед числительным.
+_MINUS_BEFORE = re.compile(r"(?:^|[^\w])минус\s*$", re.IGNORECASE | re.UNICODE)
+# Сколько знаков основы сравнивать у предмета счёта. Склонение меняет хвост
+# («яблоко», «яблока», «яблок»), а начало слова — нет.
+_STEM = 4
 
 # Точность округления, дальше которой сравнивать бессмысленно: 2/3 и 0,6667
 # различаются на уровне, где школьный ответ уже не пишут.
@@ -107,6 +122,10 @@ class Reading:
 
     unit: str | None = None
     label: str | None = None
+
+    noun: str | None = None
+    """Основа предмета счёта: «15 яблок» → «ябло». Считается только при
+    нескольких числах — см. `same_answer`."""
 
 
 def _as_float(token: str) -> float:
@@ -133,10 +152,39 @@ def _unit_after(tail: str) -> str | None:
     return _MEASURES.get(word.casefold())
 
 
+def _noun_after(tail: str) -> str | None:
+    """Предмет счёта сразу за числом: «15 яблок» → основа «ябло».
+
+    Сравниваются основы, а не слова: падеж у предмета свой в каждом ответе
+    («яблоко», «яблока», «яблок»), и требовать точного совпадения значило бы
+    объявлять неверным правильный ответ из-за грамматики. Единицы измерения и
+    сами числительные предметом счёта не считаются — у них своя роль.
+    """
+    found = _NOUN_AFTER.match(tail)
+    if found is None:
+        return None
+    word = found[1].casefold()
+    if word in _MEASURES or word in NUMERAL_WORDS:
+        return None
+    return word[:_STEM]
+
+
 def _label_before(text: str, position: int) -> str | None:
     """Обозначение величины слева от числа: «x = 3» → «x»."""
     found = _LABEL.search(text[:position])
     return found[1].casefold() if found else None
+
+
+def _negated_before(text: str, position: int) -> bool:
+    """Перед числом стоит слово «минус»? «минус пять» — это −5, а не 5."""
+    return bool(_MINUS_BEFORE.search(text[:position]))
+
+
+def _attributes(source: str, position: int) -> tuple[str | None, str | None]:
+    """(единица, предмет счёта) сразу за числом. Единица главнее предмета."""
+    tail = source[position : position + 24]
+    unit = _unit_after(tail)
+    return unit, (None if unit else _noun_after(tail))
 
 
 def readings(text: str) -> list[Reading]:
@@ -152,16 +200,20 @@ def readings(text: str) -> list[Reading]:
             above, below = _as_float(fraction[1]), _as_float(fraction[2])
             if below:
                 value = above / below
+                if value > 0 and _negated_before(rest, fraction.start()):
+                    value = -value
                 # Дробь точна, когда делится нацело либо конечной дробью:
                 # «4/2» — это 2, а «2/3» записать конечной дробью нельзя.
                 exact = abs(round(value, 6) - value) < _EXACT
+                unit, noun = _attributes(rest, fraction.end())
                 found.append(
                     Reading(
                         values=frozenset({value}),
                         digits=6 if exact else 4,
                         exact=exact,
-                        unit=_unit_after(rest[fraction.end() : fraction.end() + 12]),
+                        unit=unit,
                         label=_label_before(rest, fraction.start()),
+                        noun=noun,
                     )
                 )
             consumed = fraction.end()
@@ -170,11 +222,15 @@ def readings(text: str) -> list[Reading]:
             break
 
         value = _as_float(number.group())
-        unit = _unit_after(rest[number.end() : number.end() + 14])
+        # «минус 5» и «−5» — одно и то же число: словесный знак читается так же,
+        # как знак-символ, иначе он просто терялся.
+        if value > 0 and _negated_before(rest, number.start()):
+            value = -value
+        unit, noun = _attributes(rest, number.end())
         # Процент читается однозначно: «50 %» — это 0,5. Двойное прочтение
         # (50 и 0,5) объявляло «50 %» и «50» одним и тем же ответом.
         if _PERCENT.match(rest[number.end() : number.end() + 12]):
-            value, unit = value / 100, "%"
+            value, unit, noun = value / 100, "%", None
         found.append(
             Reading(
                 values=frozenset({value}),
@@ -182,6 +238,7 @@ def readings(text: str) -> list[Reading]:
                 exact=True,
                 unit=unit,
                 label=_label_before(rest, number.start()),
+                noun=noun,
             )
         )
         consumed = number.end()
@@ -191,38 +248,63 @@ def readings(text: str) -> list[Reading]:
 
 
 def _worded(text: str) -> list[Reading]:
-    """Числа, написанные словами: «двадцать восемь», «полтора», «четверть».
+    """Числа, написанные словами: «двадцать восемь», «минус пять», «полтора».
 
     Соседние числительные складываются — до ста этого достаточно: «двадцать
     восемь» = 20 + 8, «сто» = 100. Любое другое слово закрывает число.
+
+    Знак и то, что стоит за числом, читаются наравне с цифровой записью.
+    Прежде словесная ветка строила голое значение без знака, единицы и предмета,
+    и сверка объявляла одним ответом «минус пять» и «5», «пять см» и «5 м».
     """
-    values: list[Reading] = []
+    source = text or ""
+    found: list[Reading] = []
     running: float | None = None
+    running_end = 0
+    negative = False
+
+    def place(amount: float, position: int, *, digits: int, exact: bool) -> None:
+        unit, noun = _attributes(source, position)
+        found.append(
+            Reading(
+                values=frozenset({amount}),
+                digits=digits,
+                exact=exact,
+                unit=unit,
+                noun=noun,
+            )
+        )
 
     def flush() -> None:
-        nonlocal running
+        nonlocal running, negative
         if running is not None:
-            values.append(Reading(values=frozenset({running}), digits=0, exact=True))
-            running = None
+            place(-running if negative else running, running_end, digits=0, exact=True)
+        running = None
+        negative = False
 
-    for word in re.split(r"[^\w-]+", (text or "").casefold()):
-        if word in _PARTS:
+    for match in re.finditer(r"[\w-]+", source, re.UNICODE):
+        word = match.group().casefold()
+        if word == "минус":
             flush()
+            negative = True
+            continue
+        if word in _PARTS:
             amount, exact = _PARTS[word]
-            values.append(
-                Reading(values=frozenset({amount}), digits=4, exact=exact)
-            )
+            signed = negative
+            flush()
+            place(-amount if signed else amount, match.end(), digits=4, exact=exact)
             continue
         piece = _UNITS_NUMERALS.get(word, _TENS.get(word))
         if piece is None:
             flush()
             continue
         running = piece if running is None else running + piece
+        running_end = match.end()
     flush()
-    return values
+    return found
 
 
-def _match(mine: Reading, theirs: Reading) -> bool:
+def _match(mine: Reading, theirs: Reading, *, with_noun: bool = False) -> bool:
     """Два места — про одно и то же число?
 
     Точное совпадение либо — когда хотя бы одна запись приблизительная —
@@ -237,6 +319,8 @@ def _match(mine: Reading, theirs: Reading) -> bool:
     if mine.unit and theirs.unit and mine.unit != theirs.unit:
         return False
     if mine.label and theirs.label and mine.label != theirs.label:
+        return False
+    if with_noun and mine.noun and theirs.noun and mine.noun != theirs.noun:
         return False
 
     digits = min(mine.digits, theirs.digits)
@@ -276,9 +360,16 @@ def same_answer(given: str, expected: str) -> bool | None:
 
     if len(mine) != len(theirs):
         return False
+    # Предмет счёта различает числа только там, где их несколько: «15 груш и 3
+    # яблока» и «15 яблок и 3 груши» — один и тот же набор чисел и разные
+    # ответы. При одном числе он не уточняет ничего, а отвергнуть верное «15»
+    # из-за того, что ребёнок назвал предмет не тем словом, что учебник, легко.
+    by_noun = len(theirs) > 1
     unused = list(mine)
     for place in theirs:
-        found = next((other for other in unused if _match(other, place)), None)
+        found = next(
+            (other for other in unused if _match(other, place, with_noun=by_noun)), None
+        )
         if found is None:
             return False
         unused.remove(found)

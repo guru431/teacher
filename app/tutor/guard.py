@@ -43,6 +43,14 @@ def leaks_answer(reply: str, answer: str | None) -> bool:
     пропускал бы на экран ровно те записи, которые она засчитывает.
 
     Текстовый ответ («подлежащее») по-прежнему ищется целым словом.
+
+    `_GIVEAWAY` (слово «равно» рядом с числом) работает ТОЛЬКО там, где эталона
+    нет. С эталоном он запрещал ровно то, чего требует ступень 3 — полностью
+    разобранный пример на ДРУГИХ числах: при эталоне 15 безопасное «2 + 3 равно
+    5» заменялось заглушкой, и ступень «смотрим похожий пример» не могла
+    состояться в принципе. Защита исходной задачи при этом не ослабевает:
+    доведённое до конца решение САМОЙ задачи назовёт её ответ, а его ловит
+    сравнение чисел — то есть более точный признак, чем слово рядом с цифрой.
     """
     if not answer or not answer.strip():
         return bool(_GIVEAWAY.search(reply))
@@ -53,10 +61,7 @@ def leaks_answer(reply: str, answer: str | None) -> bool:
     # Ответ словом: сравнение по нормализованному вхождению, чтобы «Подлежащее»
     # и «подлежащее» считались одним и тем же.
     words = {word for word in re.split(r"[^\w-]+", answer.casefold()) if len(word) > 2}
-    if words and words <= set(re.split(r"[^\w-]+", reply.casefold())):
-        return True
-
-    return bool(_GIVEAWAY.search(reply))
+    return bool(words and words <= set(re.split(r"[^\w-]+", reply.casefold())))
 
 
 def screen(reply: str, answer: str | None) -> tuple[str, str]:

@@ -13,6 +13,7 @@
 import logging
 import sqlite3
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from app.errors import Conflict, NotFound
@@ -257,7 +258,9 @@ def describe_deletion(
     return described, row[0], losses
 
 
-def delete_record(conn: sqlite3.Connection, kind: str, record_id: int) -> None:
+def delete_record(
+    conn: sqlite3.Connection, kind: str, record_id: int, moment: datetime
+) -> None:
     """Удалить запись. Каскады доделывает сама база — на то они и в схеме.
 
     Имя таблицы подставляется в SQL, потому что параметром его подставить
@@ -311,9 +314,9 @@ def delete_record(conn: sqlite3.Connection, kind: str, record_id: int) -> None:
         # файлы стираются после неё, и `OSError` (нет прав, отвалилась шара)
         # прежде только уходил в журнал — строк, из которых путь можно узнать
         # снова, уже не было, и файл оставался на шаре навсегда.
-        _remember_to_erase(conn, doomed)
+        _remember_to_erase(conn, doomed, moment)
 
-    erase_pending(conn)
+    erase_pending(conn, moment)
 
 
 def _files_of(
@@ -349,12 +352,21 @@ def _files_of(
     return [row[0] for row in conn.execute(described.files_sql, params) if row[0]]
 
 
-def _remember_to_erase(conn: sqlite3.Connection, paths: list[str]) -> None:
+def _remember_to_erase(
+    conn: sqlite3.Connection, paths: list[str], moment: datetime
+) -> None:
+    """Поставить файлы в очередь на стирание.
+
+    Момент приходит аргументом, как и везде в проекте. Прежде метку ставил сам
+    SQLite своей функцией текущего времени — в обход `app/clock.py` и мимо
+    теста, который ищет только вызовы Python. Время получалось неподменяемым, а
+    формат метки — чужим: `YYYY-MM-DD HH:MM:SS` вместо ISO с зоной, как во всей
+    остальной базе.
+    """
     for path in paths:
         conn.execute(
-            "INSERT OR IGNORE INTO pending_file_delete (path, created_at)"
-            " VALUES (?, datetime('now'))",
-            (path,),
+            "INSERT OR IGNORE INTO pending_file_delete (path, created_at) VALUES (?, ?)",
+            (path, moment.isoformat()),
         )
 
 
@@ -374,7 +386,9 @@ def _task_left_alone(conn: sqlite3.Connection, session_id: int) -> int | None:
     return int(row["id"]) if row is not None else None
 
 
-def erase_pending(conn: sqlite3.Connection, *, limit: int = 200) -> int:
+def erase_pending(
+    conn: sqlite3.Connection, moment: datetime, *, limit: int = 200
+) -> int:
     """Стереть файлы из очереди. Возвращает число стёртых. Шара — с дедлайном.
 
     Файлы лежат на CIFS, а это запросный путь: недоступная шара висит
@@ -420,8 +434,8 @@ def erase_pending(conn: sqlite3.Connection, *, limit: int = 200) -> int:
             marks = ", ".join("?" * len(left))
             conn.execute(
                 f"UPDATE pending_file_delete SET attempts = attempts + 1,"
-                f" last_try_at = datetime('now') WHERE id IN ({marks})",
-                left,
+                f" last_try_at = ? WHERE id IN ({marks})",
+                (moment.isoformat(), *left),
             )
     return len(erased)
 

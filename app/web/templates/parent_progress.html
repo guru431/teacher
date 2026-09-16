@@ -95,6 +95,10 @@
       <p class="section-kicker">История</p>
       <h2 id="log-title">Что спрашивал</h2>
     </div>
+    {# Здесь последние записи, а полный список с листанием — на отдельном
+       экране: прежде он обрывался на двадцати пяти, и до старого разбора
+       нельзя было дотянуться даже для удаления. #}
+    <a class="button button-soft button-tiny" href="{{ base }}/child/{{ child['id'] }}/history">Вся история</a>
   </div>
   {% if sessions %}
   <ul class="session-list">

@@ -28,6 +28,7 @@ from app.deletion import (
     pending_erasures,
 )
 from app.errors import Invalid, NotFound
+from app.features import note, states
 from app.health import BACKUP_MAX_AGE_HOURS, backup_state, readiness_problems
 from app.profile.store import (
     active_year,
@@ -38,7 +39,9 @@ from app.profile.store import (
     list_subjects,
     school_year_of,
     school_year_plan,
+    set_active_year,
     set_child_view,
+    subject_years,
     start_school_year,
     update_child,
     update_subject,
@@ -60,7 +63,10 @@ from app.schedule.store import (
     update_slot,
 )
 from app.textbooks.store import (
+    PARSE_ERRORS,
     add_chapter,
+    companion_state,
+    confirm_companion,
     add_textbook,
     attach_file,
     clear_current_chapter,
@@ -70,6 +76,7 @@ from app.textbooks.store import (
     list_textbooks,
     parse_file,
     set_current_chapter,
+    set_page_offset,
     update_chapter,
     update_textbook,
 )
@@ -94,13 +101,23 @@ router = APIRouter(prefix="/parent", dependencies=[Depends(require_parent)])
 LOOK_AT_CANDIDATES = 3
 
 
-def _back_to_pupil(child_id: int | None) -> RedirectResponse:
-    """Настройка ученика правится на его же экране — туда и возврат."""
+def _back_to_pupil(
+    child_id: int | None, subject_id: int | None = None
+) -> RedirectResponse:
+    """Настройка ученика правится на его же экране — туда и возврат.
+
+    `subject_id` возвращает раскрытым тот предмет, в котором работали, и
+    прокручивает к нему. Предметы на экране свёрнуты: при пяти предметах с
+    книгой и главой каждый страница вырастала примерно до 7750 px, и правка
+    текущей главы превращалась в длинный поиск. Без этого возврата каждая
+    форма схлопывала всё обратно, и искать приходилось заново.
+    """
     if child_id is None:
         return _back_to_parent_page()
-    return RedirectResponse(
-        f"{get_settings().base_path}/parent/child/{child_id}", status_code=303
-    )
+    where = f"{get_settings().base_path}/parent/child/{child_id}"
+    if subject_id is not None:
+        where += f"?open={subject_id}#subject-{subject_id}"
+    return RedirectResponse(where, status_code=303)
 
 
 def _back_to_parent_page() -> RedirectResponse:
@@ -179,7 +196,10 @@ def parent_screen(request: Request, conn: sqlite3.Connection = Depends(get_conn)
 
 @router.get("/child/{child_id}")
 def pupil_setup(
-    request: Request, child_id: int, conn: sqlite3.Connection = Depends(get_conn)
+    request: Request,
+    child_id: int,
+    open: int | None = None,
+    conn: sqlite3.Connection = Depends(get_conn),
 ):
     """Всё про одного ученика: предметы, их учебники, их главы, вход, вид экрана.
 
@@ -201,7 +221,13 @@ def pupil_setup(
         # списка на экране, и решается разделение запросом, а не разметкой.
         described = {
             kind: [
-                {"row": book, "chapters": list_chapters(conn, book["id"])}
+                {
+                    "row": book,
+                    "chapters": list_chapters(conn, book["id"]),
+                    # К какому учебнику подтверждён спутник и не устарело ли
+                    # подтверждение: у учебника этой связи нет по смыслу.
+                    "companion": companion_state(conn, book),
+                }
                 for book in list_textbooks(conn, subject["id"], kind=kind)
             ]
             for kind in ("textbook", "workbook", "tests")
@@ -218,6 +244,28 @@ def pupil_setup(
                 "needs_workbook": bool(described["textbook"]) and not described["workbook"],
                 "needs_tests": bool(described["textbook"]) and not described["tests"],
                 "past": current_year is not None and subject["year"] < current_year,
+                # Год будущего предмета подписывается так же явно, как
+                # прошлогоднего. Заведённый заранее, он больше не переключает
+                # действующую программу (см. `active_year`), и поэтому обязан
+                # объяснять, почему его нет в рабочих списках.
+                "future": current_year is not None and subject["year"] > current_year,
+                # Сводка для свёрнутой карточки: ради чего сюда заходят чаще
+                # всего — что проходим и всё ли на месте.
+                "current_chapter": next(
+                    (
+                        book["row"]["id"] and chapter["title"]
+                        for book in described["textbook"]
+                        for chapter in book["chapters"]
+                        if chapter["is_current"]
+                    ),
+                    None,
+                ),
+                "without_file": sum(
+                    1
+                    for kind in described.values()
+                    for book in kind
+                    if not book["row"]["file_path"]
+                ),
             }
         )
 
@@ -237,12 +285,70 @@ def pupil_setup(
             ).fetchone(),
             "periods": list_periods(conn, child_id),
             "school_year": school_year_of(now()),
+            # Действующий год и все, между которыми его можно переключить.
+            # Форма показывается только там, где выбирать есть из чего.
+            "current_year": current_year,
+            # Причина неудавшегося разбора называется словами, а не кодом.
+            "parse_errors": PARSE_ERRORS,
+            "years": subject_years(conn, child_id),
+            # Какой предмет показать раскрытым: форма возвращается сюда с
+            # `?open=N`, чтобы работа не схлопывалась после каждой правки.
+            "open_subject": open,
             "authenticated": True,
             "is_parent": True,
             "active_page": "parent",
             **template_globals(),
         },
     )
+
+
+def _subject_of(conn: sqlite3.Connection, *, book: int | None = None,
+                chapter: int | None = None) -> int | None:
+    """Предмет, к которому относится книга или глава.
+
+    Нужен, чтобы после формы раскрылся тот же предмет: форма знает книгу, а
+    экран сворачивает предметы. Тащить `subject_id` скрытым полем через два
+    десятка форм значило бы двадцать мест, где его можно забыть.
+    """
+    if book is not None:
+        row = conn.execute("SELECT subject_id FROM textbook WHERE id = ?", (book,)).fetchone()
+        return int(row["subject_id"]) if row else None
+    if chapter is not None:
+        row = conn.execute(
+            "SELECT b.subject_id FROM chapter ch JOIN textbook b ON b.id = ch.textbook_id"
+            " WHERE ch.id = ?",
+            (chapter,),
+        ).fetchone()
+        return int(row["subject_id"]) if row else None
+    return None
+
+
+@router.post("/textbooks/{textbook_id}/pages")
+def change_page_offset(
+    textbook_id: int,
+    child_id: int = Form(...),
+    page_offset: int = Form(0),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    """Смещение между листом файла и печатной страницей книги."""
+    set_page_offset(conn, textbook_id, page_offset)
+    return _back_to_pupil(child_id, _subject_of(conn, book=textbook_id))
+
+
+@router.post("/child/{child_id}/year")
+def switch_active_year(
+    child_id: int,
+    year: int = Form(...),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    """Переключить действующий учебный год ученика.
+
+    Обычно год двигает переход через «Новый учебный год». Эта форма нужна там,
+    где он не подходит: следующий год заведён заранее, или его выставила
+    опечатка в правке предмета, которую уже поправили.
+    """
+    set_active_year(conn, child_id, year)
+    return _back_to_pupil(child_id)
 
 
 @router.post("/children")
@@ -281,8 +387,8 @@ def create_subject(
     строки — лишний шаг, а справочник всё равно нужен для замен в расписании."""
     if teacher_id is None and teacher_name and teacher_name.strip():
         teacher_id = add_teacher(conn, teacher_name)
-    add_subject(conn, child_id, name, year, teacher_id)
-    return _back_to_pupil(child_id)
+    fresh = add_subject(conn, child_id, name, year, teacher_id)
+    return _back_to_pupil(child_id, fresh)
 
 
 @router.post("/textbooks")
@@ -298,7 +404,7 @@ def create_textbook(
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
     add_textbook(conn, subject_id, title, authors, edition, year, kind=kind, isbn=isbn)
-    return _back_to_pupil(child_id)
+    return _back_to_pupil(child_id, subject_id)
 
 
 @router.post("/chapters")
@@ -310,7 +416,7 @@ def create_chapter(
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
     add_chapter(conn, textbook_id, title, number)
-    return _back_to_pupil(child_id)
+    return _back_to_pupil(child_id, _subject_of(conn, book=textbook_id))
 
 
 # Правка записей. Родительский раздел раньше умел только добавлять: опечатка в
@@ -349,7 +455,7 @@ def edit_subject(
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
     update_subject(conn, subject_id, name, year, teacher_id)
-    return _back_to_pupil(child_id)
+    return _back_to_pupil(child_id, subject_id)
 
 
 @router.post("/textbooks/edit")
@@ -364,7 +470,7 @@ def edit_textbook(
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
     update_textbook(conn, textbook_id, title, authors, edition, year, isbn)
-    return _back_to_pupil(child_id)
+    return _back_to_pupil(child_id, _subject_of(conn, book=textbook_id))
 
 
 @router.post("/chapters/edit")
@@ -376,7 +482,7 @@ def edit_chapter(
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
     update_chapter(conn, chapter_id, title, number)
-    return _back_to_pupil(child_id)
+    return _back_to_pupil(child_id, _subject_of(conn, chapter=chapter_id))
 
 
 @router.post("/accounts/login")
@@ -432,7 +538,7 @@ def delete_entity(
 ) -> RedirectResponse:
     # Запрет на удаление последнего родительского входа держит сам store, в одной
     # транзакции с удалением; экран подтверждения только предупреждает заранее.
-    delete_record(conn, kind, record_id)
+    delete_record(conn, kind, record_id, now())
     return _back_to_parent_page()
 
 
@@ -689,12 +795,53 @@ def export_data(child_id: int, conn: sqlite3.Connection = Depends(get_conn)):
     )
 
 
+@router.get("/data/{child_id}/forget-media")
+def confirm_forget_media(
+    request: Request, child_id: int, conn: sqlite3.Connection = Depends(get_conn)
+):
+    """«Что именно уйдёт» до нажатия, а не после.
+
+    Массовое удаление оформлено тем же экраном подтверждения, что и удаление
+    одной записи. Прежде кнопка сразу отправляла удаляющий POST, выглядела как
+    соседняя спокойная выгрузка и не называла числа файлов — а снимки и PDF в
+    копию базы не входят, и вернуть их обычным восстановлением нельзя.
+    """
+    child = conn.execute("SELECT * FROM child WHERE id = ?", (child_id,)).fetchone()
+    if child is None:
+        raise NotFound("Такого ученика нет.")
+    by_kind = [
+        (row["kind"], row["count"])
+        for row in conn.execute(
+            "SELECT a.kind AS kind, COUNT(*) AS count FROM attachment a"
+            " JOIN task t ON t.id = a.task_id"
+            " WHERE t.child_id = ? AND a.path IS NOT NULL GROUP BY a.kind"
+            " UNION ALL"
+            " SELECT 'снимки старого образца', COUNT(*) FROM task"
+            " WHERE child_id = ? AND image_path IS NOT NULL HAVING COUNT(*) > 0",
+            (child_id, child_id),
+        )
+    ]
+    return templates.TemplateResponse(
+        request,
+        "parent_forget_media.html",
+        {
+            "child": child,
+            "by_kind": by_kind,
+            "total": sum(count for _, count in by_kind),
+            "authenticated": True,
+            "is_parent": True,
+            "active_page": "parent",
+            **template_globals(),
+        },
+    )
+
+
 @router.post("/data/{child_id}/forget-media")
 def forget_media(
     child_id: int, conn: sqlite3.Connection = Depends(get_conn)
 ) -> RedirectResponse:
     """Удалить все снимки ребёнка сейчас — с дожатием WAL и VACUUM."""
-    forget_child_media(conn, child_id)
+    forget_child_media(conn, child_id, now())
     return RedirectResponse(
         f"{get_settings().base_path}/parent/data/{child_id}", status_code=303
     )
@@ -753,6 +900,10 @@ def system_screen(request: Request, conn: sqlite3.Connection = Depends(get_conn)
             # безусловный успех удаления, когда файл остался на шаре, — значит
             # обещать родителю то, чего не произошло.
             "pending_erasures": pending_erasures(conn),
+            # Состояние учебных функций по итогам настоящих операций. База,
+            # схема и копии бывают в порядке при неработающем главном действии:
+            # экран выглядел исправным, а подсказка не приходила.
+            "features": states(conn),
             "authenticated": True,
             "is_parent": True,
             "active_page": "parent",
@@ -795,8 +946,9 @@ def upload_textbook_file(
             staged.write(chunk)
 
     try:
-        attach_file(conn, textbook_id, staged_path, settings.files_root, now())
-        parse_file(conn, textbook_id)
+        moment = now()
+        attach_file(conn, textbook_id, staged_path, settings.files_root, moment)
+        parse_file(conn, textbook_id, moment)
     finally:
         staged_path.unlink(missing_ok=True)
     return _back_to_child(child_id)
@@ -901,6 +1053,7 @@ def add_companion_from_catalogue(
     url: str | None = Form(None),
     kind: str = Form("workbook"),
     child_id: int | None = Form(None),
+    companion_of: int | None = Form(None),
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
     """Завести книгу-спутник (тетрадь или сборник тестов) по выбору родителя.
@@ -931,10 +1084,15 @@ def add_companion_from_catalogue(
     for number, file_url in enumerate(files, start=1):
         name = stem if len(files) == 1 else f"{stem}. Часть {number}"
         book_id = add_textbook(conn, subject_id, name, kind=kind)
+        # К какому учебнику родитель это подтвердил — и по какой странице.
+        # Прежде связь нигде не сохранялась: тетрадь ложилась в предмет, а
+        # помнить УМК и редакцию приходилось человеку.
+        if companion_of is not None:
+            confirm_companion(conn, book_id, companion_of, page_url)
         attach_from_url(
             conn, book_id, file_url, get_settings().files_root, now(), page_url=page_url
         )
-    return _back_to_pupil(child_id)
+    return _back_to_pupil(child_id, subject_id)
 
 
 @router.post("/books/{textbook_id}/companion")
@@ -971,12 +1129,20 @@ def find_companion_for(
         " WHERE s.id = ?",
         (book["subject_id"],),
     ).fetchone()
-    candidates = find_companion(
-        about["subject"] if about else book["title"],
-        book["authors"],
-        about["grade"] if about else None,
-        kind,
-    )
+    # Исход обращения к каталогу — то, из чего экран «Система» узнаёт, работает
+    # ли поиск книг. Обходов по расписанию сервис не делает, и другого повода
+    # спросить каталог у него нет.
+    try:
+        candidates = find_companion(
+            about["subject"] if about else book["title"],
+            book["authors"],
+            about["grade"] if about else None,
+            kind,
+        )
+    except Exception:
+        note(conn, "catalogue", ok=False, moment=now())
+        raise
+    note(conn, "catalogue", ok=True, moment=now())
 
     seen = []
     for candidate in candidates[:LOOK_AT_CANDIDATES]:

@@ -11,6 +11,41 @@
 (function () {
   "use strict";
 
+  // --- «вернуться и исправить» -------------------------------------------
+  // Отдельная страница ошибки сообщает, что не так, но теряет заполненное:
+  // длинное условие задачи и выбранные файлы приходилось набирать заново.
+  // «Назад» браузера восстанавливает форму как она была, и пароли при этом
+  // никуда не копируются — значения остаются в браузере, а не в HTML.
+  var back = document.querySelector("[data-go-back]");
+  if (back && window.history.length > 1) {
+    back.hidden = false;
+    back.addEventListener("click", function () {
+      window.history.back();
+    });
+  }
+
+  // --- «идёт работа» ------------------------------------------------------
+  // Распознавание снимка и подсказка занимают до полутора минут, и всё это
+  // время экран не менялся: ребёнок жал кнопку ещё раз. Повторную отправку
+  // это не «чинит» — однократность держит сервер, — но показывает, что
+  // нажатие принято, и убирает лишние попытки.
+  Array.prototype.forEach.call(
+    document.querySelectorAll("form[data-busy]"),
+    function (waiting) {
+      waiting.addEventListener("submit", function () {
+        var button = waiting.querySelector('button[type="submit"], button:not([type])');
+        if (!button || button.disabled) return;
+        var said = waiting.getAttribute("data-busy");
+        // Кнопку блокируем ПОСЛЕ отправки: disabled в момент submit убирает
+        // её значение из тела запроса, а на нём держится выбор действия.
+        window.setTimeout(function () {
+          button.disabled = true;
+          button.textContent = said;
+        }, 0);
+      });
+    }
+  );
+
   var form = document.querySelector("[data-recorder]");
   if (!form) return;
 
@@ -20,6 +55,15 @@
   var stopButton = form.querySelector("[data-record-stop]");
   var status = form.querySelector("[data-record-status]");
   var fallback = form.querySelector("[data-record-fallback]");
+  var note = form.querySelector("[data-attachments-note]");
+
+  // Пределы приходят разметкой, а не переписываются здесь числами: сервер всё
+  // равно проверяет их сам, и два разных значения расходились бы молча.
+  var maxFiles = parseInt(form.getAttribute("data-max-files"), 10) || 0;
+  var maxBytes = parseInt(form.getAttribute("data-max-bytes"), 10) || 0;
+  // Дольше этого запись не идёт: Whisper ждёт ограниченное время, а длинная
+  // запись всё равно не помещается в отведённое запросу.
+  var MAX_SECONDS = 180;
 
   function say(text) {
     if (status) status.textContent = text || "";
@@ -33,10 +77,12 @@
     if (!list) return;
     list.textContent = "";
     var total = 0;
+    var bytes = 0;
 
     inputs.forEach(function (input) {
       Array.prototype.forEach.call(input.files || [], function (file, index) {
         total += 1;
+        bytes += file.size || 0;
         var item = document.createElement("li");
         item.textContent = file.name;
 
@@ -55,6 +101,27 @@
     });
 
     list.hidden = total === 0;
+    warn(total, bytes);
+  }
+
+  // Перебор по числу или по весу виден до отправки, а не после того, как
+  // ребёнок дождался загрузки и получил отказ. Проверку это не заменяет:
+  // серверная остаётся обязательной, форму отправляет кто угодно и чем угодно.
+  function warn(total, bytes) {
+    if (!note) return;
+    var trouble = "";
+    if (maxFiles && total > maxFiles) {
+      trouble = "Файлов " + total + ", а за раз можно " + maxFiles + ".";
+    } else if (maxBytes && bytes > maxBytes) {
+      trouble =
+        "Вместе файлы весят " +
+        Math.round(bytes / (1024 * 1024)) +
+        " МБ, а можно до " +
+        Math.round(maxBytes / (1024 * 1024)) +
+        " МБ.";
+    }
+    note.textContent = trouble;
+    note.hidden = !trouble;
   }
 
   // Убрать один файл: FileList только для чтения, поэтому набор собирается
@@ -94,6 +161,17 @@
   var recorder = null;
   var chunks = [];
   var startedAt = 0;
+  var ticker = null;
+  var preview = null;
+  var previewUrl = null;
+  // Три состояния, а не «идёт запись / не идёт». Разрешения микрофона можно
+  // ждать секундами, и всё это время прежний код показывал кнопку «записать»
+  // активной: второе нажатие открывало второй запрос и вторую запись.
+  var state = "idle"; // idle | asking | recording
+  // Ребёнок нажал «Разобрать», не остановив запись. Форму отправляем не
+  // сейчас, а когда файл ляжет во вход: до события `stop` его нет вовсе, и
+  // прежняя форма уезжала без голоса, ради которого её и заполняли.
+  var sendWhenReady = false;
 
   // Формат выбирает браузер: Chrome и Firefox дают webm, Safari — mp4.
   // Расширение должно совпасть с тем, что принимает сервер.
@@ -103,11 +181,97 @@
     return ".webm";
   }
 
+  function seconds() {
+    return Math.round((Date.now() - startedAt) / 1000);
+  }
+
+  function clock(total) {
+    var minutes = Math.floor(total / 60);
+    var rest = total % 60;
+    return minutes + ":" + (rest < 10 ? "0" : "") + rest;
+  }
+
+  function dropPreview() {
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    previewUrl = null;
+    if (preview) {
+      preview.remove();
+      preview = null;
+    }
+  }
+
+  // Прослушать записанное до отправки. Иначе о том, что микрофон не работал
+  // или запись оборвалась, ребёнок узнавал только из ответа сервера.
+  function showPreview(file) {
+    dropPreview();
+    preview = document.createElement("div");
+    preview.className = "record-preview";
+
+    previewUrl = URL.createObjectURL(file);
+    var player = document.createElement("audio");
+    player.controls = true;
+    player.src = previewUrl;
+    preview.appendChild(player);
+
+    preview.appendChild(action("Перезаписать", function () {
+      forgetRecording();
+      startButton.click();
+    }));
+    preview.appendChild(action("Удалить запись", forgetRecording));
+
+    if (status && status.parentNode) {
+      status.parentNode.insertBefore(preview, status.nextSibling);
+    } else {
+      form.appendChild(preview);
+    }
+  }
+
+  function action(label, run) {
+    var button = document.createElement("button");
+    button.type = "button";
+    button.className = "button button-soft button-tiny";
+    button.textContent = label;
+    button.addEventListener("click", run);
+    return button;
+  }
+
+  // Снять именно записанное, а не первый попавшийся файл: во вход голоса
+  // ребёнок мог до этого выбрать файл сам.
+  function forgetRecording() {
+    var carrier = new DataTransfer();
+    Array.prototype.forEach.call(voiceInput.files || [], function (kept) {
+      if (kept.name.indexOf("zapis") !== 0) carrier.items.add(kept);
+    });
+    voiceInput.files = carrier.files;
+    dropPreview();
+    say("");
+    refresh();
+  }
+
+  function finish() {
+    if (ticker) {
+      clearInterval(ticker);
+      ticker = null;
+    }
+    state = "idle";
+    startButton.hidden = false;
+    stopButton.hidden = true;
+    form.classList.remove("is-recording");
+  }
+
   startButton.addEventListener("click", function () {
+    if (state !== "idle") return;
+    // Кнопка прячется СРАЗУ, до ответа на запрос разрешения: иначе второе
+    // нажатие успевало проскочить, пока браузер показывает диалог доступа.
+    state = "asking";
+    startButton.hidden = true;
+    say("Спрашиваю разрешение на микрофон…");
+
     navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
       chunks = [];
       recorder = new MediaRecorder(stream);
       startedAt = Date.now();
+      dropPreview();
 
       recorder.addEventListener("dataavailable", function (event) {
         if (event.data && event.data.size) chunks.push(event.data);
@@ -129,25 +293,38 @@
         // сервер не знает разницы между ней и выбранным файлом.
         var carrier = new DataTransfer();
         Array.prototype.forEach.call(voiceInput.files || [], function (kept) {
-          carrier.items.add(kept);
+          if (kept.name.indexOf("zapis") !== 0) carrier.items.add(kept);
         });
         carrier.items.add(file);
         voiceInput.files = carrier.files;
 
-        say("Записано " + Math.round((Date.now() - startedAt) / 1000) + " с");
-        startButton.hidden = false;
-        stopButton.hidden = true;
-        form.classList.remove("is-recording");
+        say("Записано " + clock(seconds()) + " — послушай, прежде чем отправлять");
+        finish();
+        showPreview(file);
         refresh();
+        if (sendWhenReady) {
+          sendWhenReady = false;
+          form.submit();
+        }
       });
 
       recorder.start();
-      say("Идёт запись… говори задачу");
-      startButton.hidden = true;
+      state = "recording";
+      say("Идёт запись 0:00 — говори задачу");
       stopButton.hidden = false;
       form.classList.add("is-recording");
+      ticker = setInterval(function () {
+        var passed = seconds();
+        if (passed >= MAX_SECONDS) {
+          say("Дольше " + clock(MAX_SECONDS) + " записывать нельзя — останавливаю");
+          if (recorder && recorder.state !== "inactive") recorder.stop();
+          return;
+        }
+        say("Идёт запись " + clock(passed) + " из " + clock(MAX_SECONDS));
+      }, 1000);
     }).catch(function () {
       // Отказ в доступе к микрофону — не поломка: возвращаем выбор файла.
+      state = "idle";
       say("Микрофон недоступен — можно выбрать файл записи");
       if (fallback) fallback.hidden = false;
       startButton.hidden = true;
@@ -156,5 +333,20 @@
 
   stopButton.addEventListener("click", function () {
     if (recorder && recorder.state !== "inactive") recorder.stop();
+  });
+
+  // Отправка во время записи: сначала дописываем файл, потом отправляем.
+  // Прежде обработчика не было вовсе, и «Разобрать» уводило форму без голоса —
+  // ребёнок получал разбор пустой задачи или отказ «расскажи задачу».
+  form.addEventListener("submit", function (event) {
+    if (state === "recording") {
+      event.preventDefault();
+      sendWhenReady = true;
+      say("Дописываю запись и отправляю…");
+      if (recorder && recorder.state !== "inactive") recorder.stop();
+    } else if (state === "asking") {
+      event.preventDefault();
+      say("Подожди: жду разрешения на микрофон. Нажми «Разобрать» ещё раз.");
+    }
   });
 })();

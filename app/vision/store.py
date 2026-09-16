@@ -119,7 +119,9 @@ def store_upload(
     return target
 
 
-def keep_original(staged: Path, files_root: Path, kind: str) -> str | None:
+def keep_original(
+    conn: sqlite3.Connection, staged: Path, files_root: Path, kind: str, moment: datetime
+) -> str | None:
     """Перенести оригинал со временного места на шару. `None` — не получилось.
 
     Присланный файл сначала ложится на локальный диск рядом с базой и там же
@@ -130,21 +132,32 @@ def keep_original(staged: Path, files_root: Path, kind: str) -> str | None:
     Перенос идёт через `with_deadline`: недоступная шара умеет висеть
     бесконечно, а это запросный путь, а не ночная уборка. Не успели — оригинал
     считается неудержанным, вложение остаётся с распознанным текстом.
+
+    Дедлайн прекращает ОЖИДАНИЕ, но не работу потока, и в этом была дыра: поток,
+    уже начавший копирование, заканчивал его позже и оставлял на шаре файл, чей
+    путь не попадал ни во вложение, ни в очередь стирания, — уборка ходит по
+    строкам и такого файла не видит никогда. Поэтому целевой путь назначается
+    ДО переноса, а на просроченном ожидании обе точки, где файл может оказаться,
+    уходят в очередь: там, где он есть, его сотрут, где нет — задание пропадёт
+    впустую, и это ничего не стоит.
     """
+    from app.deletion import _remember_to_erase, erase_pending
     from app.health import with_deadline
 
     target_dir = files_root / _FOLDERS[kind]
+    target = target_dir / staged.name
 
     def move() -> str:
         target_dir.mkdir(parents=True, exist_ok=True)
-        target = target_dir / staged.name
         shutil.move(str(staged), target)
         return str(target)
 
     kept = with_deadline("keep-original", move, None)
     if kept is None:
-        log.warning("оригинал не удалось перенести на шару, файл удалён")
-        staged.unlink(missing_ok=True)
+        log.warning("оригинал не удалось перенести на шару, файл ставится в очередь")
+        with conn:
+            _remember_to_erase(conn, [str(target), str(staged)], moment)
+        erase_pending(conn, moment)
     return kept
 
 
@@ -341,7 +354,25 @@ def media_count(conn: sqlite3.Connection, child_id: int) -> int:
     ).fetchone()[0]
 
 
-def purge_media(conn: sqlite3.Connection, today: date) -> int:
+def _erase_files(conn: sqlite3.Connection, paths: list[str], moment: datetime) -> None:
+    """Стереть файлы через ту же очередь, что и удаление записей.
+
+    Прежде здесь стоял голый `Path.unlink`: первый недоступный файл (нет прав,
+    отвалилась шара) ронял всю уборку, в ночной команде — ещё до разбора
+    очереди, а веб-кнопка «Удалить все снимки» отвечала пятисоткой или висела
+    на CIFS. Через очередь не теряется ничего: путь записан, ожидание
+    ограничено `with_deadline`, а не стёршееся подберёт следующая уборка.
+    """
+    from app.deletion import _remember_to_erase, erase_pending
+
+    if not paths:
+        return
+    with conn:
+        _remember_to_erase(conn, paths, moment)
+    erase_pending(conn, moment)
+
+
+def purge_media(conn: sqlite3.Connection, today: date, moment: datetime) -> int:
     """Удалить снимки старше срока. Возвращает число удалённых файлов.
 
     Удаляется файл, а строка задачи остаётся: разбор без снимка осмыслен, а
@@ -365,7 +396,6 @@ def purge_media(conn: sqlite3.Connection, today: date) -> int:
         )
     )
     for row in rows:
-        Path(row["image_path"]).unlink(missing_ok=True)
         conn.execute(
             "UPDATE task SET image_path = NULL, original_kept = 0 WHERE id = ?",
             (row["id"],),
@@ -380,9 +410,13 @@ def purge_media(conn: sqlite3.Connection, today: date) -> int:
         )
     )
     for row in kept:
-        Path(row["path"]).unlink(missing_ok=True)
         conn.execute("UPDATE attachment SET path = NULL WHERE id = ?", (row["id"],))
     conn.commit()
+    _erase_files(
+        conn,
+        [row["image_path"] for row in rows] + [row["path"] for row in kept],
+        moment,
+    )
     rows = rows + kept
     if rows:
         compact(conn)
@@ -402,7 +436,9 @@ def compact(conn: sqlite3.Connection) -> None:
     conn.execute("VACUUM")
 
 
-def forget_child_media(conn: sqlite3.Connection, child_id: int) -> int:
+def forget_child_media(
+    conn: sqlite3.Connection, child_id: int, moment: datetime
+) -> int:
     """Удалить все снимки ребёнка сейчас, не дожидаясь срока."""
     rows = list(
         conn.execute(
@@ -414,8 +450,6 @@ def forget_child_media(conn: sqlite3.Connection, child_id: int) -> int:
             (child_id, child_id),
         )
     )
-    for row in rows:
-        Path(row["path"]).unlink(missing_ok=True)
     conn.execute(
         "UPDATE task SET image_path = NULL, original_kept = 0 WHERE child_id = ?",
         (child_id,),
@@ -426,6 +460,7 @@ def forget_child_media(conn: sqlite3.Connection, child_id: int) -> int:
         (child_id,),
     )
     conn.commit()
+    _erase_files(conn, [row["path"] for row in rows], moment)
     if rows:
         compact(conn)
     return len(rows)
@@ -467,6 +502,13 @@ def export_child_data(conn: sqlite3.Connection, child_id: int) -> dict:
         # ссылаются и задачи, и темы, и тесты.
         "главы": rows(
             "SELECT ch.* FROM chapter ch JOIN textbook b ON b.id = ch.textbook_id"
+            " JOIN subject s ON s.id = b.subject_id WHERE s.child_id = ?"
+        ),
+        # Постраничный текст книги — тоже данные о ребёнке: по нему помощник
+        # подставляет задание из тетради, и в выгрузке его не было вовсе,
+        # включая страницы прерванного распознавания, ещё не собранные в главы.
+        "страницы_книг": rows(
+            "SELECT p.* FROM book_page p JOIN textbook b ON b.id = p.textbook_id"
             " JOIN subject s ON s.id = b.subject_id WHERE s.child_id = ?"
         ),
         "темы": rows(

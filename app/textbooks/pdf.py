@@ -115,9 +115,15 @@ def read_pages(path: Path) -> list[str]:
 
 
 def has_text_layer(pages: list[str]) -> bool:
-    """Хотя бы часть страниц с настоящим текстом, а не с подписями к картинкам."""
+    """Хотя бы часть страниц с настоящим текстом, а не с подписями к картинкам.
+
+    Порог не может превышать длину документа. Прежде он требовал минимум трёх
+    заполненных страниц от файла любого размера, и лист правил на одну-две
+    страницы — тот самый, который `verify_pdf` прямо разрешает, — объявлялся
+    сканом: `parse_file` предлагал распознавание файлу, текст в котором есть.
+    """
     filled = [page for page in pages if len(page) >= MIN_TEXT_PER_PAGE]
-    return len(filled) >= max(3, len(pages) // 10)
+    return bool(pages) and len(filled) >= min(max(3, len(pages) // 10), len(pages))
 
 
 def split_into_chapters(

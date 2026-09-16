@@ -181,8 +181,12 @@ def recognise(
                     print(f"  страница {number}/{last}", flush=True)
     except BaseException:
         read = len(_read_pages(conn, textbook_id))
+        # Причина пишется кодом: прерванное распознавание и скан без текста —
+        # разные беды, а экран обе подписывал одинаково. Прочитанные до обрыва
+        # страницы при этом остаются и видны в `pages_read`.
         conn.execute(
-            "UPDATE textbook SET parse_status = 'failed', pages_read = ? WHERE id = ?",
+            "UPDATE textbook SET parse_status = 'failed', parse_error = 'interrupted',"
+            " pages_read = ? WHERE id = ?",
             (read, textbook_id),
         )
         conn.commit()
@@ -196,7 +200,8 @@ def recognise(
     known = _read_pages(conn, textbook_id)
     if not known:
         conn.execute(
-            "UPDATE textbook SET parse_status = 'failed', pages_read = 0 WHERE id = ?",
+            "UPDATE textbook SET parse_status = 'failed', parse_error = 'model',"
+            " pages_read = 0 WHERE id = ?",
             (textbook_id,),
         )
         conn.commit()
@@ -213,7 +218,8 @@ def recognise(
     read = len(known)
     # Частичный результат называется частичным: прочитан диапазон, а не книга.
     conn.execute(
-        "UPDATE textbook SET parse_status = ?, pages_read = ? WHERE id = ?",
+        "UPDATE textbook SET parse_status = ?, parse_error = NULL, pages_read = ?"
+        " WHERE id = ?",
         ("done" if read == total else "partial", read, textbook_id),
     )
     conn.commit()
