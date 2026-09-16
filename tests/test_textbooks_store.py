@@ -572,6 +572,116 @@ def test_replacing_a_file_forgets_the_text_of_the_previous_one(
     assert kept["text"] is None
 
 
+def test_replacing_a_file_drops_the_outline_that_came_from_it(
+    conn, subject_id, tmp_path
+):
+    """Ручное оглавление и извлечённое из старого PDF — разные вещи.
+
+    Код не различал их вовсе и объявлял всё оглавление «верным для любого
+    издания». Для набранного человеком это правда, для вытащенного разбором —
+    нет: там и названия, и номера принадлежат прежней вёрстке.
+    """
+    from app.textbooks.store import attach_file
+
+    book, _ = _attached(conn, subject_id, tmp_path)
+    by_hand = add_chapter(conn, book, "Дроби", number="2")
+    from_file = add_chapter(conn, book, "Случайный заголовок скана", number="7")
+    conn.execute("UPDATE chapter SET from_file = 1 WHERE id = ?", (from_file,))
+    conn.commit()
+
+    replacement = tmp_path / "другое-издание.pdf"
+    replacement.write_bytes(PDF_BYTES)
+    attach_file(conn, book, replacement, tmp_path / "files", NOW)
+
+    left = {row["id"] for row in conn.execute("SELECT id FROM chapter")}
+    assert by_hand in left
+    assert from_file not in left
+
+
+def test_a_chapter_with_history_survives_the_new_edition(conn, subject_id, tmp_path):
+    """История занятий остаётся читаемой: ссылки в пустоту не заводим.
+
+    Глава, на которую ссылается задача, тема или тест, не удаляется даже если
+    её завёл разбор прежнего файла, — иначе `task.chapter_id` обнулялся бы, и
+    прошлые разборы теряли тему.
+    """
+    from app.textbooks.store import attach_file
+    from app.tutor.store import add_task
+
+    book, _ = _attached(conn, subject_id, tmp_path)
+    from_file = add_chapter(conn, book, "Дроби", number="7")
+    conn.execute("UPDATE chapter SET from_file = 1 WHERE id = ?", (from_file,))
+    conn.commit()
+    add_task(conn, 1, "Задача по дробям", NOW, subject_id=subject_id, chapter_id=from_file)
+
+    replacement = tmp_path / "другое-издание.pdf"
+    replacement.write_bytes(PDF_BYTES)
+    attach_file(conn, book, replacement, tmp_path / "files", NOW)
+
+    assert conn.execute(
+        "SELECT chapter_id FROM task ORDER BY id DESC LIMIT 1"
+    ).fetchone()["chapter_id"] == from_file
+
+
+def test_replacing_a_file_unconfirms_the_page_offset(conn, subject_id, tmp_path):
+    """Смещение измерено по конкретной вёрстке, а не по книге вообще.
+
+    У другого издания титульных листов бывает другое число, и прежнее число
+    выдавать за проверенное нельзя: «с. 14» снова отдавала бы помощнику чужую
+    страницу.
+    """
+    from app.textbooks.store import attach_file, offset_needs_recheck, set_page_offset
+
+    book, _ = _attached(conn, subject_id, tmp_path)
+    # Только что приложенный файл тревоги не поднимает: смещение и раньше было
+    # непроверенной нулёвкой, и объявлять это новостью на каждой книге незачем.
+    assert offset_needs_recheck(
+        conn.execute("SELECT * FROM textbook WHERE id = ?", (book,)).fetchone()
+    ) is False
+    set_page_offset(conn, book, 2)
+
+    replacement = tmp_path / "другое-издание.pdf"
+    replacement.write_bytes(PDF_BYTES)
+    attach_file(conn, book, replacement, tmp_path / "files", NOW)
+
+    fresh = conn.execute("SELECT * FROM textbook WHERE id = ?", (book,)).fetchone()
+    assert offset_needs_recheck(fresh) is True
+    # Само число не сбрасывается: часто оно то же, и обнулять работу родителя
+    # незачем — надо лишь подтвердить её на новом файле.
+    assert fresh["page_offset"] == 2
+
+
+def test_replacing_the_textbook_file_makes_the_companion_stale(
+    conn, subject_id, tmp_path
+):
+    """Подтверждение тетради относилось к тому изданию учебника, что было.
+
+    Заменить PDF можно, не тронув ни названия, ни авторов, ни ISBN, — и
+    подтверждение оставалось свежим, хотя учебник стал другим.
+    """
+    from app.textbooks.store import (
+        attach_file,
+        companion_state,
+        confirm_companion,
+    )
+
+    book, _ = _attached(conn, subject_id, tmp_path)
+    workbook = add_textbook(conn, subject_id, "Рабочая тетрадь", kind="workbook")
+    confirm_companion(conn, workbook, book, None)
+    assert companion_state(
+        conn, conn.execute("SELECT * FROM textbook WHERE id = ?", (workbook,)).fetchone()
+    )["stale"] is False
+
+    replacement = tmp_path / "другое-издание.pdf"
+    replacement.write_bytes(PDF_BYTES)
+    attach_file(conn, book, replacement, tmp_path / "files", NOW)
+
+    state = companion_state(
+        conn, conn.execute("SELECT * FROM textbook WHERE id = ?", (workbook,)).fetchone()
+    )
+    assert state["stale"] is True
+
+
 def test_an_ordinary_pdf_also_gets_its_pages(conn, subject_id, tmp_path, monkeypatch):
     """«с. 14» должна работать после любого разбора, а не только после OCR.
 

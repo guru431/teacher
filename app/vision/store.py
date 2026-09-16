@@ -138,8 +138,12 @@ def keep_original(
     путь не попадал ни во вложение, ни в очередь стирания, — уборка ходит по
     строкам и такого файла не видит никогда. Поэтому целевой путь назначается
     ДО переноса, а на просроченном ожидании обе точки, где файл может оказаться,
-    уходят в очередь: там, где он есть, его сотрут, где нет — задание пропадёт
-    впустую, и это ничего не стоит.
+    уходят в очередь.
+
+    Одной записи в очередь мало: первая же уборка не находила ещё не созданный
+    файл, считала задание выполненным и снимала его, после чего поток спокойно
+    дописывал оригинал. Поэтому отсутствие файла закрывает задание не сразу —
+    см. `FILE_MAY_APPEAR` в `app/deletion.py`.
     """
     from app.deletion import _remember_to_erase, erase_pending
     from app.health import with_deadline
@@ -161,8 +165,14 @@ def keep_original(
     return kept
 
 
-def read_task_from_photo(conn: sqlite3.Connection, path: Path) -> str:
-    """Текст задачи со снимка. Модель локальная — снимок не покидает дом."""
+def read_task_from_photo(
+    conn: sqlite3.Connection, path: Path, *, timeout: float | None = None
+) -> str:
+    """Текст задачи со снимка. Модель локальная — снимок не покидает дом.
+
+    `timeout` — остаток бюджета пакета вложений: несколько снимков подряд
+    ждали каждый своё, и сумма выходила за время, отпущенное запросу.
+    """
     encoded = b64encode(path.read_bytes()).decode()
     try:
         reply = ask(
@@ -172,6 +182,7 @@ def read_task_from_photo(conn: sqlite3.Connection, path: Path) -> str:
             images=[encoded],
             temperature=0.1,
             max_tokens=400,
+            timeout=timeout,
         )
     except LLMUnavailable as error:
         raise Invalid(
@@ -185,12 +196,16 @@ def read_task_from_photo(conn: sqlite3.Connection, path: Path) -> str:
     return text
 
 
-def transcribe(path: Path) -> str:
+def transcribe(path: Path, *, timeout: float | None = None) -> str:
     """Голос → текст через Whisper на storage-host. Наружу запись не уходит.
 
     Ответ читается как JSON: у whisper-совместимого API поле `text`. Сетевые
     ошибки переводятся в понятную фразу — «модель не ответила» ребёнку ничего
     не объясняет.
+
+    `timeout` — остаток бюджета пакета вложений; свой предел он только
+    опускает. Две записи по 179 секунд укладывались в проверку «осталось ли
+    время» и давали 358 — больше, чем держит Apache.
     """
     boundary = uuid.uuid4().hex
     mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
@@ -216,8 +231,9 @@ def transcribe(path: Path) -> str:
         data=body,
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
     )
+    waiting = WHISPER_TIMEOUT if timeout is None else min(WHISPER_TIMEOUT, timeout)
     try:
-        with urllib.request.urlopen(request, timeout=WHISPER_TIMEOUT) as response:
+        with urllib.request.urlopen(request, timeout=waiting) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as error:
         log.warning("whisper не ответил (%s)", type(error).__name__)
@@ -354,24 +370,6 @@ def media_count(conn: sqlite3.Connection, child_id: int) -> int:
     ).fetchone()[0]
 
 
-def _erase_files(conn: sqlite3.Connection, paths: list[str], moment: datetime) -> None:
-    """Стереть файлы через ту же очередь, что и удаление записей.
-
-    Прежде здесь стоял голый `Path.unlink`: первый недоступный файл (нет прав,
-    отвалилась шара) ронял всю уборку, в ночной команде — ещё до разбора
-    очереди, а веб-кнопка «Удалить все снимки» отвечала пятисоткой или висела
-    на CIFS. Через очередь не теряется ничего: путь записан, ожидание
-    ограничено `with_deadline`, а не стёршееся подберёт следующая уборка.
-    """
-    from app.deletion import _remember_to_erase, erase_pending
-
-    if not paths:
-        return
-    with conn:
-        _remember_to_erase(conn, paths, moment)
-    erase_pending(conn, moment)
-
-
 def purge_media(conn: sqlite3.Connection, today: date, moment: datetime) -> int:
     """Удалить снимки старше срока. Возвращает число удалённых файлов.
 
@@ -380,6 +378,13 @@ def purge_media(conn: sqlite3.Connection, today: date, moment: datetime) -> int:
     журнале, поэтому после массового удаления вызывается checkpoint и `VACUUM`
     (см. чек-лист в docs/data-lifecycle.md).
 
+    Ссылки обнуляются и файлы ставятся в очередь ОДНОЙ транзакцией — той же
+    надёжностью, что и `delete_record`. Прежде это были две записи подряд:
+    остановка процесса или ошибка базы между ними оставляла файл на диске,
+    `attachment.path = NULL` и пустую очередь — путь, по которому его можно
+    найти, не хранился уже нигде. Само стирание идёт после транзакции:
+    удалённый файл при откате не вернуть, а строку вернуть можно.
+
     Срок действует на ВСЕ оригиналы, включая сохранённые. Прежде уборка брала
     только `original_kept = 0`, то есть ровно то, что и так удалялось сразу
     после распознавания: при выключенном сохранении оригинал стирался тут же, а
@@ -387,40 +392,40 @@ def purge_media(conn: sqlite3.Connection, today: date, moment: datetime) -> int:
     новом пути загрузки вовсе. «Сохранить оригинал» означает «оставить после
     распознавания», а не «хранить бессрочно».
     """
-    edge = (today - timedelta(days=retention_of(conn).media_days)).isoformat()
-    rows = list(
-        conn.execute(
-            "SELECT id, image_path FROM task"
-            " WHERE image_path IS NOT NULL AND created_at < ?",
-            (edge,),
-        )
-    )
-    for row in rows:
-        conn.execute(
-            "UPDATE task SET image_path = NULL, original_kept = 0 WHERE id = ?",
-            (row["id"],),
-        )
+    from app.deletion import _remember_to_erase, erase_pending
 
-    # Вложения живут по тому же сроку: текст остаётся, файл уходит.
-    kept = list(
-        conn.execute(
-            "SELECT a.id, a.path FROM attachment a JOIN task t ON t.id = a.task_id"
-            " WHERE a.path IS NOT NULL AND a.created_at < ?",
-            (edge,),
+    edge = (today - timedelta(days=retention_of(conn).media_days)).isoformat()
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        rows = list(
+            conn.execute(
+                "SELECT id, image_path AS path FROM task"
+                " WHERE image_path IS NOT NULL AND created_at < ?",
+                (edge,),
+            )
         )
-    )
-    for row in kept:
-        conn.execute("UPDATE attachment SET path = NULL WHERE id = ?", (row["id"],))
-    conn.commit()
-    _erase_files(
-        conn,
-        [row["image_path"] for row in rows] + [row["path"] for row in kept],
-        moment,
-    )
-    rows = rows + kept
-    if rows:
+        # Вложения живут по тому же сроку: текст остаётся, файл уходит.
+        kept = list(
+            conn.execute(
+                "SELECT a.id, a.path FROM attachment a JOIN task t ON t.id = a.task_id"
+                " WHERE a.path IS NOT NULL AND a.created_at < ?",
+                (edge,),
+            )
+        )
+        for row in rows:
+            conn.execute(
+                "UPDATE task SET image_path = NULL, original_kept = 0 WHERE id = ?",
+                (row["id"],),
+            )
+        for row in kept:
+            conn.execute("UPDATE attachment SET path = NULL WHERE id = ?", (row["id"],))
+        _remember_to_erase(conn, [row["path"] for row in rows + kept], moment)
+
+    erased = rows + kept
+    if erased:
+        erase_pending(conn, moment)
         compact(conn)
-    return len(rows)
+    return len(erased)
 
 
 def compact(conn: sqlite3.Connection) -> None:
@@ -439,29 +444,39 @@ def compact(conn: sqlite3.Connection) -> None:
 def forget_child_media(
     conn: sqlite3.Connection, child_id: int, moment: datetime
 ) -> int:
-    """Удалить все снимки ребёнка сейчас, не дожидаясь срока."""
-    rows = list(
-        conn.execute(
-            "SELECT id, image_path AS path FROM task"
-            " WHERE child_id = ? AND image_path IS NOT NULL"
-            " UNION ALL"
-            " SELECT a.id, a.path FROM attachment a JOIN task t ON t.id = a.task_id"
-            " WHERE t.child_id = ? AND a.path IS NOT NULL",
-            (child_id, child_id),
+    """Удалить все снимки ребёнка сейчас, не дожидаясь срока.
+
+    Ссылки и очередь — одной транзакцией, по той же причине, что и в
+    `purge_media`: между двумя записями подряд помещается отказ, после которого
+    файл есть, а пути к нему не осталось нигде.
+    """
+    from app.deletion import _remember_to_erase, erase_pending
+
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        rows = list(
+            conn.execute(
+                "SELECT id, image_path AS path FROM task"
+                " WHERE child_id = ? AND image_path IS NOT NULL"
+                " UNION ALL"
+                " SELECT a.id, a.path FROM attachment a JOIN task t ON t.id = a.task_id"
+                " WHERE t.child_id = ? AND a.path IS NOT NULL",
+                (child_id, child_id),
+            )
         )
-    )
-    conn.execute(
-        "UPDATE task SET image_path = NULL, original_kept = 0 WHERE child_id = ?",
-        (child_id,),
-    )
-    conn.execute(
-        "UPDATE attachment SET path = NULL WHERE task_id IN"
-        " (SELECT id FROM task WHERE child_id = ?)",
-        (child_id,),
-    )
-    conn.commit()
-    _erase_files(conn, [row["path"] for row in rows], moment)
+        conn.execute(
+            "UPDATE task SET image_path = NULL, original_kept = 0 WHERE child_id = ?",
+            (child_id,),
+        )
+        conn.execute(
+            "UPDATE attachment SET path = NULL WHERE task_id IN"
+            " (SELECT id FROM task WHERE child_id = ?)",
+            (child_id,),
+        )
+        _remember_to_erase(conn, [row["path"] for row in rows], moment)
+
     if rows:
+        erase_pending(conn, moment)
         compact(conn)
     return len(rows)
 

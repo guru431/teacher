@@ -85,15 +85,21 @@ PAGE_OFFSET_MAX = 200
 
 
 def identity_of(book: sqlite3.Row) -> str:
-    """Как выглядит издание: название, авторы, редакция, ISBN.
+    """Как выглядит издание: название, авторы, редакция, ISBN и сам файл.
 
     По этой подписи видно, что учебник сменили после того, как к нему
     подтвердили тетрадь. Подпись, а не дата: правка даты не меняет, а вот
     другой ISBN — это другая вёрстка с другой нумерацией задач.
+
+    Файл входит в подпись наравне с ISBN, и это не педантизм: у книги можно
+    заменить PDF, не тронув ни одного текстового поля, — подтверждение тетради
+    оставалось свежим, хотя относилось к другому изданию учебника. Путь
+    уникален на каждую загрузку (метка времени плюс случайный хвост), поэтому
+    любая замена файла отмечает подтверждение устаревшим.
     """
     return " | ".join(
         (book[field] or "").strip()
-        for field in ("title", "authors", "edition", "isbn")
+        for field in ("title", "authors", "edition", "isbn", "file_path")
     )
 
 
@@ -150,6 +156,12 @@ def set_page_offset(
     считает листы PDF с обложки. У сканов это разные числа, и помощник получал
     соседнюю страницу с чужими упражнениями. Границы узкие: это поправка на
     обложку и титулы, а не произвольное число.
+
+    Вместе со смещением записывается файл, НА КОТОРОМ его проверили: число
+    измерено по конкретной вёрстке, а после замены PDF число титульных листов
+    бывает другим. Само смещение при замене не сбрасывается — часто оно то же,
+    и обнулять проверенную работу родителя незачем, — но проверенным для нового
+    файла оно больше не считается (`offset_checked`).
     """
     try:
         shift = int(page_offset)
@@ -160,11 +172,26 @@ def set_page_offset(
             f"Смещение страниц — от {PAGE_OFFSET_MIN} до {PAGE_OFFSET_MAX}."
         )
     updated = conn.execute(
-        "UPDATE textbook SET page_offset = ? WHERE id = ?", (shift, textbook_id)
+        "UPDATE textbook SET page_offset = ?, page_offset_for = file_path WHERE id = ?",
+        (shift, textbook_id),
     )
     conn.commit()
     if updated.rowcount != 1:
         raise NotFound("Такой книги нет.")
+
+
+def offset_needs_recheck(book: sqlite3.Row) -> bool:
+    """Смещение подтверждали, но на ДРУГОМ файле — книгу переложили под записью.
+
+    Именно «на другом», а не «не подтверждали»: у только что приложенного файла
+    смещение и раньше было непроверенной нулёвкой, и объявлять это новостью на
+    каждой заведённой книге значит поднимать тревогу на пустом месте. А вот
+    подтверждение, сделанное по прежней вёрстке, — настоящий повод посмотреть:
+    титульных листов у другого издания бывает другое число.
+    """
+    if not book["file_path"] or not book["page_offset_for"]:
+        return False
+    return book["page_offset_for"] != book["file_path"]
 
 
 def list_textbooks(
@@ -337,13 +364,18 @@ def attach_file(
     один и тот же путь, и второе затирало файл, на который уже сослалась первая
     запись.
 
-    Замена файла — это ДРУГАЯ книга под той же записью, поэтому весь
-    производный от прежнего файла текст снимается: страницы, тексты глав и
-    счётчик прочитанного. Прежде они оставались, и новый одностраничный PDF
-    поверх распознанного объявлялся готовым, не прочитав ни страницы, — на
-    экране исправная книга, а внутри чужое издание с другой нумерацией задач.
-    Оглавление (номера и названия глав) при этом остаётся: его вводят руками и
-    заново вводить незачем.
+    Замена файла — это ДРУГАЯ книга под той же записью, поэтому всё, что
+    измерено по прежнему файлу, перестаёт считаться верным: страницы, тексты
+    глав, счётчик прочитанного, извлечённые разбором главы и проверка
+    смещения. Прежде снимался только текст, и новый одностраничный PDF поверх
+    распознанного объявлялся готовым, не прочитав ни страницы, — на экране
+    исправная книга, а внутри чужое издание с другой нумерацией задач.
+
+    Оглавление остаётся не всё, а ВВЕДЁННОЕ РУКАМИ: номера и названия глав,
+    набранные человеком, верны для любого издания, а извлечённые из старого
+    PDF — ровно наоборот, это его вёрстка. Различает их `chapter.from_file`;
+    прежде их не различал никто, и утверждение «верны для любого издания»
+    относилось и к тем, и к другим. Подробности — в `_forget_derived_text`.
     """
     from app.textbooks.pdf import NotAPdf, verify_pdf
 
@@ -399,12 +431,31 @@ def attach_file(
 def _forget_derived_text(conn: sqlite3.Connection, textbook_id: int) -> None:
     """Снять с книги всё, что вычислено из прежнего файла.
 
-    Оглавление остаётся, текст — нет: номера и названия глав вводит человек и
-    они верны для любого издания, а текст главы, границы страниц и сами
-    страницы принадлежат конкретному файлу. Индекс полнотекстового поиска
-    обновляется вместе с `chapter.text` — он на нём и построен.
+    Текст главы, границы страниц и сами страницы принадлежат конкретному
+    файлу — уходят все. Индекс полнотекстового поиска обновляется вместе с
+    `chapter.text`: он на нём и построен.
+
+    Главы, заведённые разбором PDF (`from_file = 1`), — тоже принадлежность
+    прежнего издания, и после замены файла они описывают не ту книгу. Поэтому
+    уходят и они, но только те, на которые больше ничто не ссылается:
+    история занятий остаётся читаемой. Глава, отмеченная текущей, с задачей,
+    темой, тестом, вложенной главой или закладкой чтения, сохраняется — новый
+    разбор дополнит её текстом, если такая глава есть и в новом издании
+    (`_store_pieces` сверяет по паре «номер и название»).
+
+    Введённое руками оглавление не трогается вовсе: номера и названия, которые
+    набрал человек, верны для любого издания — заново вводить их незачем.
     """
     conn.execute("DELETE FROM book_page WHERE textbook_id = ?", (textbook_id,))
+    conn.execute(
+        "DELETE FROM chapter WHERE textbook_id = ? AND from_file = 1 AND is_current = 0"
+        " AND NOT EXISTS (SELECT 1 FROM task WHERE chapter_id = chapter.id)"
+        " AND NOT EXISTS (SELECT 1 FROM topic WHERE chapter_id = chapter.id)"
+        " AND NOT EXISTS (SELECT 1 FROM quiz WHERE chapter_id = chapter.id)"
+        " AND NOT EXISTS (SELECT 1 FROM chapter sub WHERE sub.parent_id = chapter.id)"
+        " AND NOT EXISTS (SELECT 1 FROM textbook b WHERE b.last_chapter_id = chapter.id)",
+        (textbook_id,),
+    )
     conn.execute(
         "UPDATE chapter SET text = NULL, page_from = NULL, page_to = NULL"
         " WHERE textbook_id = ?",
@@ -523,9 +574,12 @@ def _store_pieces(conn: sqlite3.Connection, textbook_id: int, pieces: list) -> N
                     (piece.text, piece.page_from, piece.page_to, found),
                 )
                 continue
+            # `from_file = 1` — эту главу завёл разбор, а не человек. При
+            # замене файла такие главы уходят вместе с его текстом: их номера
+            # и названия принадлежат прежней вёрстке, а не «любому изданию».
             fresh = conn.execute(
-                "INSERT INTO chapter (textbook_id, number, title, text, page_from, page_to)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO chapter (textbook_id, number, title, text, page_from,"
+                " page_to, from_file) VALUES (?, ?, ?, ?, ?, ?, 1)",
                 (
                     textbook_id,
                     piece.number,
@@ -574,12 +628,15 @@ def continue_book(
 
     with conn:
         fresh = conn.execute(
+            # `page_offset_for` едет вместе со смещением: файл у двух записей
+            # один и тот же, и заставлять родителя перепроверять то, что он уже
+            # проверил, значит поднимать тревогу на пустом месте.
             "INSERT INTO textbook (subject_id, title, authors, edition, year, kind,"
             " isbn, file_path, parse_status, parse_error, page_count, pages_read,"
-            " page_offset)"
+            " page_offset, page_offset_for)"
             " SELECT ?, title, authors, edition, year, kind, isbn, file_path,"
-            " parse_status, parse_error, page_count, pages_read, page_offset"
-            " FROM textbook WHERE id = ?",
+            " parse_status, parse_error, page_count, pages_read, page_offset,"
+            " page_offset_for FROM textbook WHERE id = ?",
             (subject_id, textbook_id),
         ).lastrowid
         # Главы с текстом переезжают вместе с книгой — ради них всё и делается.

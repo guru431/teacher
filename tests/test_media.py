@@ -5,7 +5,9 @@
 соблюдается, родитель может выгрузить и удалить.
 """
 
+import sqlite3
 from datetime import UTC, date, datetime
+from pathlib import Path
 
 import pytest
 
@@ -90,7 +92,8 @@ def test_voice_recording_is_never_kept(client, child_login, seen_photo, monkeypa
     """Запись удаляется всегда — даже когда родитель разрешил хранить снимки."""
     # Подменять надо там, где имя используется: роут импортировал функцию к себе.
     monkeypatch.setattr(
-        "app.web.routes_tutor.transcribe", lambda path: "Найди три четверти от двадцати"
+        "app.web.routes_tutor.transcribe",
+        lambda path, timeout=None: "Найди три четверти от двадцати",
     )
     child_login()
 
@@ -280,7 +283,8 @@ def test_several_attachments_of_different_kinds_make_one_task(
     присланный файл.
     """
     monkeypatch.setattr(
-        "app.web.routes_tutor.transcribe", lambda path: "и ещё продиктовал условие"
+        "app.web.routes_tutor.transcribe",
+        lambda path, timeout=None: "и ещё продиктовал условие",
     )
     child_login()
 
@@ -581,3 +585,142 @@ def test_a_file_that_will_not_erase_stays_in_the_queue(
         assert conn.execute(
             "SELECT COUNT(*) FROM attachment WHERE path IS NOT NULL"
         ).fetchone()[0] == 0
+
+
+def test_a_file_that_appears_later_is_still_erased(client, conn_factory, settings_env):
+    """Отсутствие файла — не доказательство того, что он стёрт.
+
+    Перенос оригинала на шару ограничен дедлайном, но дедлайн прекращает
+    ожидание, а не работу потока: тот дописывает файл ПОСЛЕ того, как очередь
+    его не нашла. `unlink(missing_ok=True)` считал это успехом, задание
+    исчезало, и оригинал появлялся на шаре без единой ссылки на себя.
+    """
+    from datetime import timedelta
+
+    from app.deletion import (
+        FILE_MAY_APPEAR,
+        _remember_to_erase,
+        erase_pending,
+        pending_erasures,
+    )
+
+    late = settings_env / "files" / "opozdavshiy.jpg"
+    with conn_factory() as conn:
+        with conn:
+            _remember_to_erase(conn, [str(late)], NOW)
+
+        # Первый проход: файла ещё нет — задание остаётся.
+        assert erase_pending(conn, NOW) == 0
+        assert pending_erasures(conn) == 1
+
+        # Поток закончил копирование уже после этого.
+        late.write_bytes(JPEG)
+
+        assert erase_pending(conn, NOW) == 1
+        assert pending_erasures(conn) == 0
+        assert not late.exists()
+
+        # Ждать вечно тоже нельзя: через срок отсутствие файла закрывает
+        # задание — иначе очередь копила бы задания на файлы, которых не будет.
+        with conn:
+            _remember_to_erase(conn, [str(settings_env / "files" / "net.jpg")], NOW)
+        assert erase_pending(conn, NOW + FILE_MAY_APPEAR + timedelta(minutes=1)) == 1
+
+
+def test_bulk_erasure_keeps_the_path_when_the_queue_fails(
+    client, child_login, conn_factory, seen_photo, monkeypatch
+):
+    """Ссылки и очередь — одной транзакцией, а не двумя записями подряд.
+
+    `purge_media` и `forget_child_media` сначала обнуляли пути и делали
+    `commit`, а очередь заполняли следующим действием. Остановка процесса или
+    ошибка базы в этом промежутке оставляла файл на диске, `attachment.path =
+    NULL` и пустую очередь — пути, по которому файл можно найти, не было уже
+    нигде.
+    """
+    from app.deletion import pending_erasures
+
+    with conn_factory() as conn:
+        set_retention(conn, media_days=90, keep_originals=True, moment=NOW)
+    child_login()
+    client.post(
+        "/child/1/ask",
+        files={"files": ("task.jpg", JPEG, "image/jpeg")},
+        follow_redirects=False,
+    )
+
+    def refuse(conn, paths, moment):
+        raise sqlite3.OperationalError("база отвалилась между двумя записями")
+
+    monkeypatch.setattr("app.deletion._remember_to_erase", refuse)
+
+    with conn_factory() as conn:
+        with pytest.raises(sqlite3.OperationalError):
+            forget_child_media(conn, 1, NOW)
+
+        # Сохранился ИСХОДНЫЙ путь: файл по-прежнему находится по строке.
+        kept = conn.execute(
+            "SELECT path FROM attachment WHERE path IS NOT NULL"
+        ).fetchall()
+        assert len(kept) == 1
+        assert pending_erasures(conn) == 0
+    assert Path(kept[0]["path"]).exists()
+
+
+def test_the_batch_budget_limits_each_wait(
+    client, child_login, seen_photo, monkeypatch, conn_factory
+):
+    """Предел пакета проверялся ДО файла и не ограничивал его ожидание.
+
+    Два распознавания по 179 секунд проходили проверку «осталось ли время» и
+    давали суммарные 358 — больше и предела в 240, и Apache с его 300.
+    """
+    from app.web.routes_tutor import MAX_ATTACHMENTS_SECONDS
+
+    waits: list[float] = []
+
+    def timed(path, timeout=None):
+        waits.append(timeout)
+        return "продиктованное условие"
+
+    ticks = iter([0.0, 0.0, 179.0])
+    monkeypatch.setattr("app.web.routes_tutor.monotonic", lambda: next(ticks, 358.0))
+    monkeypatch.setattr("app.web.routes_tutor.transcribe", timed)
+
+    child_login()
+    created = client.post(
+        "/child/1/ask",
+        files=[
+            ("files", ("odin.ogg", b"opus0" * 40, "audio/ogg")),
+            ("files", ("dva.ogg", b"opus0" * 40, "audio/ogg")),
+        ],
+        follow_redirects=False,
+    )
+
+    assert created.status_code == 303
+    assert waits == [MAX_ATTACHMENTS_SECONDS, MAX_ATTACHMENTS_SECONDS - 179]
+
+
+def test_the_batch_refuses_the_file_it_cannot_finish(
+    client, child_login, seen_photo, monkeypatch
+):
+    """Кончилось время — честный отказ, а не оборванное соединение."""
+    monkeypatch.setattr(
+        "app.web.routes_tutor.transcribe", lambda path, timeout=None: "условие"
+    )
+    ticks = iter([0.0, 0.0, 179.0, 400.0])
+    monkeypatch.setattr("app.web.routes_tutor.monotonic", lambda: next(ticks, 400.0))
+
+    child_login()
+    refused = client.post(
+        "/child/1/ask",
+        files=[
+            ("files", ("odin.ogg", b"opus0" * 40, "audio/ogg")),
+            ("files", ("dva.ogg", b"opus0" * 40, "audio/ogg")),
+            ("files", ("tri.ogg", b"opus0" * 40, "audio/ogg")),
+        ],
+        follow_redirects=False,
+    )
+
+    assert refused.status_code == 400
+    assert "слишком много времени" in refused.text

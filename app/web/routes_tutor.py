@@ -26,9 +26,11 @@ from app.tutor import dialog
 from app.tutor.homework import (
     add_homework,
     answer_quiz_item,
+    count_quizzes,
     current_chapters,
     link_homework_to_task,
     list_homework,
+    list_quizzes,
     make_quiz,
     quiz_items,
     quiz_score,
@@ -58,6 +60,7 @@ from app.tutor.store import (
     answer_practice,
     chapter_for_context,
     check_answer,
+    claim_new_session,
     confirm_draft,
     count_drafts,
     count_sessions,
@@ -68,7 +71,9 @@ from app.tutor.store import (
     make_practice,
     mark_confused,
     mark_parent_reply_seen,
+    own_chapter,
     recent_sessions,
+    release_new_session,
     reopen_with_parent,
     session_of,
     solve,
@@ -95,9 +100,19 @@ MAX_ATTACHMENTS_BYTES = 40 * 1024 * 1024
 # пять записей голоса — это до пяти ожиданий Whisper по 180 секунд подряд, то
 # есть до 900, а Apache обрывает соединение по `timeout = 300`. Ребёнок в этом
 # случае не видит ни ошибки, ни задачи, хотя модель отработала и токены
-# потрачены. Предел стоит на ПАКЕТЕ: перед каждым следующим файлом проверяется,
-# осталось ли время, и если нет — честный отказ вместо оборванного ответа.
-# 240 секунд, а не 300: запросу ещё нужен запас на подсказку и на ответ.
+# потрачены. 240 секунд, а не 300: запросу ещё нужен запас на подсказку и на
+# ответ.
+#
+# Предел стоит на ПАКЕТЕ, и проверкой «осталось ли время» он не держится:
+# два распознавания по 179 секунд каждое проходят проверку и дают 358 — вдвое
+# больше, чем отпущено. Поэтому остаток бюджета ОГРАНИЧИВАЕТ само ожидание
+# каждого файла: Whisper и модель получают тайм-аут не больше остатка, и
+# последний файл посчитан наравне с остальными.
+#
+# Чего предел не делает: уже распознанные части при отказе не сохраняются.
+# Задача заводится одной транзакцией в конце, и её половины не бывает —
+# ребёнок отправляет файлы ещё раз, а работа модели над прочитанными
+# повторяется. Это цена простоты, и называть её «ничего не теряется» неверно.
 MAX_ATTACHMENTS_SECONDS = 240
 
 
@@ -129,14 +144,20 @@ def ask_screen(
     child_id: int,
     book_id: int | None = None,
     place: str = "",
+    chapter_id: int | None = None,
     account: dict = Depends(current_account),
     conn: sqlite3.Connection = Depends(get_conn),
 ):
-    """Форма задачи. `book_id` и `place` приходят переходом из книги.
+    """Форма задачи. `book_id`, `place` и `chapter_id` приходят из книги.
 
     Переход «читаю → не понимаю → спрашиваю» переносит контекст: искать тот же
     учебник заново в общем списке ребёнку не надо. Подставленное значение
     проверяется как любое другое — чужая книга даёт 404, а не подставляется.
+
+    Глава переносится отдельным полем, а не выводится из книги: вопрос бывает
+    из главы, которую в школе уже прошли, и тогда отмеченная «текущая» — не та
+    тема. Проверяется она здесь же, чтобы форма не показывала поле, которое
+    сервер потом отвергнет.
     """
     child = _child_or_404(conn, account, child_id)
     subjects = list_subjects(conn, child_id)
@@ -144,6 +165,8 @@ def ask_screen(
     # задание, и вид («тетрадь») стоит в подписи, а не отдельным выбором.
     books = [book for subject in subjects for book in list_textbooks(conn, subject["id"])]
     chosen_subject, chosen_book = agreeing_subject(conn, child_id, None, book_id)
+    if chapter_id is not None:
+        own_chapter(conn, chosen_subject, chapter_id)
     return templates.TemplateResponse(
         request,
         "tutor_ask.html",
@@ -153,6 +176,7 @@ def ask_screen(
             "books": books,
             "chosen_book": chosen_book["id"] if chosen_book is not None else None,
             "chosen_subject": chosen_subject,
+            "chosen_chapter": chapter_id,
             "chosen_place": place[:60],
             "sessions": recent_sessions(conn, child_id, limit=8),
             # Распознанные, но не подтверждённые условия. Без этого блока
@@ -187,34 +211,49 @@ def history_screen(
     request: Request,
     child_id: int,
     offset: int = 0,
+    drafts: int = 0,
+    quizzes: int = 0,
     only: str = "",
     account: dict = Depends(current_account),
     conn: sqlite3.Connection = Depends(get_conn),
 ):
-    """Вся история разборов с листанием и фильтром незавершённого.
+    """Вся история: разборы, черновики и тесты — с листанием и фильтром.
 
     Короткие списки на рабочих экранах остаются короткими, но обрывались они
-    насовсем: старый незаконченный разбор или черновик выпадал из навигации,
-    как только появлялись новые, и открыть его можно было только угадав номер
-    в адресе. Родителю здесь же доступно точечное удаление разбора — оно уже
-    было, но дотянуться до старой записи было нечем.
+    насовсем: старый незаконченный разбор, черновик или тест выпадал из
+    навигации, как только появлялись новые, и открыть его можно было только
+    угадав номер в адресе. Родителю здесь же доступно точечное удаление
+    разбора — оно уже было, но дотянуться до старой записи было нечем.
+
+    Листание у каждого списка своё. Общий `offset` не работал: кнопки зависели
+    только от числа разборов, и при двадцати одном черновике без единого
+    разбора кнопки не появлялось вовсе — двадцать первый черновик оставался
+    недостижим.
     """
     child = _child_or_404(conn, account, child_id)
     offset = max(offset, 0)
+    drafts_offset = max(drafts, 0)
+    quizzes_offset = max(quizzes, 0)
     only_open = only == "open"
-    sessions = recent_sessions(
-        conn, child_id, limit=HISTORY_PAGE, offset=offset, only_open=only_open
-    )
-    total = count_sessions(conn, child_id, only_open=only_open)
     return templates.TemplateResponse(
         request,
         "tutor_history.html",
         {
             "child": child,
-            "sessions": sessions,
-            "drafts": drafts_of(conn, child_id, limit=HISTORY_PAGE, offset=offset),
+            "sessions": recent_sessions(
+                conn, child_id, limit=HISTORY_PAGE, offset=offset, only_open=only_open
+            ),
+            "drafts": drafts_of(
+                conn, child_id, limit=HISTORY_PAGE, offset=drafts_offset
+            ),
             "drafts_total": count_drafts(conn, child_id),
-            "total": total,
+            "drafts_offset": drafts_offset,
+            "quizzes": list_quizzes(
+                conn, child_id, limit=HISTORY_PAGE, offset=quizzes_offset
+            ),
+            "quizzes_total": count_quizzes(conn, child_id),
+            "quizzes_offset": quizzes_offset,
+            "total": count_sessions(conn, child_id, only_open=only_open),
             "offset": offset,
             "page": HISTORY_PAGE,
             "only_open": only_open,
@@ -233,6 +272,7 @@ def create_task(
     text: str = Form(""),
     subject_id: int | None = Form(None),
     book_id: int | None = Form(None),
+    chapter_id: int | None = Form(None),
     place: str | None = Form(None),
     files: list[UploadFile] = File(default=[]),
     account: dict = Depends(current_account),
@@ -262,6 +302,10 @@ def create_task(
     # Здесь же они сводятся в один контекст: книга чужого предмета — отказ, а
     # книга без предмета сама его и задаёт.
     subject_id, book = agreeing_subject(conn, child_id, subject_id, book_id)
+    # Глава из перехода проверяется здесь же и по той же причине: чужая глава —
+    # это её текст в контексте модели, и узнать об этом надо до чтения файлов.
+    if chapter_id is not None:
+        own_chapter(conn, subject_id, chapter_id)
     moment = now()
     sent = [item for item in files if item is not None and item.filename]
 
@@ -290,16 +334,17 @@ def create_task(
     budget = MAX_ATTACHMENTS_BYTES
     # `monotonic`, а не часы: это секундомер, а не календарь, и запрет на
     # чтение календаря его не касается (см. tests/test_no_wallclock.py).
-    started = monotonic()
+    deadline = monotonic() + MAX_ATTACHMENTS_SECONDS
     try:
-        for number, item in enumerate(sent):
-            if number and monotonic() - started > MAX_ATTACHMENTS_SECONDS:
+        for item in sent:
+            left = deadline - monotonic()
+            if left <= 0:
                 raise Invalid(
                     "Распознавание этих файлов заняло слишком много времени, и"
                     " остальные я уже не успею прочитать. Отправь их отдельной"
                     " задачей — или приложи меньше файлов за раз."
                 )
-            piece, spent = _read_upload(conn, item, budget)
+            piece, spent = _read_upload(conn, item, budget, left)
             budget -= spent
             pieces.append(piece)
 
@@ -312,10 +357,13 @@ def create_task(
         )
         source = "text" if text.strip() or not pieces else pieces[0].kind_as_source
 
-        # Текущая глава отмеченного учебника — контекст для правила: ребёнок
-        # работает в той главе, которую проходят сейчас. Именно учебника:
-        # место отмечают и в тетради, а правило там не написано.
-        chapter_id = chapter_for_context(conn, subject_id, book)
+        # Глава, из которой ребёнок пришёл, — точнее школьной отметки: вопрос
+        # бывает из пройденной главы, и тогда «текущая» относится к другой теме.
+        # Без неё — текущая глава отмеченного учебника. Именно учебника: место
+        # отмечают и в тетради, а правило там не написано.
+        chosen_chapter = chapter_for_context(
+            conn, subject_id, book, chapter_id=chapter_id
+        )
 
         task_id = add_task(
             conn,
@@ -323,7 +371,7 @@ def create_task(
             condition,
             moment,
             subject_id=subject_id,
-            chapter_id=chapter_id,
+            chapter_id=chosen_chapter,
             source=source,
             book_id=book_id,
             place=place,
@@ -404,17 +452,23 @@ def _begin(
     задаче оставался `answer = NULL`, «Проверить» отвечала «сверить нечем», и
     исход «решено» был недостижим.
 
-    Порядок важен: сессия открывается ПЕРВОЙ, и только у новой (без единой
-    реплики) ищется эталон. Прежде `solve` стоял снаружи и звался безусловно —
-    атомарность `start_session` и `confirm_draft` делала однократной запись в
-    базу, но не всю операцию: два подтверждения одного черновика гоняли solver
-    дважды, а повторное открытие домашки пересчитывало эталон уже идущего
-    разбора. Вызов модели не бесплатен и записывается в `llm_usage`.
+    Порядок важен: сессия открывается ПЕРВОЙ, и наполняет её ровно один
+    запрос — тот, что занял её `claim_new_session`. Проверки «реплик ещё нет»
+    для этого не хватало: она правдива у обоих одновременных запросов, потому
+    что первая реплика появляется через полторы минуты после начала работы, —
+    и оба звали solver. Вызов модели не бесплатен и записывается в `llm_usage`.
+
+    Не получилось — заявка снимается, и следующая попытка начинает разбор
+    заново, а не смотрит на пустой экран.
     """
     session_id = start_session(conn, child_id, task_id, moment)
-    if not history(conn, session_id):
-        solve(conn, task_id)
-        hint(conn, session_id, child_id, moment)
+    if claim_new_session(conn, session_id, moment):
+        try:
+            solve(conn, task_id)
+            hint(conn, session_id, child_id, moment)
+        except Exception:
+            release_new_session(conn, session_id)
+            raise
     return _back_to_session(session_id)
 
 
@@ -546,9 +600,15 @@ class _Piece:
 
 
 def _read_upload(
-    conn: sqlite3.Connection, file: UploadFile, budget: int
+    conn: sqlite3.Connection, file: UploadFile, budget: int, seconds_left: float
 ) -> tuple[_Piece, int]:
     """Прочитать вложение тем, чем положено его виду. Возвращает (кусок, байты).
+
+    `seconds_left` — остаток бюджета пакета, и он ограничивает само ожидание, а
+    не только право начать следующий файл: иначе последний из двух файлов
+    спокойно добирал своё время сверх общего предела. Разбор документа
+    ограничить нечем — он считает на месте, без сети, — зато и ждать там
+    нечего.
 
     Снимок читает модель на storage-host, запись — Whisper там же, документ
     разбирается без модели вовсе. Наружу не уходит ничего.
@@ -577,7 +637,7 @@ def _read_upload(
         # нет, а экран «Система» показывает состояние функции по итогам
         # настоящих операций, а не опроса по расписанию.
         try:
-            spoken = transcribe(saved)
+            spoken = transcribe(saved, timeout=seconds_left)
         except Exception:
             note(conn, "voice", ok=False, moment=now())
             raise
@@ -587,7 +647,11 @@ def _read_upload(
         return _Piece("audio", name, spoken, None), len(data)
 
     try:
-        text = read_task_from_photo(conn, saved) if kind == "image" else read_document(saved)
+        text = (
+            read_task_from_photo(conn, saved, timeout=seconds_left)
+            if kind == "image"
+            else read_document(saved)
+        )
     except Exception:
         drop_original(saved)
         raise
@@ -821,17 +885,9 @@ def homework_screen(
                 for row in list_subjects(conn, child_id)
             },
             "today": local_today().isoformat(),
-            "quizzes": list(
-                conn.execute(
-                    "SELECT q.*, s.name AS subject_name,"
-                    " (SELECT COUNT(*) FROM quiz_item WHERE quiz_id = q.id) AS total,"
-                    " (SELECT COALESCE(SUM(correct), 0) FROM quiz_item WHERE quiz_id = q.id)"
-                    " AS right_ones"
-                    " FROM quiz q LEFT JOIN subject s ON s.id = q.subject_id"
-                    " WHERE q.child_id = ? ORDER BY q.id DESC LIMIT 5",
-                    (child_id,),
-                )
-            ),
+            # Короткий список, но не обрыв: полный лежит в истории.
+            "quizzes": list_quizzes(conn, child_id),
+            "quizzes_total": count_quizzes(conn, child_id),
             "standing": standing(conn, child_id, local_today()),
             "view_classes": view_classes(child),
             "authenticated": True,
@@ -1092,6 +1148,12 @@ def discuss_one(
     moment = now()
     task_id = task_for_practice_item(conn, item_id, child_id, moment)
     started = start_session(conn, child_id, task_id, moment)
-    if not history(conn, started):
-        hint(conn, started, child_id, moment)
+    # Право наполнить разбор захватывается так же, как у обычной задачи: пустая
+    # история одинаково правдива у обоих одновременных запросов.
+    if claim_new_session(conn, started, moment):
+        try:
+            hint(conn, started, child_id, moment)
+        except Exception:
+            release_new_session(conn, started)
+            raise
     return _back_to_session(started)

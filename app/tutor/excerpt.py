@@ -17,12 +17,54 @@ import re
 MIN_PARAGRAPH = 40
 # Слова короче трёх букв («на», «из») совпадают у любых двух текстов.
 MIN_WORD = 3
+# На сколько частей режется абзац, НЕ ПОМЕСТИВШИЙСЯ в бюджет. Резать ровно по
+# бюджету бессмысленно: такой кусок либо занимает его целиком, либо не берётся
+# вовсе — выбирать внутри него нечего, и «куски по всей главе» превращаются в
+# один кусок. Помещающиеся абзацы не трогаются: рвать целое объяснение там,
+# где оно и так уместилось, значит терять его половину при отборе.
+SPLIT_PARTS = 4
+# Где разрешено рвать длинный абзац: конец предложения или перевод строки.
+_BREAK = re.compile(r"(?<=[.!?])\s|\n")
 
 
 def paragraphs(text: str) -> list[str]:
     """Глава кусками. Пустая строка — граница абзаца, как в исходном PDF."""
     found = [piece.strip() for piece in re.split(r"\n\s*\n", text or "")]
     return [piece for piece in found if piece]
+
+
+def _cut(piece: str, size: int) -> list[str]:
+    """Разрезать слишком длинный кусок по границам предложений."""
+    parts: list[str] = []
+    rest = piece
+    while len(rest) > size:
+        breaks = [found.start() for found in _BREAK.finditer(rest[:size])]
+        # Ни точки, ни перевода строки в пределах размера — режем по слову, а
+        # если и его нет (сплошная строка), по самому размеру.
+        edge = breaks[-1] if breaks else rest.rfind(" ", 0, size)
+        if edge <= 0:
+            edge = size
+        parts.append(rest[:edge].strip())
+        rest = rest[edge:].lstrip()
+    parts.append(rest.strip())
+    return [part for part in parts if part]
+
+
+def _pieces(text: str, *, limit: int) -> list[str]:
+    """Куски главы, каждый из которых помещается в бюджет.
+
+    Пустая строка — не единственная разметка, которая встречается на практике:
+    распознанный PDF часто отдаёт главу одним абзацем с одиночными переводами
+    строк. Такой «абзац» длиннее любого бюджета, и оба отбора сваливались в
+    запасной путь `text[:limit]` — то есть в начало главы независимо от того,
+    о чём спрашивали и что обещал тест «по всей главе».
+    """
+    size = max(limit // SPLIT_PARTS, MIN_PARAGRAPH)
+    return [
+        part
+        for piece in paragraphs(text)
+        for part in (_cut(piece, size) if len(piece) > limit else [piece])
+    ]
 
 
 def _words(text: str) -> set[str]:
@@ -45,7 +87,7 @@ def about(text: str, query: str, *, limit: int) -> str:
         return text
 
     asked = _words(query)
-    pieces = paragraphs(text)
+    pieces = _pieces(text, limit=limit)
     if not asked or not pieces:
         return text[:limit]
 
@@ -54,27 +96,34 @@ def about(text: str, query: str, *, limit: int) -> str:
         for position, piece in enumerate(pieces)
         if len(piece) >= MIN_PARAGRAPH
     ]
-    picked = sorted(
-        (position for hits, position in sorted(scored, reverse=True) if hits),
-    )
+    # Бюджет тратится СНАЧАЛА на самые подходящие куски и только потом они
+    # возвращаются в порядок учебника. Прежде порядок восстанавливался до
+    # ограничения бюджета: ранний кусок с одним совпадением занимал место, а
+    # точный из конца главы не попадал в контекст вовсе, сколько бы о нём ни
+    # спрашивали. Не поместившийся кусок не обрывает отбор — следующий за ним
+    # может оказаться короче.
+    picked: list[int] = []
+    spent = 0
+    for hits, position in sorted(scored, key=lambda pair: (-pair[0], pair[1])):
+        if not hits:
+            break
+        if spent + len(pieces[position]) > limit:
+            continue
+        picked.append(position)
+        spent += len(pieces[position])
     if not picked:
         return text[:limit]
 
     # Соседние абзацы идут подряд и без разрыва: правило часто разорвано на
     # объяснение и пример, и второй без первого не читается.
     chosen: list[str] = []
-    spent = 0
     previous: int | None = None
-    for position in picked:
-        piece = pieces[position]
-        if spent + len(piece) > limit:
-            break
+    for position in sorted(picked):
         if previous is not None and position != previous + 1:
             chosen.append("…")
-        chosen.append(piece)
-        spent += len(piece)
+        chosen.append(pieces[position])
         previous = position
-    return "\n\n".join(chosen) if chosen else text[:limit]
+    return "\n\n".join(chosen)
 
 
 def spread(text: str, *, limit: int) -> str:
@@ -87,7 +136,9 @@ def spread(text: str, *, limit: int) -> str:
     if len(text) <= limit:
         return text
 
-    pieces = [piece for piece in paragraphs(text) if len(piece) >= MIN_PARAGRAPH]
+    pieces = [
+        piece for piece in _pieces(text, limit=limit) if len(piece) >= MIN_PARAGRAPH
+    ]
     if not pieces:
         return text[:limit]
 

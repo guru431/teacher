@@ -63,6 +63,21 @@ def test_pages_carry_the_security_headers(client):
     assert headers["referrer-policy"] == "no-referrer"
 
 
+def test_the_policy_lets_the_child_hear_their_own_recording(client):
+    """Проигрыватель получает `blob:` от файла, который ещё никуда не уходил.
+
+    Под `default-src 'self'` браузер это запрещал, и кнопка «послушай, прежде
+    чем отправлять» показывала неработающий проигрыватель: `media-src blocked
+    blob` в `securitypolicyviolation`. Послабление касается только медиа —
+    скрипты и кадры остаются как были.
+    """
+    policy = client.get("/login").headers["content-security-policy"]
+
+    assert "media-src 'self' blob:" in policy
+    assert "script-src" not in policy, "скриптам blob: не разрешён"
+    assert "frame-ancestors 'none'" in policy
+
+
 def test_readiness_probe_does_not_create_the_files_directory(client, settings_env):
     """Опечатка в `TEACHER_FILES_ROOT` — это неисправность, а не повод завести
     каталог на шаре и отчитаться «files в порядке»."""

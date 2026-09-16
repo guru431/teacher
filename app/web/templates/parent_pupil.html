@@ -8,11 +8,11 @@
     <h1>{{ child['name'] }}</h1>
     <span class="grade-pill"><span aria-hidden="true">★</span> {{ child['grade'] }} класс</span>
   </div>
+  {# Карточка, «Успехи» и «Данные» стоят в полосе разделов ученика над
+     страницей — повторять их здесь значит дважды предлагать одно и то же и
+     занимать на телефоне лишнюю строку. Остаётся то, чего в полосе нет. #}
   <div class="button-row">
-    <a class="button button-soft button-tiny" href="{{ base }}/child/{{ child['id'] }}">Карточка</a>
     <a class="button button-soft button-tiny" href="{{ base }}/child/{{ child['id'] }}/schedule">Расписание</a>
-    <a class="button button-soft button-tiny" href="{{ base }}/parent/progress/{{ child['id'] }}">Успехи</a>
-    <a class="button button-soft button-tiny" href="{{ base }}/parent/data/{{ child['id'] }}">Что хранится</a>
   </div>
 </section>
 
@@ -310,12 +310,18 @@
            двумя страницами: открыть файл, посмотреть, какой лист показывает
            просмотрщик для печатной 14-й, и записать разницу. #}
         {% if textbook['file_path'] %}
-        <details class="setup-card">
+        <details class="setup-card"{% if book['offset_stale'] %} open{% endif %}>
           <summary>
             <span class="setup-number">№</span>
             <span><strong>Нумерация страниц</strong><small>Если лист файла и страница книги расходятся</small></span>
             <span class="summary-arrow" aria-hidden="true">⌄</span>
           </summary>
+          {# Смещение измерено по конкретной вёрстке. После замены файла число
+             титульных листов бывает другим, и прежнее число выдавать за
+             проверенное нельзя — его надо подтвердить на новом файле. #}
+          {% if book['offset_stale'] %}
+          <p class="warn-inline">Файл заменили — проверьте смещение на новом издании и сохраните его заново.</p>
+          {% endif %}
           <form class="compact-form" method="post" action="{{ base }}/parent/textbooks/{{ textbook['id'] }}/pages">
             <input type="hidden" name="child_id" value="{{ child['id'] }}">
             <label class="field field-small">

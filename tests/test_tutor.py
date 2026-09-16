@@ -708,10 +708,28 @@ def test_a_worked_example_on_other_numbers_is_not_blocked():
     могла состояться в принципе. Решение самой задачи при этом по-прежнему
     ловится — сравнением чисел, то есть более точным признаком.
     """
-    assert guard.leaks_answer("Смотри: 2 + 3 равно 5. Что здесь как у тебя?", "15") is False
-    assert guard.leaks_answer("Значит, получается 15.", "15") is True
+    example = "Смотри: 2 + 3 равно 5. Что здесь как у тебя?"
+    assert guard.leaks_answer(example, "15", stage=3) is False
+    assert guard.leaks_answer("Значит, получается 15.", "15", stage=3) is True
     # Без эталона проверять нечем — там слово рядом с числом остаётся признаком.
     assert guard.leaks_answer("Ответ: 5", None) is True
+
+
+def test_the_giveaway_filter_survives_a_wrong_reference():
+    """Исключение принадлежит ступени 3, а не любому непустому эталону.
+
+    Прежде `_GIVEAWAY` выключался, как только у задачи появлялся эталон, — на
+    всех пяти ступенях сразу. Код не знает, откуда взялось число в реплике, и
+    эталон бывает неверным: solver, записавший для «2+2» ответ 5, пропускал
+    на экран прямое «Ответ: 4».
+    """
+    assert guard.leaks_answer("Ответ: 4", "5", stage=1) is True
+    assert guard.leaks_answer("Ответ: 4", "5", stage=5) is True
+    # На ступени разбора примера это по-прежнему разрешено — и гарантией не
+    # является: при ошибочном эталоне прямой ответ там пройдёт.
+    assert guard.leaks_answer("Ответ: 4", "5", stage=3) is False
+    # Эталон, названный прямо, ловится на любой ступени: сравнением чисел.
+    assert guard.leaks_answer("Ответ: 5", "5", stage=3) is True
 
 
 def test_a_book_from_another_subject_is_refused(client, conn_factory, accounts):

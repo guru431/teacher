@@ -106,7 +106,7 @@ BOOK_KINDS = (
 def bookshelf_screen(
     request: Request,
     child_id: int,
-    subject: int | None = None,
+    subject: str = "",
     kind: str = "",
     q: str = "",
     account: dict = Depends(current_account),
@@ -118,28 +118,41 @@ def bookshelf_screen(
     книг по всем предметам — вместе с сообщением «Пока не добавлены» под
     каждым пустым. Ребёнку нужно другое: открыть нужную книгу и место, где он
     читал. Списки уезжают сюда, на карточке остаются книги ближайших уроков.
+
+    `subject` — строка, а не `int | None`: вариант «Все» форма отправляет
+    пустым значением, а FastAPI прощает ОТСУТСТВИЕ параметра, но не пустую
+    строку на месте числа. Обычное нажатие «Показать» без выбранного предмета
+    отвечало 422, и вместе с ним ломались поиск по названию и фильтр по виду.
     """
     child = _visible_child(conn, account, child_id)
+    # Полка и её фильтр показывают один и тот же набор — предметы ТЕКУЩЕГО
+    # учебного года. Прежнее условие сравнивало год предмета с ним же (всегда
+    # истинно) и пропускало книги всех лет: прошлогодняя и заведённая заранее
+    # стояли вперемешку с нынешними, а выбрать их предмет в фильтре было
+    # нельзя. Все годы видны там, где им место, — в настройках ученика.
     subjects = list_subjects(conn, child_id)
-    known = {row["id"] for row in subjects}
-    wanted = subject if subject in known else None
-    query = (
-        "SELECT b.*, s.name AS subject_name,"
-        " (SELECT title FROM chapter WHERE id = b.last_chapter_id) AS last_chapter_title"
-        " FROM textbook b JOIN subject s ON s.id = b.subject_id"
-        " WHERE s.child_id = ? AND s.year = (SELECT year FROM subject WHERE id = b.subject_id)"
-    )
-    params: list = [child_id]
-    if wanted is not None:
-        query += " AND b.subject_id = ?"
-        params.append(wanted)
-    if kind in dict(BOOK_KINDS):
-        query += " AND b.kind = ?"
-        params.append(kind)
-    if q.strip():
-        query += " AND (b.title LIKE ? OR b.authors LIKE ?)"
-        params += [f"%{q.strip()}%"] * 2
-    books = list(conn.execute(query + " ORDER BY s.name, b.kind, b.title", params))
+    known = [row["id"] for row in subjects]
+    wanted = int(subject) if subject.isdigit() and int(subject) in known else None
+    books: list = []
+    if known:
+        marks = ", ".join("?" * len(known))
+        query = (
+            "SELECT b.*, s.name AS subject_name,"
+            " (SELECT title FROM chapter WHERE id = b.last_chapter_id) AS last_chapter_title"
+            " FROM textbook b JOIN subject s ON s.id = b.subject_id"
+            f" WHERE b.subject_id IN ({marks})"
+        )
+        params: list = list(known)
+        if wanted is not None:
+            query += " AND b.subject_id = ?"
+            params.append(wanted)
+        if kind in dict(BOOK_KINDS):
+            query += " AND b.kind = ?"
+            params.append(kind)
+        if q.strip():
+            query += " AND (b.title LIKE ? OR b.authors LIKE ?)"
+            params += [f"%{q.strip()}%"] * 2
+        books = list(conn.execute(query + " ORDER BY s.name, b.kind, b.title", params))
 
     return templates.TemplateResponse(
         request,
@@ -250,6 +263,11 @@ def chapter_screen(
     child = _visible_child(conn, account, child_id)
     chapter = conn.execute(
         "SELECT ch.*, b.title AS book_title, b.id AS book_id, b.file_path,"
+        # `page_from` — ЛИСТ файла, а ребёнок называет номер, напечатанный в
+        # углу страницы. Разницу хранит `page_offset`, и без неё переход
+        # «разобрать отсюда» подставлял в пометку лист, а `page_text_for`
+        # прибавлял смещение второй раз — в контекст уезжала не та страница.
+        " b.page_offset AS page_offset,"
         " s.name AS subject_name"
         " FROM chapter ch JOIN textbook b ON b.id = ch.textbook_id"
         " JOIN subject s ON s.id = b.subject_id"
@@ -550,6 +568,10 @@ def child_card(
             "authenticated": True,
             "is_parent": account["role"] == "parent",
             "active_page": "child",
+            # Полоса разделов ученика: это её вкладка «Обзор». У остальных
+            # детских экранов своей вкладки в полосе нет, и подсвечивать там
+            # нечего — родитель на странице, которой в полосе не значится.
+            "active_tab": "overview",
             **template_globals(),
         },
     )

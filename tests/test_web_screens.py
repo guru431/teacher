@@ -323,3 +323,31 @@ def test_a_book_with_an_isbn_shows_it_instead_of_the_warning(
 
     assert "9785091025385" in page.text
     assert "ISBN не указан" not in page.text
+
+
+def _current_tab(page: str) -> list[str]:
+    """Подписи пунктов полосы ученика, помеченных текущими."""
+    import re
+
+    return re.findall(r'aria-current="page" href="[^"]*">([^<]+)</a>', page)
+
+
+def test_the_pupil_bar_marks_the_screen_the_parent_is_on(client, parent_login):
+    """«Учёба», «Успехи» и «Данные» — один раздел родителя и три разных экрана.
+
+    Полоса считала активность по `active_page`, у всех трёх равному `parent`:
+    «Учёба» подсвечивалась и на «Успехах», и на «Данных», а у самих этих
+    ссылок условия активности не было вовсе.
+    """
+    parent_login()
+
+    setup = client.get("/parent/child/1").text
+    assert _current_tab(setup) == ["Учёба"]
+    assert _current_tab(client.get("/parent/progress/1").text) == ["Успехи"]
+    assert _current_tab(client.get("/parent/data/1").text) == ["Данные"]
+    assert _current_tab(client.get("/child/1").text) == ["Обзор"]
+
+    # И те же ссылки большим блоком в шапке настройки — вторая порция того же
+    # самого: на телефоне они занимали лишнюю строку, а выбор не добавляли.
+    assert setup.count('href="/parent/progress/1"') == 1
+    assert setup.count('href="/parent/data/1"') == 1

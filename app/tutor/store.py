@@ -152,7 +152,11 @@ def own_book(
 
 
 def chapter_for_context(
-    conn: sqlite3.Connection, subject_id: int | None, book: sqlite3.Row | None
+    conn: sqlite3.Connection,
+    subject_id: int | None,
+    book: sqlite3.Row | None,
+    *,
+    chapter_id: int | None = None,
 ) -> int | None:
     """Текущая глава, из которой брать правило. `None` — брать неоткуда.
 
@@ -161,12 +165,27 @@ def chapter_for_context(
     было фильтра `kind = 'textbook'`, и правилом для неё могла стать страница
     упражнений из тетради.
 
+    `chapter_id` — глава, ОТКРЫТАЯ ребёнком, и она сильнее отметки «текущая».
+    Переход «читаю главу → спрашиваю» переносил только книгу и строку места, а
+    глава выбиралась заново по школьной отметке: вопрос из пройденной главы
+    приписывался текущей — ей же начислялись результаты, а помощник получал
+    правило другой темы. Из тетради такая глава не берётся: тема недели, тест
+    и мастерство живут в учебнике, а место из тетради и так уходит в контекст
+    отдельным куском.
+
     Правило написано в УЧЕБНИКЕ, поэтому ищется только среди них. Если ребёнок
     указал сам учебник, берётся отмеченная в нём глава: это точнее любой
     догадки по предмету. Иначе — единственная отмеченная в предмете; при
     нескольких не берётся никакая. Произвольная первая — это чужая тема в
     контексте модели, а не «лучше, чем ничего».
     """
+    if chapter_id is not None:
+        chosen = own_chapter(conn, subject_id, chapter_id)
+        kind = conn.execute(
+            "SELECT kind FROM textbook WHERE id = ?", (chosen["textbook_id"],)
+        ).fetchone()
+        if kind is not None and kind["kind"] == "textbook":
+            return int(chosen["id"])
     if book is not None and book["kind"] == "textbook":
         own = conn.execute(
             "SELECT id FROM chapter WHERE textbook_id = ? AND is_current = 1",
@@ -279,20 +298,31 @@ def solve_statement(conn: sqlite3.Connection, statement: str) -> str | None:
 
 
 def solve(conn: sqlite3.Connection, task_id: int) -> str | None:
-    """Найти эталонный ответ задачи и запомнить его. Возвращает ответ или None.
+    """Убедиться, что у задачи есть эталон. Возвращает его или None.
 
     Отдельный вызов отдельной ролью, а не часть диалога: эталон нужен, чтобы
     сверять ответ ребёнка и чтобы стражу было с чем сравнивать реплику, — и он
     не попадает в контекст разбора вовсе. Того, чего в контексте нет, оттуда и
     не утечёт; это по-прежнему главная защита, а страж — второй замок.
 
+    Происхождение эталона — часть контракта, и solver тут не единственный
+    источник. У вопроса теста верный ответ известен заранее
+    (`quiz_item.answer`), у похожего задания его придумала модель вместе с
+    условием. Готовый эталон НЕ пересчитывается: прежде инициализация звала
+    solver безусловно, и у вопроса «2+2» записанный эталон 4 заменялся тем, что
+    ответил solver, — ребёнок получал разные проверки одного и того же вопроса.
+
     Модель может не ответить (Ollama лежит, лимит исчерпан) или честно сказать
     «неизвестно» — тогда эталона нет, и это не ошибка: разбор идёт как прежде,
     а «Проверить» отвечает, что сверять нечем.
     """
-    task = conn.execute("SELECT text FROM task WHERE id = ?", (task_id,)).fetchone()
+    task = conn.execute(
+        "SELECT text, answer FROM task WHERE id = ?", (task_id,)
+    ).fetchone()
     if task is None:
         raise NotFound("Такой задачи нет.")
+    if task["answer"]:
+        return task["answer"]
 
     answer = solve_statement(conn, task["text"])
     if answer is None:
@@ -336,6 +366,61 @@ def start_session(
             (child_id, task_id, moment.isoformat()),
         )
     return int(cursor.lastrowid)
+
+
+# Сколько ждём чужое наполнение разбора, прежде чем забрать его себе. Внутри
+# заявки — solver и первая подсказка: два вызова модели подряд, каждый до
+# полутора минут. Меньше — и медленная модель выглядела бы как упавший процесс;
+# больше — и разбор без единой реплики стоял бы запертым дольше, чем нужно.
+SETUP_LEASE = timedelta(minutes=5)
+
+
+def claim_new_session(
+    conn: sqlite3.Connection, session_id: int, moment: datetime
+) -> bool:
+    """Взять на себя первое наполнение разбора. `False` — его делает кто-то другой.
+
+    `start_session` делает однократной ЗАПИСЬ разбора, но не всю операцию:
+    два одновременных подтверждения одного черновика получали одну сессию и оба
+    видели пустую историю — значит, оба звали solver и оба писали первую
+    подсказку. Проверка «реплик ещё нет» для этого не годится в принципе:
+    первая реплика появляется через полторы минуты после начала работы.
+
+    Заявка ставится одним условным `UPDATE` под `BEGIN IMMEDIATE`, поэтому
+    выигрывает ровно один запрос. Разбор, где реплики уже есть, не занимает
+    никто — это и есть прежнее «сессия уже начата». Просроченную заявку
+    (`SETUP_LEASE`) на пустом разборе можно забрать: иначе упавший посреди
+    работы процесс запирал бы задачу навсегда.
+    """
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        claimed = conn.execute(
+            "UPDATE session SET setup_at = ?"
+            " WHERE id = ? AND (setup_at IS NULL OR setup_at < ?)"
+            " AND NOT EXISTS (SELECT 1 FROM message WHERE session_id = ?)",
+            (
+                moment.isoformat(),
+                session_id,
+                (moment - SETUP_LEASE).isoformat(),
+                session_id,
+            ),
+        )
+    return claimed.rowcount == 1
+
+
+def release_new_session(conn: sqlite3.Connection, session_id: int) -> None:
+    """Снять заявку, если наполнить разбор не удалось.
+
+    Без этого отказ модели или ошибка базы оставляли бы разбор пустым и занятым
+    до конца срока: ребёнок видел бы экран без единой реплики и без способа
+    начать. Разбор, в котором реплики появились, не трогается — он начат.
+    """
+    conn.execute(
+        "UPDATE session SET setup_at = NULL WHERE id = ?"
+        " AND NOT EXISTS (SELECT 1 FROM message WHERE session_id = ?)",
+        (session_id, session_id),
+    )
+    conn.commit()
 
 
 def confirm_draft(
@@ -509,8 +594,10 @@ def hint(
         return Turn(text=str(error), stage=stage, verdict="error")
 
     # Эталон в контекст не попадал; здесь — второй замок на случай, если модель
-    # угадала ответ сама.
-    shown, verdict = guard.screen(reply.text, session["task_answer"])
+    # угадала ответ сама. Ступень передаётся потому, что на ней держится одно
+    # исключение: полный разбор примера на других числах разрешён только там,
+    # где его заказывает лестница.
+    shown, verdict = guard.screen(reply.text, session["task_answer"], stage=stage)
     _remember(
         conn,
         session_id,

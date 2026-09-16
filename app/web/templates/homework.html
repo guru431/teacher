@@ -129,6 +129,11 @@
       <p class="section-kicker">Проверь себя</p>
       <h2 id="quiz-title">Тесты по текущей теме</h2>
     </div>
+    {# Список короткий намеренно, но обрывался он насовсем: шестой тест
+       исчезал из интерфейса, и вернуться к нему было нечем. #}
+    {% if quizzes_total > quizzes|length %}
+    <a class="button button-soft button-tiny" href="{{ base }}/child/{{ child['id'] }}/history">Все тесты</a>
+    {% endif %}
   </div>
 
   {% if quizzes %}

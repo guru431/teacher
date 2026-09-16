@@ -1,6 +1,13 @@
 {% extends "base.html" %}
 {% block title %}{{ chapter['title'] }} · {{ chapter['book_title'] }}{% endblock %}
 {% block content %}
+{# Лист файла и напечатанная страница — разные числа: обложка и титулы сдвигают
+   всю книгу. Ссылка `#page=` адресует ЛИСТ (так считает просмотрщик), а
+   человеку и помощнику называется напечатанный номер. Смещение бывает таким,
+   что у первых листов напечатанного номера нет вовсе — тогда его и не
+   показываем, а не пишем «с. -1». #}
+{% set printed = (chapter['page_from'] - (chapter['page_offset'] or 0)) if chapter['page_from'] else None %}
+{% if printed is not none and printed < 1 %}{% set printed = None %}{% endif %}
 <section class="section-block" aria-labelledby="chapter-title">
   <div class="section-heading">
     <div>
@@ -12,7 +19,7 @@
     {% if chapter['file_path'] %}
     <a class="button button-soft button-tiny" target="_blank" rel="noopener"
        href="{{ base }}/child/{{ child['id'] }}/book/{{ chapter['book_id'] }}/file{% if chapter['page_from'] %}#page={{ chapter['page_from'] }}{% endif %}">
-      Открыть страницу{% if chapter['page_from'] %} {{ chapter['page_from'] }}{% endif %}
+      Открыть страницу{% if printed %} {{ printed }}{% endif %}
     </a>
     {% endif %}
   </div>
@@ -28,11 +35,13 @@
   </p>
   {% endif %}
 
-  {# Спросить прямо отсюда, с уже выбранной книгой и подставленным местом.
-     Номер задания ребёнок дописывает сам: страница известна, а номер — нет. #}
+  {# Спросить прямо отсюда, с уже выбранной книгой, главой и местом. Номер
+     задания ребёнок дописывает сам: страница известна, а номер — нет.
+     Глава передаётся отдельно: без неё помощник брал школьную «текущую», и
+     вопрос из пройденной главы получал правило другой темы. #}
   <p class="button-row">
     <a class="button button-soft"
-       href="{{ base }}/child/{{ child['id'] }}/ask?book_id={{ chapter['book_id'] }}{% if chapter['page_from'] %}&amp;place=с.+{{ chapter['page_from'] }}{% endif %}">
+       href="{{ base }}/child/{{ child['id'] }}/ask?book_id={{ chapter['book_id'] }}&amp;chapter_id={{ chapter['id'] }}{% if printed %}&amp;place=с.+{{ printed }}{% endif %}">
       Разобрать задание отсюда
     </a>
   </p>

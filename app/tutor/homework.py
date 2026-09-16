@@ -352,6 +352,35 @@ def task_for_quiz_item(
     return task_id
 
 
+def list_quizzes(
+    conn: sqlite3.Connection, child_id: int, *, limit: int = 5, offset: int = 0
+) -> list[sqlite3.Row]:
+    """Тесты ребёнка от свежих к старым, с результатом каждого.
+
+    `offset` — чтобы за короткий список на экране заданий можно было
+    заглянуть. Прежде запрос стоял прямо в экране и обрывался на пяти: шестой
+    тест исчезал из интерфейса совсем, и вернуться к нему можно было, только
+    угадав номер в адресе.
+    """
+    return list(
+        conn.execute(
+            "SELECT q.*, s.name AS subject_name,"
+            " (SELECT COUNT(*) FROM quiz_item WHERE quiz_id = q.id) AS total,"
+            " (SELECT COALESCE(SUM(correct), 0) FROM quiz_item WHERE quiz_id = q.id)"
+            " AS right_ones"
+            " FROM quiz q LEFT JOIN subject s ON s.id = q.subject_id"
+            " WHERE q.child_id = ? ORDER BY q.id DESC LIMIT ? OFFSET ?",
+            (child_id, limit, offset),
+        )
+    )
+
+
+def count_quizzes(conn: sqlite3.Connection, child_id: int) -> int:
+    return conn.execute(
+        "SELECT COUNT(*) FROM quiz WHERE child_id = ?", (child_id,)
+    ).fetchone()[0]
+
+
 def quiz_score(conn: sqlite3.Connection, quiz_id: int) -> tuple[int, int]:
     row = conn.execute(
         "SELECT COUNT(*) AS total, COALESCE(SUM(correct), 0) AS right_ones"

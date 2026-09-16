@@ -620,12 +620,23 @@ select { cursor: pointer; }
 @media (max-width: 760px) {
   body { font-size: 16px; }
   .page-shell { padding: 0 16px; }
-  .site-header { min-height: 78px; }
+  /* Навигация переносится отдельной строкой. Бренд и четыре подписанных
+     пункта в одном ряду требовали 456 px при экране 390: «Книги» и «Выйти»
+     уезжали за край, а страница ехала вбок. */
+  .site-header { min-height: 78px; flex-wrap: wrap; gap: 10px; }
   .brand-copy small { display: none; }
   /* Подписи остаются и на телефоне. Прежде `font-size: 0` прятал их целиком,
      и навигация превращалась в четыре значка, назначение которых ребёнок
      может только угадать. */
-  .main-nav { padding: 0; gap: 4px; background: transparent; border: 0; box-shadow: none; backdrop-filter: none; }
+  .main-nav {
+    width: 100%; padding: 0; justify-content: space-between; gap: 4px;
+    background: transparent; border: 0; box-shadow: none; backdrop-filter: none;
+  }
+  /* Строка книги — в два уровня. Предмет, вид и состояние не сжимаются, и
+     названию оставалось около 50 px из 290: «Биология» превращалась в
+     «Биоло…», а часть издания пропадала совсем. */
+  .book-row .session-link { align-items: flex-start; flex-direction: column; gap: 8px; }
+  .book-row .session-text { overflow: visible; white-space: normal; }
   .nav-link { padding: 4px 6px; flex-direction: column; justify-content: center; gap: 2px; font-size: .68rem; }
   .nav-link span { font-size: 1.05rem; }
   .dashboard-hero { min-height: auto; grid-template-columns: 1fr; }

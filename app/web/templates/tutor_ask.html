@@ -98,6 +98,13 @@
       <input name="place" type="text" maxlength="60" value="{{ chosen_place or '' }}" placeholder="с. 14 № 5">
     </label>
     {% endif %}
+    {# Глава, из которой ребёнок пришёл. Выбора тут нет — это перенесённый
+       контекст перехода «читаю → спрашиваю»: без него помощник брал главу,
+       отмеченную текущей в школе, и вопрос из пройденной темы получал чужое
+       правило. Сервер проверяет её так же, как книгу и предмет. #}
+    {% if chosen_chapter %}
+    <input type="hidden" name="chapter_id" value="{{ chosen_chapter }}">
+    {% endif %}
   </form>
 
   <p class="card-note">

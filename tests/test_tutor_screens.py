@@ -688,3 +688,213 @@ def test_a_parent_viewing_a_session_does_not_score_the_child(
     # Свой канал у взрослого остаётся и помечается явно.
     client.post(f"{session_url}/reply", data={"note": "Посмотри на знаменатель"})
     assert "Взрослый" in client.get(session_url).text
+
+
+@pytest.fixture
+def book_with_two_chapters(client, conn_factory):
+    """Учебник с двумя главами; текущей отмечена ПЕРВАЯ. client первым."""
+    from app.profile.store import add_subject
+    from app.textbooks.store import add_chapter, add_textbook, set_current_chapter
+
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Математика", year=2026)
+        book = add_textbook(conn, subject, "Математика 5 класс")
+        first = add_chapter(conn, book, "Натуральные числа", number="§ 1")
+        second = add_chapter(conn, book, "Дроби", number="§ 7", page_from=16)
+        set_current_chapter(conn, book, first)
+    return {"book": book, "first": first, "second": second}
+
+
+def test_a_question_from_a_chapter_keeps_that_chapter(
+    client, child_login, book_with_two_chapters, conn_factory
+):
+    """Переход нёс только книгу и место, а глава выбиралась заново по отметке.
+
+    Ребёнок спрашивает из второй главы, текущей отмечена первая — в
+    `task.chapter_id` записывалась первая: ей же начислялись результаты, а
+    помощник получал правило другой темы.
+    """
+    second = book_with_two_chapters["second"]
+    child_login()
+
+    client.post(
+        "/child/1/ask",
+        data={
+            "text": "Не понял пример",
+            "book_id": str(book_with_two_chapters["book"]),
+            "chapter_id": str(second),
+        },
+        follow_redirects=False,
+    )
+
+    with conn_factory() as conn:
+        written = conn.execute(
+            "SELECT chapter_id FROM task ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    assert written["chapter_id"] == second
+
+
+def test_a_chapter_of_another_child_is_refused(
+    client, child_login, conn_factory, book_with_two_chapters
+):
+    """Глава проверяется на принадлежность — как книга и предмет, и до модели."""
+    from app.profile.store import add_child, add_subject
+    from app.textbooks.store import add_chapter, add_textbook
+
+    with conn_factory() as conn:
+        other = add_child(
+            conn, "Младший", grade=1, login="mladshiy", password="пароль-мл", now=NOW
+        )
+        foreign_book = add_textbook(
+            conn, add_subject(conn, other, "Чтение", year=2026), "Букварь"
+        )
+        foreign = add_chapter(conn, foreign_book, "Буква А")
+
+    child_login()
+    refused = client.post(
+        "/child/1/ask",
+        data={
+            "text": "Задача",
+            "book_id": str(book_with_two_chapters["book"]),
+            "chapter_id": str(foreign),
+        },
+        follow_redirects=False,
+    )
+
+    assert refused.status_code == 404
+
+
+def test_the_chapter_screen_offers_the_printed_page(
+    client, child_login, book_with_two_chapters, conn_factory
+):
+    """Переход «разобрать отсюда» называет ПЕЧАТНУЮ страницу, а не лист файла.
+
+    Ссылка подставляла физическую `page_from`, а `page_text_for` трактовала её
+    как печатную и прибавляла `page_offset` второй раз: при листе 16 и
+    смещении +2 в контекст уезжал лист 18.
+    """
+    from app.textbooks.store import set_page_offset
+
+    with conn_factory() as conn:
+        set_page_offset(conn, book_with_two_chapters["book"], 2)
+
+    child_login()
+    page = client.get(f"/child/1/chapter/{book_with_two_chapters['second']}").text
+
+    assert "place=с.+14" in page
+    assert f"chapter_id={book_with_two_chapters['second']}" in page
+
+
+def test_discussing_a_quiz_mistake_keeps_the_known_answer(
+    client, child_login, conn_factory, monkeypatch
+):
+    """Эталон вопроса известен заранее и solver'ом не переписывается.
+
+    Задача для разбора создавалась с `answer` из `quiz_item`, но инициализация
+    звала solver безусловно: у вопроса «2+2» эталон 4 становился тем, что
+    ответила модель, и ребёнок получал разные проверки одного вопроса.
+    """
+    from app.tutor.store import add_task
+
+    asked: list[str] = []
+
+    def watching(conn, role, messages, **kwargs):
+        asked.append(role)
+        return Reply("999" if role == "solver" else "Подсказка", "gemma4:12b", 5, 5, 0.0)
+
+    monkeypatch.setattr("app.tutor.store.ask", watching)
+
+    with conn_factory() as conn:
+        task = add_task(conn, 1, "2+2", NOW, answer="4")
+        quiz = conn.execute(
+            "INSERT INTO quiz (child_id, created_at) VALUES (1, ?)", (NOW.isoformat(),)
+        ).lastrowid
+        item = conn.execute(
+            "INSERT INTO quiz_item (quiz_id, statement, answer, discussion_task_id)"
+            " VALUES (?, '2+2', '4', ?)",
+            (quiz, task),
+        ).lastrowid
+        conn.commit()
+
+    child_login()
+    client.post(
+        f"/quiz/item/{item}/discuss", data={"quiz_id": str(quiz)}, follow_redirects=False
+    )
+
+    assert "solver" not in asked, "готовый эталон не пересчитывается"
+    with conn_factory() as conn:
+        kept = conn.execute("SELECT answer FROM task WHERE id = ?", (task,)).fetchone()
+    assert kept["answer"] == "4"
+
+
+def test_only_one_request_fills_a_new_session(client, conn_factory, accounts):
+    """Пустая история правдива у ОБОИХ одновременных запросов.
+
+    `start_session` делал однократной запись разбора, но не всю операцию: оба
+    видели пустую историю и оба входили в `solve`/`hint` — две оплаченные
+    генерации на одну задачу. Право на наполнение берётся заявкой, и здесь
+    проверены все три её состояния: занята, снята после неудачи, не нужна.
+    """
+    from datetime import timedelta
+
+    from app.tutor.store import (
+        _remember,
+        add_task,
+        claim_new_session,
+        release_new_session,
+        start_session,
+    )
+
+    with conn_factory() as conn:
+        task = add_task(conn, 1, "Задача", NOW)
+        session = start_session(conn, 1, task, NOW)
+
+        # Одновременные запросы: право достаётся ровно одному.
+        assert claim_new_session(conn, session, NOW) is True
+        assert claim_new_session(conn, session, NOW) is False
+
+        # Не получилось — заявка снимается, иначе разбор стоял бы пустым и
+        # занятым, а ребёнок смотрел бы на экран без единой реплики.
+        release_new_session(conn, session)
+        assert claim_new_session(conn, session, NOW) is True
+
+        # Разбор с репликами занимать нечего — он уже начат, даже спустя часы.
+        _remember(conn, session, "helper", "Что известно?", NOW)
+        assert claim_new_session(conn, session, NOW + timedelta(hours=2)) is False
+
+
+def test_drafts_page_on_their_own_count(client, child_login, conn_factory):
+    """Листание черновиков зависело от числа РАЗБОРОВ.
+
+    При двадцати одном черновике и нуле разборов кнопки не появлялось вовсе, и
+    двадцать первый черновик оставался недостижим из интерфейса.
+    """
+    from app.tutor.store import add_task
+
+    with conn_factory() as conn:
+        for number in range(21):
+            add_task(conn, 1, f"Черновик номер {number}", NOW, status="draft")
+
+    child_login()
+    page = client.get("/child/1/history").text
+
+    assert "Черновик номер 20" in page, "свежие — на первой странице"
+    assert "Черновик номер 0" not in page
+    assert "drafts=20" in page, "кнопка к старым черновикам есть"
+    assert "Черновик номер 0" in client.get("/child/1/history?drafts=20").text
+
+
+def test_older_quizzes_are_reachable_from_the_history(client, child_login, conn_factory):
+    """Список тестов обрывался на пяти прямо на экране заданий."""
+    with conn_factory() as conn:
+        for _ in range(7):
+            conn.execute(
+                "INSERT INTO quiz (child_id, created_at) VALUES (1, ?)",
+                (NOW.isoformat(),),
+            )
+        conn.commit()
+
+    child_login()
+
+    assert "Все тесты" in client.get("/child/1/homework").text
+    assert client.get("/child/1/history").text.count('href="/quiz/') == 7

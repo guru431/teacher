@@ -125,21 +125,50 @@ def test_vanished_file_is_404_not_500(client, child_login, book_with_file, conn_
     assert client.get(f"/child/1/book/{book_with_file}/file").status_code == 404
 
 
-def test_book_screen_lists_chapters_with_page_links(
+def test_book_screen_lists_chapters_through_the_chapter_screen(
     client, child_login, book_with_file, conn_factory
 ):
-    """Глава открывается на своей странице — якорем, без единой строки своего JS."""
+    """Оглавление ведёт на экран главы, а не прямо в PDF.
+
+    Место чтения запоминает именно экран главы, и при ссылке в файл
+    «Продолжить чтение» не появлялось никогда: обычный путь через полку его не
+    задевал. У книги без файла название вообще не было ссылкой — распознанный
+    текст главы прочитать было негде. Со страницы главы PDF открывается одной
+    кнопкой, и вот там якорь уже физический.
+    """
     from app.textbooks.store import add_chapter
 
     with conn_factory() as conn:
-        add_chapter(conn, book_with_file, "Дроби", number="§ 3", page_from=14)
+        chapter_id = add_chapter(
+            conn, book_with_file, "Дроби", number="§ 3", page_from=14
+        )
 
     child_login()
     page = client.get(f"/child/1/book/{book_with_file}")
 
     assert page.status_code == 200
     assert "Дроби" in page.text
-    assert f"/child/1/book/{book_with_file}/file#page=14" in page.text
+    assert f"/child/1/chapter/{chapter_id}" in page.text
+    # Прямой ссылки в файл из оглавления больше нет: она обходила запоминание.
+    assert f"/file#page=14" not in page.text
+
+
+def test_reading_through_the_table_of_contents_is_remembered(
+    client, child_login, book_with_file, conn_factory
+):
+    """Полка → книга → глава → назад: «Продолжить чтение» знает, где остановились."""
+    from app.textbooks.store import add_chapter
+
+    with conn_factory() as conn:
+        chapter_id = add_chapter(
+            conn, book_with_file, "Дроби", number="§ 3", page_from=14
+        )
+
+    child_login()
+    client.get(f"/child/1/chapter/{chapter_id}")
+    page = client.get(f"/child/1/book/{book_with_file}")
+
+    assert "Продолжить чтение: Дроби" in page.text
 
 
 def test_book_screen_offers_open_and_download(client, child_login, book_with_file):
@@ -174,3 +203,52 @@ def test_card_links_to_the_book_screen(client, child_login, book_with_file):
     page = client.get("/child/1")
 
     assert f"/child/1/book/{book_with_file}" in page.text
+
+
+def test_shelf_filters_accept_the_all_option(client, child_login, book_with_file):
+    """Вариант «Все» форма отправляет пустым значением — это не 422.
+
+    FastAPI прощает ОТСУТСТВИЕ параметра, но не пустую строку на месте числа:
+    обычное нажатие «Показать» без выбранного предмета отвечало 422, и вместе
+    с ним ломались поиск по названию и фильтр по виду.
+    """
+    child_login()
+
+    page = client.get("/child/1/books?subject=&kind=&q=")
+
+    assert page.status_code == 200
+    assert "Математика 5 класс" in page.text
+
+    found = client.get("/child/1/books?subject=&kind=&q=Математика")
+    assert found.status_code == 200
+    assert "Математика 5 класс" in found.text
+    # На телефоне строка книги перестраивается в два уровня — по этому классу.
+    # Несжимаемые предмет и состояние оставляли названию около 50 px из 290:
+    # «Биология» превращалась в «Биоло…», а часть издания пропадала совсем.
+    assert 'class="book-row"' in page.text
+
+
+def test_shelf_shows_only_the_current_school_year(
+    client, child_login, conn_factory, settings_env
+):
+    """Полка и её фильтр показывают один и тот же набор — текущий год.
+
+    Условие сравнивало год предмета с ним же (всегда истинно) и пропускало
+    книги всех лет: прошлогодняя стояла среди нынешних, а выбрать её предмет
+    в фильтре было нельзя — списка за тот год в фильтре нет.
+    """
+    from app.profile.store import add_subject, set_active_year
+    from app.textbooks.store import add_textbook
+
+    with conn_factory() as conn:
+        old = add_subject(conn, 1, "Математика", year=2025)
+        new = add_subject(conn, 1, "Математика", year=2026)
+        add_textbook(conn, old, "Математика 4 класс")
+        add_textbook(conn, new, "Математика 5 класс")
+        set_active_year(conn, 1, 2026)
+
+    child_login()
+    page = client.get("/child/1/books")
+
+    assert "Математика 5 класс" in page.text
+    assert "Математика 4 класс" not in page.text

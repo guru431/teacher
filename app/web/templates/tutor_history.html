@@ -4,7 +4,27 @@
 {# Рабочие экраны показывают короткие списки — и это правильно. Но обрывались
    они насовсем: старый незаконченный разбор выпадал из навигации, как только
    появлялись новые, и открыть его можно было, только угадав номер в адресе.
-   Здесь та же история, но с листанием и фильтром незавершённого. #}
+   Здесь та же история, но с листанием и фильтром незавершённого.
+
+   Листание у каждого списка своё. Общий `offset` на три списка означал, что
+   кнопки считаются по одному из них: при двадцати одном черновике и нуле
+   разборов кнопки не было вовсе, и двадцать первый черновик оставался
+   недостижим. #}
+{% macro pager(name, at, total, extra='') %}
+<div class="button-row">
+  {% if at > 0 %}
+  <a class="button button-soft button-tiny"
+     href="{{ base }}/child/{{ child['id'] }}/history?{{ extra }}{{ name }}={{ [at - page, 0]|max }}">Новее</a>
+  {% endif %}
+  {% if at + page < total %}
+  <a class="button button-soft button-tiny"
+     href="{{ base }}/child/{{ child['id'] }}/history?{{ extra }}{{ name }}={{ at + page }}">Показать ещё</a>
+  {% endif %}
+</div>
+{% if total %}
+<p class="muted">Показаны {{ at + 1 }}–{{ [at + page, total]|min }} из {{ total }}.</p>
+{% endif %}
+{% endmacro %}
 <section class="section-block" aria-labelledby="history-title">
   <div class="section-heading">
     <div>
@@ -47,23 +67,10 @@
   <p class="muted">{% if only_open %}Незаконченных разборов нет.{% else %}Разборов пока нет.{% endif %}</p>
   {% endif %}
 
-  {% set query = '?only=open&' if only_open else '?' %}
-  <div class="button-row">
-    {% if offset > 0 %}
-    <a class="button button-soft button-tiny"
-       href="{{ base }}/child/{{ child['id'] }}/history{{ query }}offset={{ [offset - page, 0]|max }}">Новее</a>
-    {% endif %}
-    {% if offset + page < total %}
-    <a class="button button-soft button-tiny"
-       href="{{ base }}/child/{{ child['id'] }}/history{{ query }}offset={{ offset + page }}">Показать ещё</a>
-    {% endif %}
-  </div>
-  {% if total %}
-  <p class="muted">Показаны {{ offset + 1 }}–{{ [offset + page, total]|min }} из {{ total }}.</p>
-  {% endif %}
+  {{ pager('offset', offset, total, 'only=open&' if only_open else '') }}
 </section>
 
-{% if drafts %}
+{% if drafts_total %}
 {# Черновики теряются так же и по той же причине — короткий список на пять. #}
 <section class="section-block" aria-labelledby="drafts-title">
   <div class="section-heading">
@@ -86,6 +93,32 @@
     </li>
     {% endfor %}
   </ul>
+  {{ pager('drafts', drafts_offset, drafts_total) }}
+</section>
+{% endif %}
+
+{% if quizzes_total %}
+{# Тесты обрывались на пяти прямо на экране заданий: шестой исчезал из
+   интерфейса совсем. Здесь они целиком и с листанием. #}
+<section class="section-block" aria-labelledby="quizzes-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Проверь себя</p>
+      <h2 id="quizzes-title">Все тесты</h2>
+    </div>
+    <span class="count-badge">{{ quizzes_total }}</span>
+  </div>
+  <ul class="session-list">
+    {% for quiz in quizzes %}
+    <li>
+      <a class="session-link" href="{{ base }}/quiz/{{ quiz['id'] }}">
+        <span class="session-text">{{ quiz['subject_name'] or 'Тест' }} · {{ quiz['created_at'][:10] }}</span>
+        <span class="session-meta"><small>{{ quiz['right_ones'] }} из {{ quiz['total'] }}</small></span>
+      </a>
+    </li>
+    {% endfor %}
+  </ul>
+  {{ pager('quizzes', quizzes_offset, quizzes_total) }}
 </section>
 {% endif %}
 {% endblock %}

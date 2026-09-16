@@ -32,13 +32,24 @@
   Array.prototype.forEach.call(
     document.querySelectorAll("form[data-busy]"),
     function (waiting) {
-      waiting.addEventListener("submit", function () {
-        var button = waiting.querySelector('button[type="submit"], button:not([type])');
+      waiting.addEventListener("submit", function (event) {
+        // Нажатая кнопка, а не первая в форме: у поля ответа их две
+        // (`formaction`), и «идёт работа» появлялось не на той, что нажали.
+        var button =
+          event.submitter ||
+          waiting.querySelector('button[type="submit"], button:not([type])');
         if (!button || button.disabled) return;
         var said = waiting.getAttribute("data-busy");
         // Кнопку блокируем ПОСЛЕ отправки: disabled в момент submit убирает
         // её значение из тела запроса, а на нём держится выбор действия.
         window.setTimeout(function () {
+          // И только если отправка состоялась. Запись голоса отменяет её
+          // своим `preventDefault`, пока ждёт разрешения на микрофон, а
+          // кнопка всё равно гасла: на экране висело «Читаю и готовлю
+          // разбор…» при неотправленной форме, и вернуть её было нечем —
+          // ни разрешение, ни отказ на неё уже не влияли. К моменту таймера
+          // все обработчики отработали, поэтому флаг здесь окончательный.
+          if (event.defaultPrevented) return;
           button.disabled = true;
           button.textContent = said;
         }, 0);

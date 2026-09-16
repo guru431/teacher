@@ -225,6 +225,13 @@ def create_app() -> FastAPI:
         # frame-ancestors — второй замок на той же двери, что и SameSite=Lax:
         # cookie в чужой iframe не уходит, но и кадра теперь не будет.
         #
+        # `media-src` с `blob:` — ровно для того, чтобы ребёнок мог послушать
+        # свою запись до отправки: проигрыватель получает `URL.createObjectURL`
+        # от файла, который ещё никуда не уходил. Под `default-src 'self'`
+        # браузер это запрещал, и кнопка «послушай, прежде чем отправлять»
+        # показывала неработающий проигрыватель. Скриптов и кадров послабление
+        # не касается: `blob:` разрешён только для медиа.
+        #
         # Часть этого уже ставит vhost (проверено 2026-09-05 на живом:
         # `Strict-Transport-Security: max-age=15768000; includeSubDomains; preload`,
         # `nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: SAMEORIGIN`).
@@ -232,7 +239,8 @@ def create_app() -> FastAPI:
         # значения выбраны те же, чтобы два источника не спорили о разном.
         # HSTS остаётся за Apache — он и владеет TLS.
         response.headers.setdefault(
-            "Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'"
+            "Content-Security-Policy",
+            "default-src 'self'; media-src 'self' blob:; frame-ancestors 'none'",
         )
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Referrer-Policy", "no-referrer")

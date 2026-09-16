@@ -83,14 +83,27 @@
 
     {# Чей раздел открыт — видно всегда, а не угадывается по имени в заголовке.
        У родителя два ребёнка и одинаковые на вид экраны: перепутать, чью
-       домашку он правит, было легко. #}
+       домашку он правит, было легко.
+
+       Вкладка считается по `active_tab`, а не по `active_page`. Раздел
+       родителя у «Учёбы», «Успехов» и «Данных» один и тот же (`parent`), и
+       полоса подсвечивала «Учёбу» на всех трёх, а у двух последних условия
+       активности не было вовсе: навигация показывала не то место, где
+       родитель находится. Экраны вне этих четырёх не подсвечивают ничего —
+       это и есть правда о них. #}
     {% if authenticated and is_parent and child %}
+    {% set tabs = [
+      ('overview', 'Обзор', base ~ '/child/' ~ child['id']),
+      ('study', 'Учёба', base ~ '/parent/child/' ~ child['id']),
+      ('progress', 'Успехи', base ~ '/parent/progress/' ~ child['id']),
+      ('data', 'Данные', base ~ '/parent/data/' ~ child['id']),
+    ] %}
     <nav class="pupil-bar" aria-label="Разделы ученика">
       <span class="pupil-bar-name">{{ child['name'] }}</span>
-      <a class="nav-link{% if active_page == 'child' %} is-active{% endif %}" href="{{ base }}/child/{{ child['id'] }}">Обзор</a>
-      <a class="nav-link{% if active_page == 'parent' %} is-active{% endif %}" href="{{ base }}/parent/child/{{ child['id'] }}">Учёба</a>
-      <a class="nav-link" href="{{ base }}/parent/progress/{{ child['id'] }}">Успехи</a>
-      <a class="nav-link" href="{{ base }}/parent/data/{{ child['id'] }}">Данные</a>
+      {% for name, title, href in tabs %}
+      <a class="nav-link{% if active_tab == name %} is-active{% endif %}"
+         {% if active_tab == name %}aria-current="page"{% endif %} href="{{ href }}">{{ title }}</a>
+      {% endfor %}
     </nav>
     {% endif %}
 

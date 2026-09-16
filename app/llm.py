@@ -93,12 +93,18 @@ def ask(
     temperature: float = 0.3,
     max_tokens: int = MAX_TOKENS,
     images: list[str] | None = None,
+    timeout: float | None = None,
 ) -> Reply:
     """Спросить модель, отвечающую за эту роль, и записать расход.
 
     `messages` — список `{"role": "system"|"user"|"assistant", "content": ...}`.
     Ответ возвращается целиком: потокового вывода на страницах нет, потому что
     нет ни строки JavaScript, а форма отдаёт готовый экран.
+
+    `timeout` — сколько ещё можно ждать ЭТОТ вызов; своего предела он не
+    поднимает, только опускает. Нужен там, где у запроса есть общий бюджет на
+    несколько вызовов подряд (пакет вложений): без него каждый из них честно
+    ждал своё, а сумма выходила за время, отпущенное запросу.
     """
     model = ROLES.get(role)
     if model is None:
@@ -132,7 +138,8 @@ def ask(
             data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json"},
         )
-        with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+        waiting = TIMEOUT_SECONDS if timeout is None else min(TIMEOUT_SECONDS, timeout)
+        with urllib.request.urlopen(request, timeout=waiting) as response:
             body = json.loads(response.read().decode("utf-8"))
     except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as error:
         # В журнал — тип и роль, без текста задачи: он школьный, но всё же детский.

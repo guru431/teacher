@@ -40,9 +40,12 @@
   </form>
 
   {% if books %}
+  {# `book-row` — не украшение: на телефоне строка книги перестраивается в два
+     уровня, иначе несжимаемые предмет и состояние оставляют названию полсотни
+     пикселей. #}
   <ul class="session-list">
     {% for book in books %}
-    <li>
+    <li class="book-row">
       <a class="session-link" href="{{ base }}/child/{{ child['id'] }}/book/{{ book['id'] }}">
         <span class="session-text">{{ book['title'] }}</span>
         <span class="session-meta">

@@ -74,6 +74,7 @@ from app.textbooks.store import (
     import_outline,
     list_chapters,
     list_textbooks,
+    offset_needs_recheck,
     parse_file,
     set_current_chapter,
     set_page_offset,
@@ -227,6 +228,10 @@ def pupil_setup(
                     # К какому учебнику подтверждён спутник и не устарело ли
                     # подтверждение: у учебника этой связи нет по смыслу.
                     "companion": companion_state(conn, book),
+                    # Смещение печатной страницы подтверждали на ДРУГОМ файле?
+                    # После замены PDF число титульных листов бывает другим, и
+                    # прежнее число выдавать за проверенное нельзя.
+                    "offset_stale": offset_needs_recheck(book),
                 }
                 for book in list_textbooks(conn, subject["id"], kind=kind)
             ]
@@ -297,6 +302,7 @@ def pupil_setup(
             "authenticated": True,
             "is_parent": True,
             "active_page": "parent",
+            "active_tab": "study",
             **template_globals(),
         },
     )
@@ -737,6 +743,7 @@ def progress_screen(
             "authenticated": True,
             "is_parent": True,
             "active_page": "parent",
+            "active_tab": "progress",
             **template_globals(),
         },
     )
@@ -775,6 +782,7 @@ def stored_data_screen(
             "authenticated": True,
             "is_parent": True,
             "active_page": "parent",
+            "active_tab": "data",
             **template_globals(),
         },
     )

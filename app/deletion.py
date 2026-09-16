@@ -13,12 +13,21 @@
 import logging
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from app.errors import Conflict, NotFound
 
 log = logging.getLogger("teacher.deletion")
+
+# Сколько времени отсутствие файла ещё не считается доказательством стирания.
+# Перенос оригинала на шару ограничен дедлайном (`SHARE_TIMEOUT` — две
+# секунды), но дедлайн прекращает ОЖИДАНИЕ, а не работу потока: тот дописывает
+# файл позже. Если задание закрыть в этот промежуток, оригинал появится на шаре
+# без единой ссылки на себя — уборка ходит по строкам и такого файла не видит
+# никогда. Десять минут — с большим запасом на самое тяжёлое вложение (25 МБ)
+# по медленной CIFS; всё это время задание просто ждёт следующей уборки.
+FILE_MAY_APPEAR = timedelta(minutes=10)
 
 
 class LastParent(Conflict):
@@ -401,16 +410,23 @@ def erase_pending(
     и её файлы не стирались даже при живой шаре. С именем по заданию блокируется
     ровно повторный заход на ту же зависшую пачку — чего и хотели, — а список
     имён не растёт без границы: успешные задания из очереди уходят.
+
+    Отсутствие файла закрывает задание не сразу (`FILE_MAY_APPEAR`). Пропущенный
+    дедлайн переноса оставляет поток, который допишет файл ПОСЛЕ того, как
+    очередь его не нашла: `missing_ok=True` считал это успехом, задание
+    исчезало, и оригинал появлялся на шаре уже ничьим.
     """
     from app.health import with_deadline
 
     jobs = list(
         conn.execute(
-            "SELECT id, path FROM pending_file_delete ORDER BY id LIMIT ?", (limit,)
+            "SELECT id, path, created_at FROM pending_file_delete ORDER BY id LIMIT ?",
+            (limit,),
         )
     )
     if not jobs:
         return 0
+    settled = (moment - FILE_MAY_APPEAR).isoformat()
 
     def unlink_all() -> list[int]:
         done: list[int] = []
@@ -418,8 +434,12 @@ def erase_pending(
             # Каждый файл отдельно: один недоступный (права, полпути на мёртвой
             # шаре) не должен оставить нетронутыми все следующие.
             try:
-                Path(job["path"]).unlink(missing_ok=True)
+                Path(job["path"]).unlink()
                 done.append(job["id"])
+            except FileNotFoundError:
+                # Свежее задание оставляем: файла может ещё не быть.
+                if job["created_at"] < settled:
+                    done.append(job["id"])
             except OSError:
                 log.warning("файл удалённой записи не стёрся, останется в очереди")
         return done
