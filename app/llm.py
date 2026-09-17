@@ -18,6 +18,7 @@ Local-first. Диалог идёт на Ollama (`storage-host`), потому ч
 
 import json
 import logging
+import os
 import sqlite3
 import time
 import urllib.error
@@ -29,32 +30,45 @@ from app.features import note_role
 
 log = logging.getLogger("teacher.llm")
 
-OLLAMA_URL = "http://gateway.example.com:30000/api/chat"
-# Модель держится в памяти между репликами: первый вызов грузит её 11 секунд,
-# следующие отвечают за секунду. Без этого каждая подсказка стоила бы паузы,
-# после которой ребёнок уходит.
-KEEP_ALIVE = "30m"
+# Шлюз LLM (2026-09-18). Прежде модуль ходил в локальную `gemma4:12b` родным
+# API Ollama на `gateway.example.com:30000` — мимо шлюза, мимо учёта и мимо арбитража
+# слотов GPU. Решение владельца: помощник переходит в облако через шлюз,
+# приватного в школьных разборах нет.
+#
+# Потребитель знает адрес, свой ключ и ИМЯ РОЛИ. Какая модель стоит за ролью,
+# решает the gateway configuration — здесь она не называется, и
+# смена модели этот файл больше не трогает.
+GATEWAY_URL = (os.environ.get("LLM_GATEWAY_URL")
+               or "http://gateway.example.com:4000/v1").rstrip("/") + "/chat/completions"
+KEY_ENV = "GATEWAY_KEY_TEACHER"
 # Ответ ограничен: подсказка длиной в страницу — это уже объяснение вместо
 # наводящего вопроса, а ждать её ребёнок не станет.
 MAX_TOKENS = 400
 TIMEOUT_SECONDS = 90
 
-# Роль → модель. Замер 2026-09-06 на storage-host: gemma4:12b отвечает осмысленным
-# наводящим вопросом за ~1 секунду на 20 токенов после прогрева; qwen3.6:35b
-# сильнее, но 36B на той же машине заметно медленнее, а диалог интерактивный.
-# С 2026-09-16 выбора и нет: 35b удалена из Ollama, gemma4:12b осталась одна.
+# Роль экрана → роль шлюза. Раньше здесь стояло имя модели, и смена модели
+# означала правку этого словаря; теперь за `chat` отвечает конфигурация шлюза.
+# Разделение по экранам сохранено: когда какому-то из них понадобится своя
+# роль (например, сильнее для разбора задачи), меняется одна строка.
 ROLES = {
-    "dialog": "gemma4:12b",
-    "solver": "gemma4:12b",
-    "practice": "gemma4:12b",
-    "quiz": "gemma4:12b",
-    "vision": "gemma4:12b",
+    "dialog": "chat",
+    "solver": "chat",
+    "practice": "chat",
+    "quiz": "chat",
+    # Страницы учебника и фотографии тетради читает МУЛЬТИМОДАЛЬНАЯ роль.
+    # Свести её на `chat` нельзя: за той стоит текстовая модель, и распознавание
+    # вернуло бы пустую страницу — то есть книга собралась бы из пустых глав,
+    # ровно тот отказ, который read_page() и научили отличать от «текста нет».
+    "vision": "vision",
 }
 
-# Цена за миллион токенов. Локальные модели стоят ноль — электричество считает
-# не этот модуль. Облачные добавляются сюда вместе с ключом, иначе fail-closed.
+# Цена за миллион токенов — ТА ЖЕ, что объявлена у роли на шлюзе; по ней
+# считается дневной предел ниже. Пока модель была локальной, цена была нулём, и
+# предел не значил ничего: теперь он работает как задумано. Роли без цены
+# по-прежнему fail-closed — «неизвестно» не равно «бесплатно».
 PRICES = {
-    "gemma4:12b": (0.0, 0.0),
+    "chat": (0.07, 0.22),
+    "vision": (0.30, 2.50),
 }
 
 DAILY_LIMIT_USD = 1.0
@@ -119,24 +133,31 @@ def ask(
     if price != (0.0, 0.0) and spent_today(conn, today) >= DAILY_LIMIT_USD:
         raise LLMUnavailable("дневной лимит расхода исчерпан")
 
+    key = os.environ.get(KEY_ENV, "").strip()
+    if not key:
+        # Без ключа шлюз ответит 401 после сетевого похода; отказ на месте
+        # честнее и не заставляет ребёнка ждать таймаут.
+        log.warning("llm: %s не задан — вызов роли %s отменён", KEY_ENV, role)
+        raise LLMUnavailable("помощник сейчас не отвечает")
+
     payload = {
         "model": model,
         "messages": _with_images(messages, images),
         "stream": False,
-        # Thinking-модели без этого возвращают пустой `content`, а рассуждения
-        # кладут в отдельное поле: замер 2026-09-06 дал пустой ответ на оба
-        # локальных семейства, пока thinking не выключили.
-        "think": False,
-        "keep_alive": KEEP_ALIVE,
-        "options": {"temperature": temperature, "num_predict": max_tokens},
+        "max_tokens": max_tokens,
+        "temperature": temperature,
     }
+    # `think`/`keep_alive`/`options` ушли вместе с родным API Ollama: это были
+    # его параметры. Экономия рассуждений у thinking-моделей теперь свойство
+    # записи роли на шлюзе (`reasoning_effort`), а не забота потребителя.
 
     started = time.monotonic()
     try:
         request = urllib.request.Request(
-            OLLAMA_URL,
+            GATEWAY_URL,
             data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json",
+                     "Authorization": f"Bearer {key}"},
         )
         waiting = TIMEOUT_SECONDS if timeout is None else min(TIMEOUT_SECONDS, timeout)
         with urllib.request.urlopen(request, timeout=waiting) as response:
@@ -150,11 +171,13 @@ def ask(
         note_role(conn, role, ok=False, moment=now())
         raise LLMUnavailable("помощник сейчас не отвечает") from error
 
-    tokens_in = int(body.get("prompt_eval_count") or 0)
-    tokens_out = int(body.get("eval_count") or 0)
+    usage = body.get("usage") or {}
+    tokens_in = int(usage.get("prompt_tokens") or 0)
+    tokens_out = int(usage.get("completion_tokens") or 0)
     cost = (tokens_in * price[0] + tokens_out * price[1]) / 1_000_000
 
-    text = (body.get("message") or {}).get("content", "").strip()
+    choices = body.get("choices") or [{}]
+    text = ((choices[0].get("message") or {}).get("content") or "").strip()
     if not text:
         # Расход пишется и здесь: модель ответила, токены посчитаны и оплачены —
         # то, что ответ оказался пустым, денег не возвращает. Прежний порядок
@@ -174,12 +197,40 @@ def ask(
     return Reply(text=text, model=model, tokens_in=tokens_in, tokens_out=tokens_out, cost=cost)
 
 
+def _image_mime(encoded: str) -> str:
+    """Тип картинки по её первым байтам, а не по расширению файла.
+
+    В data-URL тип обязателен, а сюда приходит уже base64 без имени файла.
+    Ошибиться нельзя: PNG, объявленный как JPEG, модель просто не прочитает, и
+    страница вернётся пустой — то есть отказ выглядел бы как «текста нет».
+    Префиксы устойчивы: base64 кодирует по три байта в четыре символа, поэтому
+    сигнатура файла всегда даёт одно и то же начало строки.
+    """
+    if encoded.startswith("iVBORw0"):      # \x89PNG
+        return "image/png"
+    if encoded.startswith("R0lGOD"):       # GIF8
+        return "image/gif"
+    if encoded.startswith("UklGR"):        # RIFF (webp)
+        return "image/webp"
+    return "image/jpeg"                    # /9j/ и всё прочее
+
+
 def _with_images(messages: list[dict[str, str]], images: list[str] | None) -> list[dict]:
-    """Картинки цепляются к последней реплике ребёнка — так их ждёт Ollama."""
+    """Картинки цепляются к последней реплике ребёнка.
+
+    Формат — OpenAI (`content` списком частей с data-URL), а не прежний
+    ollama'вский (`images` рядом с текстом): через шлюз идёт первый, и
+    ollama'вский он бы молча отбросил вместе с картинкой.
+    """
     if not images:
         return messages
     prepared = [dict(message) for message in messages]
-    prepared[-1]["images"] = images
+    last = prepared[-1]
+    parts: list[dict] = [{"type": "text", "text": last.get("content", "")}]
+    for encoded in images:
+        parts.append({"type": "image_url", "image_url": {
+            "url": f"data:{_image_mime(encoded)};base64,{encoded}"}})
+    last["content"] = parts
     return prepared
 
 
