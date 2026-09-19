@@ -1,6 +1,8 @@
 """Экраны разбора, поиска по учебникам и родительского дашборда."""
 
+import os
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
@@ -139,6 +141,32 @@ def test_dashboard_is_closed_to_the_child(client, child_login):
     assert client.get("/parent/progress/1").status_code == 403
 
 
+def _gateway_key() -> str | None:
+    """Ключ шлюза для живого прогона: из окружения, иначе из vault.
+
+    Приложение берёт его только из окружения (`app.llm.KEY_ENV`), и на машине,
+    где гоняется свип, окружения нет — сервис живёт на другом хосте. Пока тест
+    полагался на голый `os.environ`, он падал с «модель не ответила», то есть
+    сообщал о поломке сервиса вместо отсутствия ключа: так `teacher` краснел в
+    ClaudeTestSweepFull 19.09.2026 при полностью живом шлюзе. Vault — то самое
+    место, откуда ключи и разъезжаются по проектам; нет и его (чужая машина) —
+    честный skip, а не красный тест.
+    """
+    from app.llm import KEY_ENV
+
+    key = os.environ.get(KEY_ENV, "").strip()
+    if key:
+        return key
+    vault = Path(".env")
+    if not vault.is_file():
+        return None
+    for line in vault.read_text(encoding="utf-8", errors="replace").splitlines():
+        name, _, value = line.partition("=")
+        if name.strip() == KEY_ENV:
+            return value.strip() or None
+    return None
+
+
 @pytest.mark.integration
 def test_real_model_answers_without_giving_the_answer(client, child_login, conn_factory, monkeypatch):
     """Живой прогон на Ollama: подсказка приходит и не содержит ответа.
@@ -146,6 +174,10 @@ def test_real_model_answers_without_giving_the_answer(client, child_login, conn_
     Маркер integration: ходит на storage-host, в быстрый набор не входит.
     """
     monkeypatch.undo()
+    key = _gateway_key()
+    if not key:
+        pytest.skip("нет GATEWAY_KEY_TEACHER ни в окружении, ни в vault")
+    monkeypatch.setenv("GATEWAY_KEY_TEACHER", key)
     child_login()
 
     created = client.post(
