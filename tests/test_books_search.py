@@ -834,3 +834,65 @@ def test_an_unknown_companion_kind_is_refused(client, parent_login, conn_factory
         f"/parent/subjects/{subject}/companion",
         data={"page_url": "https://example.org/1.html", "title": "Атлас", "kind": "atlas"},
     ).status_code == 400
+
+
+# --- находка авто-ревью 2026-09-19: адрес между проверкой и соединением -----
+
+
+def test_a_name_that_changes_its_address_after_the_check_is_refused(monkeypatch, tmp_path):
+    """Имя проверено, а соединение шло по адресу, разрешённому ЗАНОВО.
+
+    `is_public_url` разрешала имя и смотрела на полученные адреса, но
+    `opener.open` разрешал его второй раз: владелец публичного имени мог отдать
+    на второй запрос `127.0.0.1` или `частный адрес`, и запрос сервера уходил
+    внутрь дома — к forward proxy, пускающему всю LAN без пароля, или к моделям storage-host.
+    Проверка редиректов это не закрывала: у исходного соединения редиректа нет.
+
+    Адрес файла при этом даже не надо подставлять руками: ссылки на файлы
+    сервис берёт из html страницы каталога, а хост в них не ограничен ничем.
+    """
+    import socket
+
+    from app.books import search
+
+    # Проверка имени пройдена — так это и выглядит снаружи: у DNS есть и
+    # публичный ответ, он и попал в `is_public_url`.
+    monkeypatch.setattr(search, "is_public_url", lambda url: True)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port or 80))
+        ],
+    )
+
+    with pytest.raises(Invalid, match="внутри дома"):
+        search.fetch_pdf_to("http://podmena.example.org/book.pdf", tmp_path / "book.pdf")
+
+    assert not (tmp_path / "book.pdf").exists()
+
+
+def test_a_public_address_is_still_connected_to(monkeypatch):
+    """Обратная сторона той же проверки: наружный адрес проходит.
+
+    Иначе «закрыто» означало бы «не работает»: каталог тоже живёт в интернете.
+    """
+    import socket
+
+    from app.books import search
+
+    created = []
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 80))
+        ],
+    )
+    monkeypatch.setattr(
+        socket, "create_connection", lambda address, *args, **kwargs: created.append(address)
+    )
+
+    search._connect_public(("11klasov.net", 443), 15)
+
+    assert created == [("93.184.216.34", 443)], "соединяемся ровно проверенным адресом"

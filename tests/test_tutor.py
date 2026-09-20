@@ -830,3 +830,105 @@ def test_a_long_test_does_not_punish_more_than_a_short_one(client, conn_factory,
         assert conn.execute(
             "SELECT streak FROM mastery WHERE topic_id = ?", (topic,)
         ).fetchone()["streak"] == 2, "подход — один шаг назад, а не пять"
+
+
+# --- находки авто-ревью 2026-09-19 ------------------------------------------
+
+
+def test_a_silent_model_does_not_advance_the_ladder(lesson, monkeypatch):
+    """Сбой транспорта не проматывает ступень: подсказки не было.
+
+    Прежде «ещё подсказка» двигала ступень до вызова модели и сохраняла её даже
+    тогда, когда модель молчала. Ребёнок видел сообщение об ошибке, а лестница
+    уже стояла дальше: следующее нажатие давало подсказку ступени через одну, и
+    та, которую он просил, не показывалась никогда.
+    """
+    conn, session = lesson["conn"], lesson["session"]
+
+    def broken(*args, **kwargs):
+        raise LLMUnavailable("помощник сейчас не отвечает")
+
+    monkeypatch.setattr("app.tutor.store.ask", broken)
+
+    turn = hint(conn, session, 1, NOW, advance=True)
+
+    assert turn.stage == 1, "ступень та же, что была"
+    assert conn.execute(
+        "SELECT stage FROM session WHERE id = ?", (session,)
+    ).fetchone()[0] == 1
+
+
+def test_references_for_workbook_exercises_are_found_outside_a_transaction(
+    client, conn_factory, accounts, monkeypatch
+):
+    """Модель не вызывается под открытой блокировкой записи.
+
+    Эталоны к заданиям со страницы тетради добывал `solve_statement` прямо между
+    вставками: сетевой вызов до полутора минут держал блокировку записи SQLite,
+    и пишущие запросы других детей и родителя ждали её минутами. Заодно та
+    «транзакция» всё равно не была атомарной — `ask` пишет расход и коммитит.
+    """
+    from app.profile.store import add_subject
+    from app.textbooks.store import add_textbook
+    from app.tutor.store import add_task
+
+    inside = []
+
+    def fake_ask(conn, role, messages, **kwargs):
+        inside.append(conn.in_transaction)
+        return Reply("7", "gemma4:12b", 1, 1, 0.0)
+
+    monkeypatch.setattr("app.tutor.store.ask", fake_ask)
+
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Математика", year=2026)
+        workbook = add_textbook(conn, subject, "Тетрадь", kind="workbook")
+        conn.execute(
+            "INSERT INTO book_page (textbook_id, number, text, read_at) VALUES (?, ?, ?, ?)",
+            (
+                workbook,
+                14,
+                "Упражнение 5. Сложи 2 и 3.\n"
+                "Упражнение 6. Вычти 4 из 9.\n"
+                "Упражнение 7. Умножь 3 на 3.\n",
+                "2026-09-15T08:00:00+00:00",
+            ),
+        )
+        conn.commit()
+        task_id = add_task(
+            conn, 1, "Упражнение 5", NOW, subject_id=subject, book_id=workbook,
+            place="с. 14 № 5",
+        )
+
+        items = make_practice(conn, task_id, NOW)
+
+    assert [item["statement"] for item in items] == [
+        "Упражнение 6. Вычти 4 из 9.",
+        "Упражнение 7. Умножь 3 на 3.",
+    ]
+    assert inside and not any(inside), "модель зовут вне транзакции"
+    assert all(item["answer"] == "7" for item in items), "эталон всё так же записан"
+
+
+def test_a_solve_confirmed_by_the_adult_is_not_the_childs_self_report(
+    client, conn_factory, accounts
+):
+    """«Отмечено самим» — только кнопка ребёнка «я решил сам».
+
+    Счётчик считался как «всё, что не `checked`», и в него попадали и решение,
+    подтверждённое взрослым, и отсутствующий источник: за родительскую отметку
+    начислялись очки самоотчёта, а экран подписывал её самоотчётом ребёнка.
+    """
+    from app.tutor.motivation import POINTS_PER_SELF_REPORT, POINTS_PER_SOLVED, standing
+    from app.tutor.store import add_task, finish, start_session
+
+    with conn_factory() as conn:
+        for number, source in enumerate(("checked", "self_report", "parent"), start=1):
+            task_id = add_task(conn, 1, f"Задача {number}", NOW, answer="15")
+            session_id = start_session(conn, 1, task_id, NOW)
+            finish(conn, session_id, 1, "solved", NOW, source=source)
+
+        result = standing(conn, 1, TODAY)
+
+    assert (result.solved, result.self_reported) == (1, 1)
+    assert result.points == POINTS_PER_SOLVED + POINTS_PER_SELF_REPORT

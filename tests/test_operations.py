@@ -311,6 +311,38 @@ def test_backup_never_opens_sqlite_in_the_destination(tmp_path, monkeypatch):
     assert not [path for path in opened if str(dest) in path], f"SQLite открыт на «шаре»: {opened}"
 
 
+def test_two_copies_of_the_same_second_do_not_share_a_working_file(tmp_path, monkeypatch):
+    """Ночная копия и копия перед выкладкой могут сойтись в одну секунду.
+
+    Имя копии — это метка времени, и рабочий файл назывался `<имя>.part` без
+    ничего своего: две независимые копии писали в один файл, и на месте
+    оказывалась их смесь. Проверка на смесь не срабатывает — каждый вызов
+    проверяет СВОЙ файл на локальном диске, до переноса на место.
+    """
+    import shutil
+
+    source = tmp_path / "teacher.db"
+    conn = connect(source)
+    migrate(conn, MIGRATIONS)
+    conn.close()
+    dest = tmp_path / "backups"
+    working: list[str] = []
+    real_copyfile = shutil.copyfile
+
+    def spy(src, dst, **kwargs):
+        working.append(Path(dst).name)
+        return real_copyfile(src, dst, **kwargs)
+
+    monkeypatch.setattr(shutil, "copyfile", spy)
+    first = backup_database(source, dest, STAMP)
+    second = backup_database(source, dest, STAMP)
+
+    assert first == second, "имя самой копии по-прежнему одна метка времени"
+    assert len(set(working)) == 2, f"рабочий файл общий: {working}"
+    assert not list(dest.glob("*.part")), "недописанные файлы за собой не оставляем"
+    assert verify_backup(first)
+
+
 def test_unreadable_copy_is_rejected(tmp_path):
     """«Копия», которую никто ни разу не открывал, — это не копия."""
     fake = tmp_path / "teacher-20260820-030000.db"

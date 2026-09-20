@@ -101,9 +101,16 @@ def streak_of(conn: sqlite3.Connection, child_id: int, today: date) -> int:
 
 
 def standing(conn: sqlite3.Connection, child_id: int, today: date) -> Standing:
+    # Оба счётчика называют свой источник прямо. Прежде `told` считался как
+    # «всё, что не `checked`», и в «отмечено самим» попадали и решение,
+    # подтверждённое взрослым (`parent`), и отсутствующий источник (NULL): за
+    # родительскую отметку начислялись очки самоотчёта, а на экране она
+    # подписывалась самоотчётом ребёнка. `parent` и NULL теперь не входят ни в
+    # один счётчик — это не то, что ребёнок сделал сам, и не измеренный
+    # результат.
     outcomes = conn.execute(
         "SELECT COALESCE(SUM(outcome_source = 'checked'), 0) AS checked,"
-        " COALESCE(SUM(outcome_source IS NOT 'checked'), 0) AS told"
+        " COALESCE(SUM(outcome_source = 'self_report'), 0) AS told"
         " FROM session WHERE child_id = ? AND outcome = 'solved'",
         (child_id,),
     ).fetchone()

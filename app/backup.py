@@ -14,7 +14,11 @@
 SQLite на CIFS не работают.
 
 Готовый файл сначала кладётся как `.part` и лишь потом переименовывается:
-недописанный файл никогда не выглядит как готовая копия.
+недописанный файл никогда не выглядит как готовая копия. Имя этого рабочего
+файла — своё у каждого вызова: ночной таймер и копия перед выкладкой независимы
+и могут сойтись в одну секунду, а с общим `.part` две разные копии писались бы
+в один файл, и на месте оказалась бы их смесь. Проверка на смесь не сработает:
+каждый вызов проверяет СВОЙ файл на локальном диске, до переноса.
 """
 
 import shutil
@@ -22,6 +26,7 @@ import sqlite3
 import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from uuid import uuid4
 
 from app.db import connect
 
@@ -124,28 +129,35 @@ def backup_database(
     dest_dir.mkdir(parents=True, exist_ok=True)
     tail = f"-{label}" if label else ""
     target = dest_dir / f"{PREFIX}{stamp.strftime(STAMP_FORMAT)}{tail}{SUFFIX}"
-    partial = target.with_name(target.name + ".part")
-    partial.unlink(missing_ok=True)
+    # Рабочее имя — своё у каждого вызова (см. шапку модуля). Уборка по сроку
+    # его не видит: она ходит по `teacher-*.db`, а этот файл кончается на `.part`.
+    partial = target.with_name(f"{target.name}.{uuid4().hex[:8]}.part")
 
-    # Рабочий каталог — рядом с базой, то есть заведомо на локальном диске:
-    # ни backup API, ни проверка не должны трогать шару.
-    with tempfile.TemporaryDirectory(dir=db_path.parent, prefix=".backup-") as workdir:
-        staged = Path(workdir) / target.name
-        source = connect(db_path)
-        try:
-            copy = sqlite3.connect(staged)
+    try:
+        # Рабочий каталог — рядом с базой, то есть заведомо на локальном диске:
+        # ни backup API, ни проверка не должны трогать шару.
+        with tempfile.TemporaryDirectory(dir=db_path.parent, prefix=".backup-") as workdir:
+            staged = Path(workdir) / target.name
+            source = connect(db_path)
             try:
-                source.backup(copy)
+                copy = sqlite3.connect(staged)
+                try:
+                    source.backup(copy)
+                finally:
+                    copy.close()
             finally:
-                copy.close()
-        finally:
-            source.close()
+                source.close()
 
-        verify_backup(staged)
-        # Готовый файл уходит на место одним последовательным копированием.
-        shutil.copyfile(staged, partial)
+            verify_backup(staged)
+            # Готовый файл уходит на место одним последовательным копированием.
+            shutil.copyfile(staged, partial)
 
-    partial.replace(target)
+        partial.replace(target)
+    finally:
+        # Недописанный файл убирает за собой сам вызов: имя у него своё, и
+        # следующая копия его уже не перезапишет, а уборка по сроку не видит.
+        # После удачного переноса файла нет — тогда это ничего не делает.
+        partial.unlink(missing_ok=True)
     _prune(dest_dir, keep_days, stamp)
     return target
 

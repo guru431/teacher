@@ -586,11 +586,15 @@ def hint(
     try:
         reply = ask(conn, "dialog", request.messages)
     except LLMUnavailable as error:
+        # Ступень остаётся прежней: подсказки не было. Прежде «ещё подсказка»
+        # при молчащей модели двигала её всё равно — ребёнок видел сообщение об
+        # ошибке, следующее нажатие давало подсказку ступени через одну, а та, на
+        # которую он нажал, не показывалась никогда. Лестницу проматывал сбой
+        # сети, а не понимание.
+        stage = session["stage"]
         _remember(
             conn, session_id, "helper", str(error), moment, verdict="error", stage=stage
         )
-        conn.execute("UPDATE session SET stage = ? WHERE id = ?", (stage, session_id))
-        conn.commit()
         return Turn(text=str(error), stage=stage, verdict="error")
 
     # Эталон в контекст не попадал; здесь — второй замок на случай, если модель
@@ -873,9 +877,17 @@ def make_practice(
         found = re.search(r"№\s*(\d{1,3})", number)
         picked = exercises_near(page, found.group(1) if found else None, count=count)
         if picked:
+            # Эталоны добываются ДО транзакции. Внутри `with conn:` каждый
+            # `solve_statement` — сетевой вызов до полутора минут, и всё это
+            # время держалась бы блокировка записи SQLite: любой пишущий запрос
+            # другого ребёнка или родителя ждал бы её минутами. Атомарности та
+            # транзакция всё равно не давала — `ask` пишет расход в `llm_usage`
+            # и коммитит сама, то есть фиксировала уже вставленные пункты.
+            references = [solve_statement(conn, statement) or "" for statement in picked]
             with conn:
-                for level, statement in enumerate(picked, start=1):
-                    reference = solve_statement(conn, statement) or ""
+                for level, (statement, reference) in enumerate(
+                    zip(picked, references), start=1
+                ):
                     conn.execute(
                         "INSERT INTO practice_item (task_id, statement, answer, difficulty,"
                         " created_at) VALUES (?, ?, ?, ?, ?)",

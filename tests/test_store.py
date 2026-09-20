@@ -55,7 +55,15 @@ def test_subject_without_teacher_is_allowed(conn):
 
 
 def test_set_motivation_mode_rejects_unknown_value(conn):
+    """Именно `Invalid`: режим приходит формой, и это 400, а не пятисотка.
+
+    `ValueError` ни в один обработчик main.py не входит — родитель получал
+    страницу «что-то сломалось» вместо понятного текста, в отличие от соседних
+    сеттеров того же экрана.
+    """
+    from app.errors import Invalid
+
     child_id = add_child(conn, "Старший", grade=5, login="uch85", password="пароль-ученика", now=NOW)
 
-    with pytest.raises(ValueError):
+    with pytest.raises(Invalid):
         set_motivation_mode(conn, child_id, "arcade")

@@ -345,8 +345,8 @@ def test_a_task_with_text_and_a_photo_is_visible_on_the_data_screen(
     """Экран считал по `task.image_path`, а её после миграции 011 не пишет никто.
 
     Из-за этого «снимков» было ноль всегда, задача «текст + фото» в таблице не
-    показывалась вовсе (у неё `source = 'text'`), а колонка «Оригинал» всегда
-    объявляла файл удалённым.
+    показывалась вовсе (её `source` был тогда 'text'), а колонка «Оригинал»
+    всегда объявляла файл удалённым.
     """
     child_login()
     client.post(
@@ -724,3 +724,72 @@ def test_the_batch_refuses_the_file_it_cannot_finish(
 
     assert refused.status_code == 400
     assert "слишком много времени" in refused.text
+
+
+# --- находки авто-ревью 2026-09-19 ------------------------------------------
+
+
+def test_a_huge_attachment_is_not_read_into_memory_whole():
+    """Размер проверялся ПОСЛЕ того, как файл целиком оказался в памяти.
+
+    `file.file.read()` затягивал в память всё присланное, каким бы оно ни было:
+    предела на размер тела запроса нет ни у Apache, ни у сервера, а на хосте
+    свободен примерно гигабайт. Считать байты надо на лету и обрывать чтение —
+    так уже читается приложенный учебник.
+    """
+    from app.web.routes_tutor import _read_within
+
+    budget = 2 * 1024 * 1024
+
+    class Endless:
+        """Восьмимегабайтный файл, который не собирают в памяти целиком."""
+
+        def __init__(self):
+            self.left = 8 * 1024 * 1024
+            self.handed = 0
+
+        def read(self, size=-1):
+            portion = self.left if size is None or size < 0 else min(size, self.left)
+            self.left -= portion
+            self.handed += portion
+            return b"0" * portion
+
+    class Upload:
+        filename = "ogromnoe.jpg"
+
+        def __init__(self):
+            self.file = Endless()
+
+    upload = Upload()
+    with pytest.raises(Invalid, match="тяжелее"):
+        _read_within(upload, budget)
+
+    assert upload.file.handed <= budget + (1 << 20), (
+        f"в память ушло {upload.file.handed} байт при бюджете {budget}"
+    )
+    assert upload.file.left > 0, "чтение оборвано, а не дочитано до конца"
+
+
+def test_a_photo_with_a_note_is_still_a_photo(client, child_login, seen_photo, conn_factory):
+    """Смешанный ввод записывался как текстовый, и статистика фото занижалась.
+
+    Условие собрано в том числе из распознанного снимка, но источником задачи
+    объявлялся набранный текст: «сфотографировал и дописал пояснение» попадало
+    в `source = 'text'` наравне с задачей, набранной руками.
+    """
+    child_login()
+    client.post(
+        "/child/1/ask",
+        data={"text": "Не понял вот это"},
+        files=[("files", ("task.jpg", JPEG, "image/jpeg"))],
+        follow_redirects=False,
+    )
+
+    with conn_factory() as conn:
+        row = conn.execute(
+            "SELECT source, text FROM task ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+
+    assert row["source"] == "photo"
+    assert "Не понял вот это" in row["text"], "набранное тоже осталось в условии"
+    assert "В корзине 24 яблока" in row["text"]

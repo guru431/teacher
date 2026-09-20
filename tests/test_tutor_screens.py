@@ -930,3 +930,28 @@ def test_older_quizzes_are_reachable_from_the_history(client, child_login, conn_
 
     assert "Все тесты" in client.get("/child/1/homework").text
     assert client.get("/child/1/history").text.count('href="/quiz/') == 7
+
+
+def test_the_dashboard_does_not_call_an_adults_confirmation_a_self_report(
+    client, parent_login, conn_factory, accounts
+):
+    """«Отмечено самим» — кнопка ребёнка «я решил сам», и только она.
+
+    Счёт шёл как «всё, что не `checked`», поэтому в самоотчёт ребёнка попадали и
+    решение, подтверждённое взрослым (`parent`), и разбор без источника вовсе.
+    Тот же счётчик дважды: здесь для экрана и в `motivation.standing` для очков.
+    """
+    from app.tutor.store import add_task, finish, start_session
+
+    with conn_factory() as conn:
+        for number, source in enumerate(("checked", "self_report", "parent"), start=1):
+            task = add_task(conn, 1, f"Задача {number}", NOW, answer="15")
+            session = start_session(conn, 1, task, NOW)
+            finish(conn, session, 1, "solved", NOW, source=source)
+
+    parent_login()
+    page = client.get("/parent/progress/1").text
+
+    assert "<strong>1</strong><span>отмечено самим</span>" in page
+    assert "<strong>1</strong><span>решено с проверкой</span>" in page
+    assert "<strong>3</strong><span>разборов</span>" in page

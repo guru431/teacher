@@ -355,7 +355,13 @@ def create_task(
             "\n\n".join([text.strip()] + [piece.text for piece in pieces]),
             max_length=TASK_TEXT_MAX,
         )
-        source = "text" if text.strip() or not pieces else pieces[0].kind_as_source
+        # Источник — то, ЧЕМ задача попала в сервис, и вложение тут сильнее
+        # набранного текста: «сфотографировал и дописал пояснение» писалось как
+        # "text", хотя условие собрано из распознанного снимка. Статистика
+        # фото и голоса занижалась на все смешанные задачи. Отдельного значения
+        # для смеси нет намеренно: `task.source` ограничен схемой тремя, а
+        # различать «фото плюс подпись» и «просто фото» экранам незачем.
+        source = pieces[0].kind_as_source if pieces else "text"
 
         # Глава, из которой ребёнок пришёл, — точнее школьной отметки: вопрос
         # бывает из пройденной главы, и тогда «текущая» относится к другой теме.
@@ -599,6 +605,26 @@ class _Piece:
         return None
 
 
+def _read_within(file: UploadFile, budget: int) -> bytes:
+    """Прочитать вложение, не давая ему занять больше остатка бюджета.
+
+    Читается порциями и обрывается на превышении, а не проверяется после:
+    `file.file.read()` затягивал в память ВЕСЬ присланный файл, каким бы тот ни
+    был, и только потом сверял размер с бюджетом. Предела на размер тела запроса
+    нет ни у Apache, ни у сервера, так что на хосте со свободным гигабайтом это
+    был способ уронить сервис одним запросом — тем более несколькими сразу.
+    """
+    data = bytearray()
+    while chunk := file.file.read(1 << 20):
+        data += chunk
+        if len(data) > budget:
+            raise Invalid(
+                f"Вместе вложения тяжелее {MAX_ATTACHMENTS_BYTES // (1024 * 1024)} МБ —"
+                " приложи меньше файлов или сними страницу покрупнее."
+            )
+    return bytes(data)
+
+
 def _read_upload(
     conn: sqlite3.Connection, file: UploadFile, budget: int, seconds_left: float
 ) -> tuple[_Piece, int]:
@@ -623,12 +649,7 @@ def _read_upload(
     """
     name = file.filename or ""
     kind = kind_of(name)
-    data = file.file.read()
-    if len(data) > budget:
-        raise Invalid(
-            f"Вместе вложения тяжелее {MAX_ATTACHMENTS_BYTES // (1024 * 1024)} МБ —"
-            " приложи меньше файлов или сними страницу покрупнее."
-        )
+    data = _read_within(file, budget)
     staging = get_settings().db_path.parent / "incoming"
     saved = store_upload(data, name, staging, kind=kind)
 

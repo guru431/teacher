@@ -698,10 +698,13 @@ def progress_screen(
     if child is None:
         raise NotFound("Такого ученика нет.")
 
+    # «Отмечено самим» — это кнопка ребёнка «я решил сам», и только она.
+    # Счёт «всё, что не `checked`» подписывал самоотчётом ребёнка и решение,
+    # подтверждённое взрослым (`parent`), и разбор без источника вовсе.
     totals = conn.execute(
         "SELECT COUNT(*) AS sessions,"
         " SUM(outcome_source = 'checked') AS solved,"
-        " SUM(outcome = 'solved' AND outcome_source IS NOT 'checked') AS told,"
+        " SUM(outcome = 'solved' AND outcome_source = 'self_report') AS told,"
         " SUM(outcome = 'gave_up') AS stuck,"
         " SUM(confusions) AS confusions"
         " FROM session WHERE child_id = ?",

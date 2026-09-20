@@ -25,6 +25,11 @@ MIN_WORD = 3
 SPLIT_PARTS = 4
 # Где разрешено рвать длинный абзац: конец предложения или перевод строки.
 _BREAK = re.compile(r"(?<=[.!?])\s|\n")
+# Чего стоит склейка двух кусков: `\n\n…\n\n` — пять знаков в самом дорогом
+# случае. Считается вместе с самими куском, иначе бюджет — это бюджет текста, а
+# не результата: склейка добавляла к нему по несколько знаков на кусок, и для
+# предела контекста модели (`CHAPTER_TEXT_LIMIT`) он переполнялся всегда.
+GLUE = len("\n\n…\n\n")
 
 
 def paragraphs(text: str) -> list[str]:
@@ -107,10 +112,11 @@ def about(text: str, query: str, *, limit: int) -> str:
     for hits, position in sorted(scored, key=lambda pair: (-pair[0], pair[1])):
         if not hits:
             break
-        if spent + len(pieces[position]) > limit:
+        cost = len(pieces[position]) + (GLUE if picked else 0)
+        if spent + cost > limit:
             continue
         picked.append(position)
-        spent += len(pieces[position])
+        spent += cost
     if not picked:
         return text[:limit]
 
@@ -149,8 +155,9 @@ def spread(text: str, *, limit: int) -> str:
     average = max(sum(len(piece) for piece in pieces) // len(pieces), 1)
     step = max(len(pieces) // max(limit // average, 1), 1)
     for piece in pieces[::step]:
-        if spent + len(piece) > limit:
+        cost = len(piece) + (GLUE if chosen else 0)
+        if spent + cost > limit:
             break
         chosen.append(piece)
-        spent += len(piece)
+        spent += cost
     return "\n\n…\n\n".join(chosen) if chosen else text[:limit]

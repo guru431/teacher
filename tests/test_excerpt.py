@@ -46,7 +46,7 @@ def test_a_chapter_without_blank_lines_is_still_searchable():
     picked = excerpt.about(chapter, "периметр многоугольника", limit=1000)
 
     assert rule in picked
-    assert len(picked) <= 1000 + 10, "бюджет соблюдён (разделители «…» не в счёт)"
+    assert len(picked) <= 1000, "бюджет соблюдён вместе с разделителями"
 
 
 def test_a_test_over_the_whole_chapter_reaches_its_end():
@@ -65,6 +65,29 @@ def test_a_test_over_the_whole_chapter_reaches_its_end():
     assert any(f"Абзац номер {number}." in picked for number in range(25, 40)), (
         "конец главы тоже попал в выборку"
     )
+    assert len(picked) <= 1500, "склейка «…» тоже считается бюджетом"
+
+
+def test_many_small_pieces_do_not_overflow_the_budget():
+    """Бюджет — это предел РЕЗУЛЬТАТА, а не суммы кусков.
+
+    Куски склеиваются через `\\n\\n` и `…`, а в бюджет попадала только их
+    собственная длина: чем больше кусков набралось, тем сильнее итог выходил за
+    предел — а для подсказки этот предел и есть предел контекста модели.
+    """
+    limit = 600
+    rule = "Площадь прямоугольника равна длине, умноженной на ширину номер {}."
+    chapter = "\n\n".join(
+        piece
+        for number in range(12)
+        for piece in (rule.format(number), FILLER)
+    )
+
+    picked = excerpt.about(chapter, "площадь прямоугольника", limit=limit)
+
+    assert "Площадь прямоугольника" in picked
+    assert "…" in picked, "куски шли не подряд — разделитель нужен"
+    assert len(picked) <= limit
 
 
 def test_short_chapters_go_whole():

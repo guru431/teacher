@@ -41,6 +41,11 @@ log = logging.getLogger("teacher.llm")
 GATEWAY_URL = (os.environ.get("LLM_GATEWAY_URL")
                or "http://gateway.example.com:4000/v1").rstrip("/") + "/chat/completions"
 KEY_ENV = "GATEWAY_KEY_TEACHER"
+# Кто считает токены — рядом с адресом, чтобы менялось вместе с ним. Пока
+# модуль ходил в Ollama напрямую, в `llm_usage.provider` писалось «ollama», и
+# после перехода на шлюз учёт врал: облачные токены с ненулевой ценой числились
+# локальным провайдером, и ни отчёт, ни дашборд их не отличали.
+PROVIDER = "gateway"
 # Ответ ограничен: подсказка длиной в страницу — это уже объяснение вместо
 # наводящего вопроса, а ждать её ребёнок не станет.
 MAX_TOKENS = 400
@@ -130,6 +135,12 @@ def ask(
         raise LLMUnavailable(f"для модели {model} не задана цена — вызов отменён")
 
     today = local_today().isoformat()
+    # Предел — потолок с припуском, а не точная граница: расход известен только
+    # после ответа, поэтому одновременные вызовы проходят проверку до того, как
+    # первый из них запишет стоимость. Перебор ограничен числом одновременных
+    # вызовов (в семье это единицы) на цену одного — центы при пределе в доллар.
+    # Резервировать оценку до вызова значило бы завести отдельные строки-брони,
+    # их исправление после ответа и уборку тех, на которые ответ не пришёл.
     if price != (0.0, 0.0) and spent_today(conn, today) >= DAILY_LIMIT_USD:
         raise LLMUnavailable("дневной лимит расхода исчерпан")
 
@@ -246,6 +257,6 @@ def _record(
     conn.execute(
         "INSERT INTO llm_usage (provider, model, tokens_in, tokens_out, cost_estimate,"
         " created_at) VALUES (?, ?, ?, ?, ?, ?)",
-        ("ollama", model, tokens_in, tokens_out, cost, now().isoformat()),
+        (PROVIDER, model, tokens_in, tokens_out, cost, now().isoformat()),
     )
     conn.commit()

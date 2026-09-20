@@ -19,6 +19,7 @@ ISBN (`look_at`).
 """
 
 import html
+import http.client
 import http.cookiejar
 import ipaddress
 import logging
@@ -299,10 +300,12 @@ def from_catalogue(url: str) -> bool:
 
     Страницы книг живут на `11klasov.net`, файлы на `so.11klasov.net`, и оба
     адреса сервис получает от самого каталога, а не от человека. Список хостов
-    поэтому закрыт: `is_public_url` разрешает имя по DNS отдельно от
-    соединения, и между проверкой и запросом остаётся окно, в которое можно
-    подставить внутренний адрес. Имени, которого нет в списке, это окно не
-    поможет — до разрешения дело не дойдёт.
+    поэтому закрыт: осматривать страницы сервис соглашается только у того
+    источника, который сам и опрашивает, — на любой другой он пошёл бы по
+    ссылке, найденной в чужом html.
+
+    Окно между проверкой имени и соединением этот список больше не закрывает —
+    его закрывает `_connect_public`, проверяющий адрес в момент подключения.
     """
     host = (urllib.parse.urlparse(url).hostname or "").casefold()
     return any(host == known or host.endswith(f".{known}") for known in CATALOGUE_HOSTS)
@@ -338,13 +341,29 @@ def _mentions_isbn(page: str, isbn: str) -> bool:
     return wanted in re.sub(r"[^0-9Xx]", "", page).upper()
 
 
+def _public_address(text: str) -> bool:
+    """Адрес смотрит наружу. Приватный, петлевой, link-local, зарезервированный — нет."""
+    address = ipaddress.ip_address(text)
+    return not (
+        address.is_private
+        or address.is_loopback
+        or address.is_link_local
+        or address.is_reserved
+    )
+
+
 def is_public_url(url: str) -> bool:
-    """Ссылка ведёт наружу, а не внутрь дома.
+    """Ссылка ведёт наружу, а не внутрь дома. Ранний отказ, ещё до соединения.
 
     Адрес приходит формой, а запрос по нему делает сервер: на хосте рядом
     живут forward proxy, пускающий всю LAN без пароля, и локальные модели на storage-host.
     Без этой проверки форма «приложить по ссылке» превращается в способ
     сходить по внутреннему адресу чужими руками.
+
+    Сама по себе она НЕ гарантия: разрешённое здесь имя разрешается заново при
+    соединении и может ко второму разу указывать внутрь дома. Гарантию даёт
+    `_connect_public` — там адрес и проверяется, и используется. Здесь остаётся
+    понятный отказ родителю до всякой сети.
     """
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
@@ -353,16 +372,57 @@ def is_public_url(url: str) -> bool:
         infos = socket.getaddrinfo(parsed.hostname, None)
     except (socket.gaierror, UnicodeError):
         return False
-    for info in infos:
-        address = ipaddress.ip_address(info[4][0])
-        if (
-            address.is_private
-            or address.is_loopback
-            or address.is_link_local
-            or address.is_reserved
-        ):
-            return False
-    return True
+    return all(_public_address(info[4][0]) for info in infos)
+
+
+def _connect_public(address, *args, **kwargs) -> socket.socket:
+    """Соединяться ТЕМ адресом, который проверили.
+
+    `is_public_url` разрешает имя и смотрит на полученные адреса, а соединение
+    разрешало имя заново — и между двумя разрешениями владелец публичного имени
+    мог отдать `127.0.0.1` или `частный адрес`: запрос сервера уходил внутрь дома,
+    к forward proxy или к моделям storage-host, пройдя все проверки. Здесь второго разрешения
+    нет вовсе — соединение идёт по адресу-литералу, который только что проверен.
+
+    Это работает и для перехода по редиректу: у нового адреса соединение своё.
+    """
+    host, port = address[0], address[1]
+    failure: OSError | None = None
+    for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM):
+        found = info[4][0]
+        if not _public_address(found):
+            raise Invalid("Ссылка ведёт на адрес внутри дома — такой файл не скачиваем.")
+        try:
+            return socket.create_connection((found, port), *args, **kwargs)
+        except OSError as error:
+            failure = error
+    raise failure or OSError(f"имя {host} не разрешается ни в один адрес")
+
+
+class _PublicHTTPConnection(http.client.HTTPConnection):
+    """Соединение, проверяющее адрес в тот момент, когда по нему идёт запрос."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = _connect_public
+
+
+class _PublicHTTPSConnection(http.client.HTTPSConnection):
+    """То же для TLS. Имя хоста остаётся именем: по нему идут SNI и проверка сертификата."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = _connect_public
+
+
+class _PublicHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, request):
+        return self.do_open(_PublicHTTPConnection, request)
+
+
+class _PublicHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, request):
+        return self.do_open(_PublicHTTPSConnection, request, context=self._context)
 
 
 class PublicOnlyRedirects(urllib.request.HTTPRedirectHandler):
@@ -400,15 +460,26 @@ def check_pdf(head: bytes, content_type: str) -> None:
 
 
 def _opener() -> urllib.request.OpenerDirector:
-    """Свой opener: cookie каталога и проверка адреса на каждом редиректе.
+    """Свой opener: cookie каталога, проверка адреса на каждом переходе и при соединении.
 
     Cookie нужна потому, что кнопка скачивания отдаёт файл только сессии,
-    открывавшей страницу книги. Проверка редиректов — потому, что скачивание
-    идёт по адресу из формы, а рядом с сервисом живут forward proxy и модели storage-host.
+    открывавшей страницу книги. Проверки адреса — потому, что скачивание идёт
+    по адресу из формы или со страницы каталога, а рядом с сервисом живут forward proxy
+    и модели storage-host. Их две, и они разные: редирект проверяется по ссылке, а
+    соединение — по адресу, в который имя разрешилось прямо сейчас.
     """
     opener = urllib.request.build_opener(
         urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
         PublicOnlyRedirects,
+        _PublicHTTPHandler,
+        _PublicHTTPSHandler,
+        # Прокси не берём даже из окружения (по умолчанию `urllib` берёт).
+        # Через прокси проверка адреса не значит ничего: соединение идёт к нему,
+        # а имя разрешает он сам — и если этим прокси окажется соседний forward proxy,
+        # пускающий всю LAN без пароля, то закрытая дверь обойдена одной строкой
+        # в `.env`. Сегодня таких переменных на хосте нет; строка нужна, чтобы
+        # их появление не выключало защиту молча.
+        urllib.request.ProxyHandler({}),
     )
     opener.addheaders = [("User-Agent", AGENT)]
     return opener

@@ -134,8 +134,11 @@ def view_classes(child: sqlite3.Row) -> str:
 
 
 def set_motivation_mode(conn: sqlite3.Connection, child_id: int, mode: str) -> None:
+    # `Invalid`, а не `ValueError`: режим приходит формой, и ошибку ввода
+    # переводит в 400 обработчик `Invalid` в main.py. `ValueError` ни в один
+    # обработчик не входит — родитель получал пятисотку вместо понятного текста.
     if mode not in MOTIVATION_MODES:
-        raise ValueError(f"неизвестный режим мотивации: {mode}")
+        raise Invalid("Неизвестный режим мотивации.")
     conn.execute("UPDATE child SET motivation_mode = ? WHERE id = ?", (mode, child_id))
     conn.commit()
 
