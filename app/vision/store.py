@@ -16,6 +16,7 @@
 import json
 import logging
 import mimetypes
+import os
 import shutil
 import sqlite3
 import urllib.error
@@ -27,11 +28,15 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from app.errors import Invalid
-from app.llm import LLMUnavailable, ask
+from app.llm import KEY_ENV, LLMUnavailable, ask
 
 log = logging.getLogger("teacher.vision")
 
-WHISPER_URL = "http://gateway.example.com:8000/v1/audio/transcriptions"
+# Сквозной маршрут шлюза в слот asr пульта gpu-ctl: распознаёт тот же Whisper на
+# storage-host, запись из домашней сети не уходит. До 2026-09-29 здесь стоял прямой
+# адрес службы — он работал без авторизации и обходил пульт и учёт незаметно.
+# Право на маршрут выдано ключу teacher (the gateway access policy).
+WHISPER_URL = "http://gateway.example.com:4000/speech/transcriptions"
 WHISPER_TIMEOUT = 180
 # Сервис на storage-host — OpenAI-совместимый: имя модели обязательно.
 WHISPER_MODEL = "whisper-1"
@@ -234,7 +239,10 @@ def transcribe(path: Path, *, timeout: float | None = None) -> str:
     request = urllib.request.Request(
         WHISPER_URL,
         data=body,
-        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        headers={
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "Authorization": f"Bearer {os.environ.get(KEY_ENV, '').strip()}",
+        },
     )
     waiting = WHISPER_TIMEOUT if timeout is None else min(WHISPER_TIMEOUT, timeout)
     try:

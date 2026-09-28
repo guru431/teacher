@@ -293,6 +293,41 @@ def test_voice_request_carries_the_required_model_field(monkeypatch, tmp_path):
     assert b'name="language"' in sent["body"]
 
 
+def test_voice_goes_through_gateway_with_teacher_key(monkeypatch, tmp_path):
+    """Запись идёт сквозным маршрутом шлюза, а не в слот asr напрямую.
+
+    Служба на storage-host авторизации не требует, поэтому прямой адрес работал и
+    обходил пульт и учёт незаметно — нашёл его только аудит потребителей LLM
+    (2026-09-28). Распознаёт по-прежнему storage-host, запись дом не покидает.
+    """
+    from app.vision import store
+
+    sent = {}
+
+    class FakeResponse:
+        def read(self):
+            return b'{"text": "ok"}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(request, timeout=None):
+        sent["request"] = request
+        return FakeResponse()
+
+    monkeypatch.setenv("GATEWAY_KEY_TEACHER", "gw-test")
+    monkeypatch.setattr(store.urllib.request, "urlopen", fake_urlopen)
+    recording = tmp_path / "note.wav"
+    recording.write_bytes(b"RIFF0000WAVE")
+
+    assert store.transcribe(recording) == "ok"
+    assert sent["request"].full_url == "http://gateway.example.com:4000/speech/transcriptions"
+    assert sent["request"].get_header("Authorization") == "Bearer gw-test"
+
+
 def test_several_attachments_of_different_kinds_make_one_task(
     client, child_login, seen_photo, monkeypatch, tmp_path
 ):
