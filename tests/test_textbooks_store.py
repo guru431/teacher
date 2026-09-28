@@ -736,6 +736,63 @@ def test_continued_book_takes_its_pages_along(conn, subject_id, tmp_path):
     assert page_text_for(conn, twin, "с. 14") == "параграф про реки"
 
 
+def test_continued_book_drops_the_outline_of_the_old_file_too(conn, subject_id, tmp_path):
+    """Копия получала все главы с `from_file = 0` — как набранные руками.
+
+    И замена файла у продолженной книги оставляла главы прежнего издания: ровно
+    тот отказ, который `from_file` устраняет у исходной записи.
+    """
+    from app.textbooks.store import attach_file, continue_book
+
+    child = conn.execute("SELECT child_id FROM subject WHERE id = ?", (subject_id,)).fetchone()
+    next_year = add_subject(conn, child["child_id"], "География", year=2027)
+    book, _ = _attached(conn, subject_id, tmp_path, title="География 5—6")
+    add_chapter(conn, book, "Реки", number="2")
+    from_file = add_chapter(conn, book, "Заголовок старой вёрстки", number="7")
+    conn.execute("UPDATE chapter SET from_file = 1 WHERE id = ?", (from_file,))
+    conn.commit()
+
+    twin = continue_book(conn, book, next_year)
+    replacement = tmp_path / "другое-издание.pdf"
+    replacement.write_bytes(PDF_BYTES)
+    attach_file(conn, twin, replacement, tmp_path / "files", NOW)
+
+    left = [row["title"] for row in conn.execute(
+        "SELECT title FROM chapter WHERE textbook_id = ?", (twin,)
+    )]
+    assert left == ["Реки"]
+
+
+def test_a_hung_share_does_not_hang_the_upload(conn, subject_id, tmp_path, monkeypatch):
+    """Копия PDF на шару шла без дедлайна, хотя CIFS умеет висеть бесконечно.
+
+    Не успели — файл не приложен, прежний на месте, а недописанная копия стоит
+    в очереди на стирание: поток может закончить её и позже.
+    """
+    import threading
+
+    from app.textbooks import store as books
+
+    book, kept = _attached(conn, subject_id, tmp_path)
+    release = threading.Event()
+    monkeypatch.setattr(books.shutil, "copyfile", lambda source, target: release.wait(5))
+    monkeypatch.setattr(books, "COPY_DEADLINE_BASE", 0.05)
+
+    replacement = tmp_path / "новое.pdf"
+    replacement.write_bytes(PDF_BYTES)
+    try:
+        with pytest.raises(Invalid, match="не ответил"):
+            books.attach_file(conn, book, replacement, tmp_path / "files", NOW)
+    finally:
+        release.set()
+
+    assert conn.execute(
+        "SELECT file_path FROM textbook WHERE id = ?", (book,)
+    ).fetchone()["file_path"] == str(kept)
+    queued = [row["path"] for row in conn.execute("SELECT path FROM pending_file_delete")]
+    assert len(queued) == 1 and queued[0] != str(kept)
+
+
 def test_a_two_page_text_pdf_is_not_called_a_scan():
     """Порог требовал трёх заполненных страниц от документа любой длины.
 

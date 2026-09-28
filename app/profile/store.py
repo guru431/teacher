@@ -139,8 +139,12 @@ def set_motivation_mode(conn: sqlite3.Connection, child_id: int, mode: str) -> N
     # обработчик не входит — родитель получал пятисотку вместо понятного текста.
     if mode not in MOTIVATION_MODES:
         raise Invalid("Неизвестный режим мотивации.")
-    conn.execute("UPDATE child SET motivation_mode = ? WHERE id = ?", (mode, child_id))
+    updated = conn.execute(
+        "UPDATE child SET motivation_mode = ? WHERE id = ?", (mode, child_id)
+    )
     conn.commit()
+    if updated.rowcount != 1:
+        raise NotFound("Такого ученика нет.")
 
 
 def add_teacher(

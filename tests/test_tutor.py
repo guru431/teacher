@@ -412,6 +412,8 @@ def test_practice_attempts_run_out(lesson, monkeypatch):
         ("Здесь подлежащее — главное слово", "подлежащее", True),
         ("Ищи главное слово в предложении", "подлежащее", False),
         ("Ответ: 42", None, True),
+        # Типографский минус (U+2212) — так пишут модели и учебники.
+        ("Ответ: −5", None, True),
         ("А что если посчитать по частям?", None, False),
     ],
 )
@@ -855,6 +857,30 @@ def test_a_silent_model_does_not_advance_the_ladder(lesson, monkeypatch):
     assert turn.stage == 1, "ступень та же, что была"
     assert conn.execute(
         "SELECT stage FROM session WHERE id = ?", (session,)
+    ).fetchone()[0] == 1
+
+
+# --- находки авто-ревью 2026-09-26 ------------------------------------------
+
+
+def test_the_childs_note_keeps_the_stage_it_was_written_on(lesson, monkeypatch):
+    """Реплика ребёнка писалась со СЛЕДУЮЩЕЙ ступенью ещё до вызова модели.
+
+    Модель молчит — разбор остаётся на прежней ступени, а реплика в истории
+    числилась на следующей, где разбор так и не побывал.
+    """
+    conn, session = lesson["conn"], lesson["session"]
+
+    def broken(*args, **kwargs):
+        raise LLMUnavailable("помощник сейчас не отвечает")
+
+    monkeypatch.setattr("app.tutor.store.ask", broken)
+
+    hint(conn, session, 1, NOW, child_note="Не понял, что делить", advance=True)
+
+    assert conn.execute(
+        "SELECT stage FROM message WHERE session_id = ? AND content = ?",
+        (session, "Не понял, что делить"),
     ).fetchone()[0] == 1
 
 

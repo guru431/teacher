@@ -463,6 +463,27 @@ def test_a_period_can_be_copied_into_the_next_one(school):
     assert len(list_slots(conn, school["period_id"])) == 2, "старый период не тронут"
 
 
+def test_copying_a_grid_with_a_subject_missing_this_year_is_refused(school):
+    """Не нашлось предмета текущего года — слот молча ссылался на прошлогодний.
+
+    Новая четверть начинала жить на записях прошлого года, которых нет ни в
+    одном рабочем списке, и заметить это было нечем. Отказ называет предмет и
+    ничего не заводит: половина сетки хуже, чем понятная причина.
+    """
+    from app.profile.store import add_subject
+    from app.schedule.store import copy_period, list_periods
+
+    conn, child = school["conn"], school["child_id"]
+    last_year = add_subject(conn, child, "Природоведение", 2025)
+    add_slot(conn, school["period_id"], 1, 1, school["math"])
+    add_slot(conn, school["period_id"], 2, 1, last_year)
+
+    with pytest.raises(Conflict, match="Природоведение"):
+        copy_period(conn, school["period_id"], "Октябрь", "2026-10-01", "2026-10-31")
+
+    assert len(list_periods(conn, child)) == 1, "период не заведён"
+
+
 # --- занятость места назначения (аудит 2026-09-16) --------------------------
 
 

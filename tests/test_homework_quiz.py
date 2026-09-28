@@ -435,3 +435,41 @@ def test_editing_the_statement_detaches_the_old_discussion(school):
     ).fetchone()["task_id"] is None
     # Старый разбор не удалён: он остаётся в истории со своим условием.
     assert conn.execute("SELECT text FROM task WHERE id = ?", (task,)).fetchone()["text"] == "2+2"
+
+
+def test_two_requests_to_discuss_a_quiz_item_share_one_task(school, monkeypatch):
+    """Два одновременных «Разобрать» заводили две задачи на один вопрос.
+
+    Оба запроса видели пустую ссылку, оба звали `add_task`, и второй `UPDATE`
+    затирал первый: в базе оставалась задача, на которую не ссылалось ничего.
+    Гонка воспроизводится так: пока первый запрос заводит задачу, второй
+    успевает завести свою и записать ссылку.
+    """
+    import app.tutor.store as tutor_store
+    from app.tutor.homework import task_for_quiz_item
+
+    conn, subject = school["conn"], school["subject"]
+    _with_chapter(conn, subject, "Дроби", "Про дроби.")
+    monkeypatch.setattr(
+        "app.tutor.homework.ask",
+        lambda *a, **k: Reply('[{"statement": "2+2", "answer": "4"}]', "m", 1, 1, 0.0),
+    )
+    [item] = quiz_items(conn, make_quiz(conn, 1, subject, NOW))
+
+    original = tutor_store.add_task
+    rival = {}
+
+    def racing_add_task(*args, **kwargs):
+        if not rival:
+            rival["task"] = original(*args, **kwargs)
+            conn.execute(
+                "UPDATE quiz_item SET discussion_task_id = ? WHERE id = ?",
+                (rival["task"], item["id"]),
+            )
+            conn.commit()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(tutor_store, "add_task", racing_add_task)
+
+    assert task_for_quiz_item(conn, item["id"], 1, NOW) == rival["task"]
+    assert conn.execute("SELECT COUNT(*) FROM task").fetchone()[0] == 1

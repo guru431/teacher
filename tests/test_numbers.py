@@ -139,3 +139,19 @@ def test_guard_sees_the_same_records_as_the_check(reply, answer, leaks):
     верным ответом, — то есть готовое решение.
     """
     assert share_a_number(reply, answer) is leaks
+
+
+def test_typographic_minus_is_a_minus():
+    """«−5» со знаком U+2212 читался как 5: регулярки знали только дефис.
+
+    Этот знак ставят учебники, распознанный текст и сами модели — и страж
+    пропускал «Получается −5» при эталоне «-5», а сверка засчитывала «5».
+    """
+    assert same_answer("−5", "-5") is True
+    assert same_answer("−5", "5") is False
+    assert share_a_number("Получается −5", "-5") is True
+
+
+def test_zero_denominator_does_not_swallow_the_numerator():
+    """«5/0» не дробь, но и не пустое место: числитель пропадал вместе с ней."""
+    assert share_a_number("Подели 5/0 — так нельзя", "5") is True

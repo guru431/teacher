@@ -67,3 +67,11 @@ def test_set_motivation_mode_rejects_unknown_value(conn):
 
     with pytest.raises(Invalid):
         set_motivation_mode(conn, child_id, "arcade")
+
+
+def test_set_motivation_mode_for_a_missing_child_is_not_found(conn):
+    """Соседние сеттеры отвечают 404, а этот молча «успевал» на пустом месте."""
+    from app.errors import NotFound
+
+    with pytest.raises(NotFound):
+        set_motivation_mode(conn, 999, "calm")

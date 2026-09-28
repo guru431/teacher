@@ -118,6 +118,26 @@ def test_wrong_file_type_is_a_readable_error(client, child_login, seen_photo):
     assert "не подходит" in answer.text
 
 
+def test_heic_photo_is_refused_before_the_model(client, child_login, seen_photo, monkeypatch):
+    """HEIC принимался, а модель его не читает: он уходил как `image/jpeg`.
+
+    Ребёнок получал «на фотографии не видно текста» на исправном снимке,
+    который сервис сам же принял. Честнее отказать сразу и сказать, что делать.
+    """
+    def must_not_be_called(*args, **kwargs):
+        raise AssertionError("HEIC не должен доходить до модели")
+
+    monkeypatch.setattr("app.vision.store.ask", must_not_be_called)
+    child_login()
+
+    answer = client.post(
+        "/child/1/ask", files={"files": ("IMG_0001.HEIC", b"\x00\x00\x00\x18ftypheic", "image/heic")}
+    )
+
+    assert answer.status_code == 400
+    assert "HEIC" in answer.text
+
+
 def test_upload_name_from_the_browser_cannot_escape_the_folder(settings_env):
     """Имя файла приходит от браузера — путь строится не из него."""
     saved = store_upload(JPEG, "../../../etc/passwd.jpg", settings_env / "files", kind="image")

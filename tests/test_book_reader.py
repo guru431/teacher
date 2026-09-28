@@ -30,6 +30,44 @@ def book_with_file(client, conn_factory, settings_env):
     return book
 
 
+def test_a_fresh_upload_is_parsed_from_the_local_copy(
+    client, parent_login, conn_factory, settings_env, monkeypatch
+):
+    """Разбор сразу после загрузки читал PDF заново с шары, без дедлайна.
+
+    Файл в этот момент ещё лежит на локальном диске, а недоступная CIFS висит
+    бесконечно — и это запросный путь родителя.
+    """
+    from pathlib import Path
+
+    from app.profile.store import add_subject
+    from app.textbooks import pdf as pdf_module
+    from app.textbooks.store import add_textbook
+
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Математика", year=2026)
+        book = add_textbook(conn, subject, "Математика 5 класс")
+    read_from = []
+
+    def pages(path):
+        read_from.append(Path(path))
+        return ["Глава 1. Дроби\n" + "текст главы " * 40]
+
+    monkeypatch.setattr(pdf_module, "read_pages", pages)
+    parent_login()
+
+    answer = client.post(
+        f"/parent/textbooks/{book}/file",
+        files={"file": ("book.pdf", PDF, "application/pdf")},
+        follow_redirects=False,
+    )
+
+    assert answer.status_code == 303
+    share = settings_env / "files"
+    assert read_from
+    assert all(share not in path.parents for path in read_from), read_from
+
+
 def test_child_opens_own_book(client, child_login, book_with_file):
     child_login()
 

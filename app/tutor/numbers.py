@@ -190,32 +190,39 @@ def _attributes(source: str, position: int) -> tuple[str | None, str | None]:
 def readings(text: str) -> list[Reading]:
     """Числа текста по порядку, вместе с точностью, единицей и обозначением."""
     found: list[Reading] = []
-    rest = text or ""
+    # Типографский минус (U+2212) ставят учебники, распознанный текст и сами
+    # модели; регулярки знают только дефис, и «−5» читалось как 5. Замена
+    # один знак на один — позиции в строке не сдвигаются.
+    rest = (text or "").replace("−", "-")
     consumed = 0
 
     while consumed < len(rest):
         fraction = _FRACTION.search(rest, consumed)
         number = _NUMBER.search(rest, consumed)
-        if fraction is not None and (number is None or fraction.start() <= number.start()):
-            above, below = _as_float(fraction[1]), _as_float(fraction[2])
-            if below:
-                value = above / below
-                if value > 0 and _negated_before(rest, fraction.start()):
-                    value = -value
-                # Дробь точна, когда делится нацело либо конечной дробью:
-                # «4/2» — это 2, а «2/3» записать конечной дробью нельзя.
-                exact = abs(round(value, 6) - value) < _EXACT
-                unit, noun = _attributes(rest, fraction.end())
-                found.append(
-                    Reading(
-                        values=frozenset({value}),
-                        digits=6 if exact else 4,
-                        exact=exact,
-                        unit=unit,
-                        label=_label_before(rest, fraction.start()),
-                        noun=noun,
-                    )
+        # «5/0» — не дробь, но и не пустое место: такая запись читается как два
+        # отдельных числа. Прежде она проглатывалась целиком вместе с числителем.
+        if (
+            fraction is not None
+            and _as_float(fraction[2])
+            and (number is None or fraction.start() <= number.start())
+        ):
+            value = _as_float(fraction[1]) / _as_float(fraction[2])
+            if value > 0 and _negated_before(rest, fraction.start()):
+                value = -value
+            # Дробь точна, когда делится нацело либо конечной дробью:
+            # «4/2» — это 2, а «2/3» записать конечной дробью нельзя.
+            exact = abs(round(value, 6) - value) < _EXACT
+            unit, noun = _attributes(rest, fraction.end())
+            found.append(
+                Reading(
+                    values=frozenset({value}),
+                    digits=6 if exact else 4,
+                    exact=exact,
+                    unit=unit,
+                    label=_label_before(rest, fraction.start()),
+                    noun=noun,
                 )
+            )
             consumed = fraction.end()
             continue
         if number is None:
