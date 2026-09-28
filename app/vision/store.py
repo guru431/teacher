@@ -39,7 +39,12 @@ WHISPER_MODEL = "whisper-1"
 # видео, случайно выбранное вместо фотографии.
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_AUDIO_BYTES = 25 * 1024 * 1024
-IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".heic", ".webp"}
+# HEIC здесь нет: модель его не читает, и снимок уходил к ней под видом JPEG —
+# ребёнок получал «текста не видно» на исправной фотографии. Браузер с
+# `accept="image/*"` (кнопка 📷) сам присылает JPEG; HEIC приходит готовым
+# файлом через скрепку, и ему нужен понятный отказ, а не «файл не подходит».
+IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
+UNREADABLE_PHOTO_SUFFIXES = {".heic", ".heif"}
 AUDIO_SUFFIXES = {".ogg", ".oga", ".mp3", ".m4a", ".wav", ".webm", ".mp4", ".aac"}
 DOCUMENT_SUFFIXES = {".pdf", ".txt", ".md", ".csv"}
 # Столько текста берётся из документа: условие задачи — это абзац, а не
@@ -261,6 +266,12 @@ def kind_of(filename: str) -> str:
         return "audio"
     if suffix in DOCUMENT_SUFFIXES:
         return "document"
+    if suffix in UNREADABLE_PHOTO_SUFFIXES:
+        raise Invalid(
+            f"Снимок «{filename}» в формате HEIC помощник прочитать не может."
+            " Пришлите его как JPEG или PNG — или сфотографируйте задачу кнопкой 📷:"
+            " она сохраняет снимок в JPEG."
+        )
     raise Invalid(
         f"Файл «{filename}» не подходит. Можно фотографию, запись голоса,"
         " PDF или текстовый файл."

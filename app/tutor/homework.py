@@ -351,11 +351,20 @@ def task_for_quiz_item(
         chapter_id=item["chapter_id"],
         answer=item["answer"],
     )
-    conn.execute(
-        "UPDATE quiz_item SET discussion_task_id = ? WHERE id = ?", (task_id, item_id)
+    with conn:
+        linked = conn.execute(
+            "UPDATE quiz_item SET discussion_task_id = ?"
+            " WHERE id = ? AND discussion_task_id IS NULL",
+            (task_id, item_id),
+        )
+        if linked.rowcount == 1:
+            return task_id
+        conn.execute("DELETE FROM task WHERE id = ?", (task_id,))
+    return int(
+        conn.execute(
+            "SELECT discussion_task_id FROM quiz_item WHERE id = ?", (item_id,)
+        ).fetchone()["discussion_task_id"]
     )
-    conn.commit()
-    return task_id
 
 
 def list_quizzes(

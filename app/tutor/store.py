@@ -544,7 +544,10 @@ def hint(
         child_note = clean_multiline_text(
             child_note, field="Сообщение", max_length=NOTE_TO_HELPER_MAX
         )
-        _remember(conn, session_id, "child", child_note, moment, stage=stage)
+        # Ступень реплики — та, на которой ребёнок её написал, а не та, куда
+        # разбор только собирается: модель может промолчать, и тогда ступень
+        # останется прежней, а реплика числилась бы там, где разбор не был.
+        _remember(conn, session_id, "child", child_note, moment, stage=session["stage"])
 
     chapter_text = None
     if session["chapter_id"]:

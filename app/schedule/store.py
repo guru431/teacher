@@ -223,6 +223,10 @@ def copy_period(
     Предметы сопоставляются по названию с предметами текущего учебного года:
     после перехода на новый год прошлогодняя «Математика» — это другая строка,
     и сетка, скопированная как есть, ссылалась бы на неё.
+
+    Не нашлось предмета — копия не делается вовсе, а отказ называет, каких.
+    Прежде такой слот молча сохранял ссылку на прошлогоднюю запись: новая
+    четверть жила на предмете, которого нет ни в одном рабочем списке.
     """
     source = conn.execute(
         "SELECT * FROM schedule_period WHERE id = ?", (period_id,)
@@ -231,17 +235,24 @@ def copy_period(
         raise NotFound("Такого периода нет.")
 
     child_id = source["child_id"]
-    fresh = add_period(
-        conn, child_id, name, date_from, date_to, parity_anchor_date, source["kind"]
-    )
     from app.profile.store import list_subjects
 
     current = {row["name"]: row["id"] for row in list_subjects(conn, child_id)}
+    slots = list_slots(conn, period_id)
+    missing = sorted({slot["subject_name"] for slot in slots} - current.keys())
+    if missing:
+        raise Conflict(
+            "В текущем учебном году у ученика нет предметов: "
+            + ", ".join(missing)
+            + ". Заведите их в настройках ученика и скопируйте сетку снова —"
+            " иначе новая четверть ссылалась бы на прошлогодние записи."
+        )
+
+    fresh = add_period(
+        conn, child_id, name, date_from, date_to, parity_anchor_date, source["kind"]
+    )
     with conn:
-        for slot in list_slots(conn, period_id):
-            subject_name = conn.execute(
-                "SELECT name FROM subject WHERE id = ?", (slot["subject_id"],)
-            ).fetchone()["name"]
+        for slot in slots:
             conn.execute(
                 "INSERT INTO schedule_slot (period_id, weekday, lesson_no, subject_id,"
                 " teacher_id, time_from, time_to, week_parity, room, note)"
@@ -250,7 +261,7 @@ def copy_period(
                     fresh,
                     slot["weekday"],
                     slot["lesson_no"],
-                    current.get(subject_name, slot["subject_id"]),
+                    current[slot["subject_name"]],
                     slot["teacher_id"],
                     slot["time_from"],
                     slot["time_to"],

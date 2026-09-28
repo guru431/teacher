@@ -272,7 +272,7 @@ def test_page_count_is_known_from_the_moment_the_file_is_attached(conn, subject_
 
     # Неудачный разбор число страниц не отменяет: файл-то на месте.
     with pytest.raises(Invalid):
-        parse_file(conn, book, NOW)
+        parse_file(conn, book, NOW, source=source)
 
     assert conn.execute(
         "SELECT page_count FROM textbook WHERE id = ?", (book,)
@@ -692,11 +692,11 @@ def test_an_ordinary_pdf_also_gets_its_pages(conn, subject_id, tmp_path, monkeyp
     from app.textbooks.store import parse_file
     from app.tutor.store import page_text_for
 
-    book, _ = _attached(conn, subject_id, tmp_path)
+    book, attached = _attached(conn, subject_id, tmp_path)
     pages = ["обложка", "титул"] + [f"страница {number}" * 20 for number in range(3, 20)]
     monkeypatch.setattr(pdf_module, "read_pages", lambda path: pages)
 
-    parse_file(conn, book, NOW)
+    parse_file(conn, book, NOW, source=attached)
 
     assert page_text_for(conn, book, "с. 14") == pages[13]
 
@@ -707,10 +707,10 @@ def test_the_printed_page_number_is_not_the_pdf_leaf(conn, subject_id, tmp_path,
     from app.textbooks.store import parse_file, set_page_offset
     from app.tutor.store import page_text_for
 
-    book, _ = _attached(conn, subject_id, tmp_path)
+    book, attached = _attached(conn, subject_id, tmp_path)
     pages = [f"лист {number}" * 20 for number in range(1, 20)]
     monkeypatch.setattr(pdf_module, "read_pages", lambda path: pages)
-    parse_file(conn, book, NOW)
+    parse_file(conn, book, NOW, source=attached)
 
     set_page_offset(conn, book, 2)
 
@@ -812,9 +812,9 @@ def test_a_failed_parse_records_why(conn, subject_id, tmp_path):
     """Один статус `failed` ставился четырём разным бедам, а экран звал их сканом."""
     from app.textbooks.store import PARSE_ERRORS, parse_file
 
-    book, _ = _attached(conn, subject_id, tmp_path)
+    book, attached = _attached(conn, subject_id, tmp_path)
     with pytest.raises(Invalid):
-        parse_file(conn, book, NOW)
+        parse_file(conn, book, NOW, source=attached)
 
     state = conn.execute(
         "SELECT parse_status, parse_error FROM textbook WHERE id = ?", (book,)

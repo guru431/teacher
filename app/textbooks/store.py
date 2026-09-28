@@ -345,6 +345,13 @@ def import_outline(
     return added
 
 
+# Копия PDF на шару ждётся не дольше этого срока. Здоровая CIFS пишет ~95 МБ/с
+# (замер 2026-08-03), и учебник в двести мегабайт ложится за пару секунд;
+# 10 МБ/с в расчёте — десятикратный запас, постоянная часть — на открытие файла.
+COPY_DEADLINE_BASE = 10.0
+COPY_BYTES_PER_SECOND = 10 * 1024 * 1024
+
+
 def attach_file(
     conn: sqlite3.Connection,
     textbook_id: int,
@@ -376,7 +383,13 @@ def attach_file(
     PDF — ровно наоборот, это его вёрстка. Различает их `chapter.from_file`;
     прежде их не различал никто, и утверждение «верны для любого издания»
     относилось и к тем, и к другим. Подробности — в `_forget_derived_text`.
+
+    Копия на шару идёт через `with_deadline`: недоступная CIFS висит
+    бесконечно, а это запросный путь родителя. Дедлайн прекращает ожидание, но
+    не поток, поэтому недописанная копия сразу уходит в очередь стирания — как
+    у `keep_original`. Книга при этом остаётся с прежним файлом.
     """
+    from app.health import with_deadline
     from app.textbooks.pdf import NotAPdf, verify_pdf
 
     book = conn.execute(
@@ -394,10 +407,23 @@ def attach_file(
         raise Invalid(f"Этот файл приложить нельзя: {error}.") from None
 
     target_dir = files_root / "textbooks"
-    target_dir.mkdir(parents=True, exist_ok=True)
     stamp = moment.strftime("%Y%m%d-%H%M%S")
     target = target_dir / f"{textbook_id}-{stamp}-{uuid4().hex[:8]}.pdf"
-    shutil.copyfile(source, target)
+
+    def copy() -> Path:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+        return target
+
+    deadline = COPY_DEADLINE_BASE + source.stat().st_size / COPY_BYTES_PER_SECOND
+    if with_deadline(f"attach-{target.name}", copy, None, timeout=deadline) is None:
+        with conn:
+            _remember_to_erase(conn, [str(target)], moment)
+        erase_pending(conn, moment)
+        raise Invalid(
+            "Файл не удалось положить в хранилище: шара недоступна или не ответила"
+            " вовремя. Прежний файл книги на месте — попробуйте позже."
+        )
 
     # Число страниц известно уже здесь — `verify_pdf` его посчитал. Прежде оно
     # записывалось только удавшимся разбором, и у скана, который разобрать
@@ -463,13 +489,20 @@ def _forget_derived_text(conn: sqlite3.Connection, textbook_id: int) -> None:
     )
 
 
-def parse_file(conn: sqlite3.Connection, textbook_id: int, moment: datetime) -> int:
+def parse_file(
+    conn: sqlite3.Connection, textbook_id: int, moment: datetime, *, source: Path
+) -> int:
     """Разобрать приложенный PDF на главы с текстом. Возвращает число глав.
 
     Статус разбора хранится в `textbook.parse_status`, чтобы родитель на экране
     видел разницу между «файла нет», «разбираем», «готово» и «не вышло»: скан
     без текстового слоя выглядит для загрузки точно так же, как обычный PDF, и
     без явного статуса выглядел бы как молча пустой учебник.
+
+    `source` — локальная копия того же файла, которую только что приложил
+    `attach_file`. Прежде разбор читал PDF заново с шары, и без дедлайна:
+    двести мегабайт по CIFS, которая при недоступности висит бесконечно, — в
+    запросном пути родителя, хотя тот же файл ещё лежал на локальном диске.
     """
     from app.textbooks.pdf import NoTextLayer, read_pages, split_into_chapters
 
@@ -482,7 +515,7 @@ def parse_file(conn: sqlite3.Connection, textbook_id: int, moment: datetime) -> 
         raise Invalid("К учебнику не приложен файл.")
 
     try:
-        pages = read_pages(Path(book["file_path"]))
+        pages = read_pages(source)
         pieces = split_into_chapters(pages)
     except NoTextLayer:
         _mark_failed(conn, textbook_id, "scan")
@@ -641,9 +674,13 @@ def continue_book(
         ).lastrowid
         # Главы с текстом переезжают вместе с книгой — ради них всё и делается.
         # Отметка текущей главы не копируется: новый год начинается с другой.
+        # `from_file` — копируется: без него все главы копии считались
+        # набранными руками, и замена файла у неё оставляла оглавление прежнего
+        # издания (см. `_forget_derived_text`).
         conn.execute(
-            "INSERT INTO chapter (textbook_id, number, title, text, page_from, page_to)"
-            " SELECT ?, number, title, text, page_from, page_to FROM chapter"
+            "INSERT INTO chapter (textbook_id, number, title, text, page_from, page_to,"
+            " from_file)"
+            " SELECT ?, number, title, text, page_from, page_to, from_file FROM chapter"
             " WHERE textbook_id = ? ORDER BY id",
             (fresh, textbook_id),
         )

@@ -959,7 +959,7 @@ def upload_textbook_file(
     try:
         moment = now()
         attach_file(conn, textbook_id, staged_path, settings.files_root, moment)
-        parse_file(conn, textbook_id, moment)
+        parse_file(conn, textbook_id, moment, source=staged_path)
     finally:
         staged_path.unlink(missing_ok=True)
     return _back_to_child(child_id)

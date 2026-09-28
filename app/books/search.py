@@ -590,7 +590,7 @@ def attach_from_url(
         fetch_pdf_to(url, staged_path, page_url=page_url)
         attach_file(conn, textbook_id, staged_path, files_root, moment)
         try:
-            parse_file(conn, textbook_id, moment)
+            parse_file(conn, textbook_id, moment, source=staged_path)
         except Invalid:
             # Скан: `parse_file` уже записал `parse_status = 'failed'`.
             log.info("книга %s приложена без текстового слоя", textbook_id)

@@ -40,12 +40,19 @@ _probes_lock = threading.Lock()
 _probes_in_flight: dict[str, threading.Thread] = {}
 
 
-def with_deadline(name: str, work: Callable[[], T], fallback: T) -> T:
-    """Выполнить пробу в отдельном потоке и не ждать её дольше SHARE_TIMEOUT.
+def with_deadline(
+    name: str, work: Callable[[], T], fallback: T, *, timeout: float | None = None
+) -> T:
+    """Выполнить пробу в отдельном потоке и не ждать её дольше `timeout`.
 
     Поток, повисший в ядре на CIFS, не убить — поэтому пока прежняя проба с тем
     же именем жива, новая не запускается: `/ready` опрашивают регулярно, и
     каждый опрос добавлял бы ещё один вечный поток.
+
+    Без `timeout` — `SHARE_TIMEOUT`, прочитанный в момент вызова, а не
+    значением по умолчанию: то связалось бы при импорте. Двух секунд хватает
+    пробе, но не копии учебника в двести мегабайт: там срок считается от
+    размера (`app.textbooks.store.attach_file`).
     """
     answer = [fallback]
 
@@ -67,7 +74,7 @@ def with_deadline(name: str, work: Callable[[], T], fallback: T) -> T:
         _probes_in_flight[name] = thread
 
     thread.start()
-    thread.join(SHARE_TIMEOUT)
+    thread.join(SHARE_TIMEOUT if timeout is None else timeout)
     return fallback if thread.is_alive() else answer[0]
 
 
