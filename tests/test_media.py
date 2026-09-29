@@ -5,6 +5,7 @@
 соблюдается, родитель может выгрузить и удалить.
 """
 
+import json
 import sqlite3
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -326,6 +327,53 @@ def test_voice_goes_through_gateway_with_teacher_key(monkeypatch, tmp_path):
     assert store.transcribe(recording) == "ok"
     assert sent["request"].full_url == "http://gateway.example.com:4000/speech/transcriptions"
     assert sent["request"].get_header("Authorization") == "Bearer gw-test"
+
+
+def test_photo_is_read_by_the_local_role_of_the_gateway(conn_factory, monkeypatch, tmp_path):
+    """Снимок задачи читает `local-vision`, а не облачный `vision`.
+
+    С 2026-09-18 по 2026-09-29 фото уходили в `vision`, за которым на шлюзе
+    стоит Gemini, — при обещании «снимок не покидает дом» и без согласия
+    родителя и обрезки из docs/data-lifecycle.md. Имя роли шлюза проверяется в
+    самом запросе: карта ролей в app/llm.py его не гарантирует, пока фото
+    зовёт не ту роль экрана.
+
+    Потолок ответа выше общего: локальная модель тратит его и на размышления,
+    и при 400 токенах условие из шести строк обрывалось на середине (замер на
+    живом шлюзе 2026-09-29: ~700 токенов на такую задачу).
+    """
+    from app import llm
+    from app.vision import store
+
+    sent = {}
+
+    class FakeResponse:
+        def read(self):
+            return json.dumps({
+                "choices": [{"message": {"content": "В корзине 38 яблок."}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 10},
+            }).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(request, timeout=None):
+        sent["payload"] = json.loads(request.data)
+        return FakeResponse()
+
+    monkeypatch.setenv(llm.KEY_ENV, "gw-test")
+    monkeypatch.setattr(llm.urllib.request, "urlopen", fake_urlopen)
+    photo = tmp_path / "task.jpg"
+    photo.write_bytes(JPEG)
+
+    with conn_factory() as conn:
+        assert store.read_task_from_photo(conn, photo) == "В корзине 38 яблок."
+
+    assert sent["payload"]["model"] == "local-vision"
+    assert sent["payload"]["max_tokens"] > llm.MAX_TOKENS
 
 
 def test_several_attachments_of_different_kinds_make_one_task(

@@ -31,7 +31,9 @@ BY_ROLE = {
     "solver": "hints",
     "practice": "hints",
     "quiz": "hints",
-    "vision": "photo",
+    # Только фото задачи: сканы учебника (`vision`) идут другой моделью, и их
+    # отказ говорил бы о фотографиях неправду.
+    "photo": "photo",
 }
 
 
