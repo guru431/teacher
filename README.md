@@ -31,8 +31,9 @@ python -m app.accounts --add-parent <логин>
 
 ## Устройство
 
-FastAPI на unix-сокете за Apache, SQLite без ORM, Jinja2 без сборки фронтенда. Подробности,
-грабли и правила — [CLAUDE.md](CLAUDE.md); установка на сервер — [deploy/install.md](deploy/install.md).
+FastAPI на unix-сокете за Apache, SQLite без ORM, Jinja2 без сборки фронтенда. Правила и
+грабли — [CLAUDE.md](CLAUDE.md), почему устроено так — [docs/architecture.md](docs/architecture.md);
+установка на сервер — [deploy/install.md](deploy/install.md).
 
 Что уже работает и чего ещё нет — [TZ.md](TZ.md), это единственный перечень состояний.
 Спецификации и планы в [docs/superpowers/](docs/superpowers/) — исторические: они
