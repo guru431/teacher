@@ -25,7 +25,7 @@ dependencies = [
 # работает, но предупреждает об устаревании — и это не косметика, а первая
 # половина будущей поломки. Документация Starlette называет httpx2 прямо
 # («Required if you want to use the TestClient»), проверено на всём наборе.
-dev = ["pytest>=8.3", "httpx2>=2.12"]
+dev = ["pytest>=8.3", "httpx2>=2.12", "pytest-timeout>=2.3"]
 
 [tool.setuptools.packages.find]
 include = ["app*"]
@@ -33,6 +33,10 @@ include = ["app*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-m 'not integration and not manual'"
+# Зависший тест снимается через 30 с, а не держит прогон до таймаута агента.
+# Самый долгий тест быстрого набора — доли секунды; полному уровню своё
+# значение даёт команда (`--timeout=300`, контракт в operations).
+timeout = 30
 markers = [
     "integration: ходит в сеть, к моделям или к шаре — исключён из быстрого набора",
     "manual: запускается руками",

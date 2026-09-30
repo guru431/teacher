@@ -1,4 +1,5 @@
 import shutil
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -63,6 +64,41 @@ def migrated_template(tmp_path_factory):
     return target
 
 
+class _SqliteWithoutFsync:
+    """Модуль `sqlite3` для `app.db`, у которого `connect` не ждёт диска."""
+
+    def __getattr__(self, name):
+        return getattr(sqlite3, name)
+
+    @staticmethod
+    def connect(*args, **kwargs):
+        conn = sqlite3.connect(*args, **kwargs)
+        conn.execute("PRAGMA synchronous = OFF")
+        return conn
+
+
+@pytest.fixture(scope="session", autouse=True)
+def no_fsync():
+    """Базы тестов пишутся без fsync — иначе прогон ждёт диск, а не код.
+
+    Каждый запрос открывает и закрывает свою базу, и на close/commit уходило
+    больше половины оставшегося времени быстрого набора, причём с разбросом
+    в разы: на загруженной машине одна и та же выборка шла 52–188 с, без fsync —
+    44 с (замер 30.09). `synchronous` отвечает только за то, переживёт ли
+    запись отключение питания; транзакции, WAL, `secure_delete` и всё, что
+    видно процессу, остаются прежними — как и у `cheap_password_hashing`,
+    ослаблена лишь цена.
+
+    Подменяется `sqlite3` одного модуля `app.db`: через его `connect` приложение
+    открывает рабочую базу. Проверка копий (`app.backup`) открывает файлы
+    своим `sqlite3.connect` и не затронута — битая копия падает так же, как
+    в бою.
+    """
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("app.db.sqlite3", _SqliteWithoutFsync())
+        yield
+
+
 @pytest.fixture(autouse=True)
 def cheap_password_hashing(monkeypatch):
     """Ослабленный scrypt на время тестов — иначе быстрый набор упирается в CPU.
@@ -76,18 +112,17 @@ def cheap_password_hashing(monkeypatch):
     monkeypatch.setattr("app.accounts.SCRYPT_N", 2**8)
 
 
-@pytest.fixture
-def settings_env(tmp_path, monkeypatch, migrated_template):
+def _test_env(root: Path, monkeypatch, template: Path) -> None:
     # Каталог файлов создаётся здесь, а не пробой готовности: на хосте его
     # заводят один раз руками, с проверкой записи от `teacher` (deploy/install.md).
     # Проба только наблюдает — иначе опечатка в пути молча создавала бы чужой
     # каталог на шаре и отчитывалась «files в порядке».
-    (tmp_path / "files").mkdir()
+    (root / "files").mkdir()
     # Схема — копией с общего шаблона: применять все миграции заново на
     # каждый тест стоило треть бюджета быстрого набора.
-    shutil.copyfile(migrated_template, tmp_path / "teacher.db")
-    monkeypatch.setenv("TEACHER_DB_PATH", str(tmp_path / "teacher.db"))
-    monkeypatch.setenv("TEACHER_FILES_ROOT", str(tmp_path / "files"))
+    shutil.copyfile(template, root / "teacher.db")
+    monkeypatch.setenv("TEACHER_DB_PATH", str(root / "teacher.db"))
+    monkeypatch.setenv("TEACHER_FILES_ROOT", str(root / "files"))
     monkeypatch.setenv("TEACHER_SESSION_SECRET", "test-secret")
     # Пустой префикс: в тестах клиент ходит по коротким путям (/parent/...),
     # и cookie с Path=/teacher/ до них просто не долетит — см. Global Constraints.
@@ -95,16 +130,57 @@ def settings_env(tmp_path, monkeypatch, migrated_template):
     # Без этого cookie уходит с флагом Secure, TestClient её по http не вернёт,
     # и все тесты входа падают с 403 по причине, не связанной с их предметом.
     monkeypatch.setenv("TEACHER_SECURE_COOKIES", "0")
-    return tmp_path
 
 
 @pytest.fixture
-def client(settings_env):
+def settings_env(tmp_path, monkeypatch, migrated_template):
+    _test_env(tmp_path, monkeypatch, migrated_template)
+    return tmp_path
+
+
+@pytest.fixture(scope="session")
+def shared_app(tmp_path_factory, migrated_template):
+    """Одно приложение на весь прогон; база и файлы у каждого теста свои.
+
+    FastAPI 0.141 собирает маршруты лениво — на первом запросе к НОВОМУ
+    приложению, с разбором сигнатур и pydantic-схемами всех ~50 роутов. Новое
+    приложение на каждый тест стоило больше половины времени быстрого набора
+    (профиль 30.09: 140 с из 244).
+
+    Делить можно, потому что приложение ничего не запоминает о запросах:
+    путь к базе, каталог файлов и секрет оно читает через `get_settings()` на
+    каждом запросе, а фикстура `client` сбрасывает кэш настроек под окружение
+    теста. Запекается при сборке только `root_path` — он у всех тестов пустой;
+    тест с иным префиксом собирает своё приложение (test_auth). Состояние
+    модулей (счётчики перебора, пробы шары) сбрасывают autouse-фикстуры ниже.
+    """
     from app.config import get_settings
-    from app.main import create_app
+
+    with pytest.MonkeyPatch.context() as mp:
+        _test_env(tmp_path_factory.mktemp("app"), mp, migrated_template)
+        get_settings.cache_clear()
+        # Импорт — тоже под окружением: `app.main` собирает приложение ещё
+        # при импорте модуля.
+        from app.main import create_app
+
+        app = create_app()
+    get_settings.cache_clear()
+    return app
+
+
+@pytest.fixture
+def client(settings_env, shared_app):
+    from app.config import get_settings
 
     get_settings.cache_clear()
-    return TestClient(create_app())
+    # Внутри `with` у клиента один цикл событий на весь тест. Без него каждый
+    # запрос заводит свой поток с новым циклом, а на Windows это ещё и пара
+    # сокетов на цикл: ~20 мс на запрос, 19 с из 50 быстрого набора (замер 30.09).
+    with TestClient(shared_app) as test_client:
+        yield test_client
+    # Подмена зависимости на общем приложении пережила бы тест и досталась
+    # соседу — такой тест должен собирать своё приложение.
+    assert not shared_app.dependency_overrides, "dependency_overrides на общем приложении"
 
 
 @pytest.fixture(autouse=True)
