@@ -105,15 +105,7 @@ def add_period(
     Это единственный способ сказать «уроков нет, потому что каникулы»: день, не
     накрытый ни одним периодом, означает только незаполненное расписание.
     """
-    if kind not in PERIOD_KINDS:
-        raise Invalid("Период бывает учебным или каникулярным.")
-    begins = clean_date(date_from, field="Начало периода")
-    ends = clean_date(date_to, field="Конец периода")
-    if begins > ends:
-        raise Invalid("Период заканчивается раньше, чем начинается.")
-    anchor = clean_date(parity_anchor_date or begins, field="Точка отсчёта чётности")
-    title = clean_text(name, field="Название периода", max_length=PERIOD_NAME_MAX)
-
+    fields = _period_fields(name, date_from, date_to, parity_anchor_date, kind)
     # Проверка и запись — одной транзакцией, и она сразу берёт запись
     # (`BEGIN IMMEDIATE`): у обычной SQLite не блокирует читателя, и два
     # одновременных запроса оба видят «пересечений нет», после чего оба пишут.
@@ -122,12 +114,39 @@ def add_period(
     # её ради разбора формы.
     with conn:
         conn.execute("BEGIN IMMEDIATE")
-        _refuse_overlap(conn, child_id, begins, ends, skip_id=None)
-        cursor = conn.execute(
-            "INSERT INTO schedule_period (child_id, name, date_from, date_to,"
-            " parity_anchor_date, kind) VALUES (?, ?, ?, ?, ?, ?)",
-            (child_id, title, begins, ends, anchor, kind),
-        )
+        return _insert_period(conn, child_id, fields)
+
+
+def _period_fields(
+    name: str,
+    date_from: str | date,
+    date_to: str | date,
+    parity_anchor_date: str | date | None,
+    kind: str,
+) -> tuple[str, str, str, str, str]:
+    """Проверенные поля периода: (название, начало, конец, якорь, вид)."""
+    if kind not in PERIOD_KINDS:
+        raise Invalid("Период бывает учебным или каникулярным.")
+    begins = clean_date(date_from, field="Начало периода")
+    ends = clean_date(date_to, field="Конец периода")
+    if begins > ends:
+        raise Invalid("Период заканчивается раньше, чем начинается.")
+    anchor = clean_date(parity_anchor_date or begins, field="Точка отсчёта чётности")
+    title = clean_text(name, field="Название периода", max_length=PERIOD_NAME_MAX)
+    return title, begins, ends, anchor, kind
+
+
+def _insert_period(
+    conn: sqlite3.Connection, child_id: int, fields: tuple[str, str, str, str, str]
+) -> int:
+    """Записать период внутри уже взятой `BEGIN IMMEDIATE`."""
+    title, begins, ends, anchor, kind = fields
+    _refuse_overlap(conn, child_id, begins, ends, skip_id=None)
+    cursor = conn.execute(
+        "INSERT INTO schedule_period (child_id, name, date_from, date_to,"
+        " parity_anchor_date, kind) VALUES (?, ?, ?, ?, ?, ?)",
+        (child_id, title, begins, ends, anchor, kind),
+    )
     return int(cursor.lastrowid)
 
 
@@ -248,10 +267,12 @@ def copy_period(
             " иначе новая четверть ссылалась бы на прошлогодние записи."
         )
 
-    fresh = add_period(
-        conn, child_id, name, date_from, date_to, parity_anchor_date, source["kind"]
-    )
+    fields = _period_fields(name, date_from, date_to, parity_anchor_date, source["kind"])
+    # Период и сетка — одной транзакцией: упавшая вставка слотов оставляла
+    # пустую четверть, которая выглядит заведённой.
     with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        fresh = _insert_period(conn, child_id, fields)
         for slot in slots:
             conn.execute(
                 "INSERT INTO schedule_slot (period_id, weekday, lesson_no, subject_id,"

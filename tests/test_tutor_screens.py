@@ -292,7 +292,9 @@ def test_recognised_text_is_confirmed_before_the_model_is_asked(
     page = client.get(started.headers["location"]).text
 
     assert "В корзине 38 яблок" in page, "разбор идёт по исправленному условию"
-    assert "36" not in page.split('id="talk-title"')[0]
+    # Ищется условие, а не голое «36»: в шапке стоит хеш статики (`?v=…`), и
+    # после правки app.js он сам содержал «36».
+    assert "36 яблок" not in page.split('id="talk-title"')[0]
 
 
 def test_a_long_attachment_does_not_lose_the_work_it_took(
@@ -914,6 +916,36 @@ def test_drafts_page_on_their_own_count(client, child_login, conn_factory):
     assert "Черновик номер 0" not in page
     assert "drafts=20" in page, "кнопка к старым черновикам есть"
     assert "Черновик номер 0" in client.get("/child/1/history?drafts=20").text
+
+
+def test_paging_one_history_list_keeps_the_others_in_place(
+    client, child_login, conn_factory
+):
+    """Ссылка листания несла только свой параметр.
+
+    «Новее» у черновиков уводило из «Незаконченных» во «Все» и сбрасывало
+    страницу разборов; листание разборов — страницы черновиков и тестов.
+    """
+    import html
+    import re
+    from urllib.parse import parse_qs, urlsplit
+
+    from app.tutor.store import add_task
+
+    with conn_factory() as conn:
+        for number in range(21):
+            add_task(conn, 1, f"Черновик номер {number}", NOW, status="draft")
+
+    child_login()
+    page = client.get("/child/1/history?only=open&offset=20&drafts=20").text
+    newer = [
+        parse_qs(urlsplit(html.unescape(href)).query)
+        for href in re.findall(r'href="([^"]*)">Новее<', page)
+    ]
+
+    sessions, drafts = newer
+    assert sessions == {"only": ["open"], "drafts": ["20"]}
+    assert drafts == {"only": ["open"], "offset": ["20"]}
 
 
 def test_older_quizzes_are_reachable_from_the_history(client, child_login, conn_factory):

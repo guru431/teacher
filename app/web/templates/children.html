@@ -28,7 +28,7 @@
   <ul class="children-grid">
     {% for child in children %}
     <li>
-      <a class="student-card tone-{{ loop.index0 % 4 }}" href="{{ base }}/child/{{ child['id'] }}">
+      <a class="student-card tone-{{ child['id'] % 4 }}" href="{{ base }}/child/{{ child['id'] }}">
         <span class="student-avatar" aria-hidden="true">{{ child['name'][:1] }}</span>
         <span class="student-info">
           <strong>{{ child['name'] }}</strong>

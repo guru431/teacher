@@ -484,6 +484,29 @@ def test_copying_a_grid_with_a_subject_missing_this_year_is_refused(school):
     assert len(list_periods(conn, child)) == 1, "период не заведён"
 
 
+def test_a_failed_copy_leaves_no_empty_period(school):
+    """Период и сетка писались двумя транзакциями.
+
+    Упади вставка слотов — в базе оставалась пустая четверть, которая выглядит
+    заведённой, а уроков в ней нет.
+    """
+    import sqlite3
+
+    from app.schedule.store import copy_period, list_periods
+
+    conn, child = school["conn"], school["child_id"]
+    add_slot(conn, school["period_id"], 1, 1, school["math"])
+    conn.execute(
+        "CREATE TEMP TRIGGER refuse_slot BEFORE INSERT ON schedule_slot"
+        " BEGIN SELECT RAISE(ABORT, 'слот не записан'); END"
+    )
+
+    with pytest.raises(sqlite3.IntegrityError):
+        copy_period(conn, school["period_id"], "Октябрь", "2026-10-01", "2026-10-31")
+
+    assert len(list_periods(conn, child)) == 1, "пустой период не остался"
+
+
 # --- занятость места назначения (аудит 2026-09-16) --------------------------
 
 

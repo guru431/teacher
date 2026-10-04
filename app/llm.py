@@ -183,7 +183,9 @@ def ask(
         waiting = TIMEOUT_SECONDS if timeout is None else min(TIMEOUT_SECONDS, timeout)
         with urllib.request.urlopen(request, timeout=waiting) as response:
             body = json.loads(response.read().decode("utf-8"))
-    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as error:
+    except (
+        urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, UnicodeDecodeError
+    ) as error:
         # В журнал — тип и роль, без текста задачи: он школьный, но всё же детский.
         log.warning("llm: роль %s, модель %s не ответила (%s)", role, model, type(error).__name__)
         # Исход настоящей операции — то, из чего экран «Система» узнаёт,

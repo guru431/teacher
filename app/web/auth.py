@@ -47,6 +47,7 @@ CONCURRENT_CHECKS = 2
 CHECK_WAIT_SECONDS = 1.0
 # Тело формы входа: два поля с ограниченной длиной. Apache пускает в /teacher/
 # до 12 МиБ, и без этой проверки любой запрос к /login мог занять память.
+# Проверяет middleware `limit_login_body` в app/main.py — до разбора формы.
 MAX_LOGIN_BODY = 4096
 
 

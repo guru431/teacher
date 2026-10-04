@@ -183,6 +183,7 @@
   // сейчас, а когда файл ляжет во вход: до события `stop` его нет вовсе, и
   // прежняя форма уезжала без голоса, ради которого её и заполняли.
   var sendWhenReady = false;
+  var sendWith = null;
 
   // Формат выбирает браузер: Chrome и Firefox дают webm, Safari — mp4.
   // Расширение должно совпасть с тем, что принимает сервер.
@@ -315,7 +316,12 @@
         refresh();
         if (sendWhenReady) {
           sendWhenReady = false;
-          form.submit();
+          // `requestSubmit`, а не `submit()`: тот не порождает события, и
+          // «идёт работа» не появлялось — второе нажатие отправляло форму
+          // снова. С нажатой кнопкой едут и её значение, и `formaction`.
+          if (!form.requestSubmit) form.submit();
+          else if (sendWith) form.requestSubmit(sendWith);
+          else form.requestSubmit();
         }
       });
 
@@ -353,6 +359,7 @@
     if (state === "recording") {
       event.preventDefault();
       sendWhenReady = true;
+      sendWith = event.submitter || null;
       say("Дописываю запись и отправляю…");
       if (recorder && recorder.state !== "inactive") recorder.stop();
     } else if (state === "asking") {

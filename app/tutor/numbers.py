@@ -69,7 +69,6 @@ _TENS = {
 # это запись: «треть» не записывается конечной дробью, «четверть» записывается.
 _PARTS = {
     "половина": (0.5, True), "половины": (0.5, True), "половину": (0.5, True),
-    "пол": (0.5, True),
     "полтора": (1.5, True), "полторы": (1.5, True),
     "четверть": (0.25, True), "четверти": (0.25, True),
     "треть": (1 / 3, False), "трети": (1 / 3, False),
@@ -269,6 +268,7 @@ def _worded(text: str) -> list[Reading]:
     running: float | None = None
     running_end = 0
     negative = False
+    minus_end = 0
 
     def place(amount: float, position: int, *, digits: int, exact: bool) -> None:
         unit, noun = _attributes(source, position)
@@ -291,15 +291,27 @@ def _worded(text: str) -> list[Reading]:
 
     for match in re.finditer(r"[\w-]+", source, re.UNICODE):
         word = match.group().casefold()
+        # «минус» — знак только числа сразу за ним, как и в цифровой ветке
+        # (`_MINUS_BEFORE`): «минус. Пять» — конец фразы и новое число 5.
+        if negative and running is None and source[minus_end : match.start()].strip():
+            negative = False
         if word == "минус":
             flush()
             negative = True
+            minus_end = match.end()
             continue
         if word in _PARTS:
             amount, exact = _PARTS[word]
             signed = negative
             flush()
             place(-amount if signed else amount, match.end(), digits=4, exact=exact)
+            continue
+        # «пол-литра», «пол-яблока»: половина того, что за дефисом. Одно «пол»
+        # числом не считается — это чаще пол комнаты, чем половина.
+        if word.startswith("пол-"):
+            signed = negative
+            flush()
+            place(-0.5 if signed else 0.5, match.start() + 4, digits=4, exact=True)
             continue
         piece = _UNITS_NUMERALS.get(word, _TENS.get(word))
         if piece is None:

@@ -155,3 +155,25 @@ def test_typographic_minus_is_a_minus():
 def test_zero_denominator_does_not_swallow_the_numerator():
     """«5/0» не дробь, но и не пустое место: числитель пропадал вместе с ней."""
     assert share_a_number("Подели 5/0 — так нельзя", "5") is True
+
+
+def test_half_is_read_only_in_a_hyphenated_word():
+    """«пол» читалось половиной само по себе, а «пол-литра» не читалось вовсе.
+
+    Токен режется по `[\\w-]+`, и «пол-литра» — одно слово, которого в словаре
+    долей нет. Зато «помой пол» давало лишнее число 0,5: страж видел его в
+    реплике про уборку, а сверка сбивалась на количестве чисел.
+    """
+    assert share_a_number("Помой пол в комнате", "0,5") is False
+    assert same_answer("пол-литра", "0,5") is True
+    assert share_a_number("Осталось пол-яблока", "0,5") is True
+
+
+@pytest.mark.parametrize("text", ["минус. Пять", "минус — пять"])
+def test_worded_minus_does_not_jump_over_punctuation(text):
+    """«минус» закончил фразу, а «пять» начало новую — это 5, а не −5.
+
+    Цифровая ветка так и читала (`_MINUS_BEFORE` пускает между словом и
+    числом только пробелы), а словесная переносила знак через точку и тире.
+    """
+    assert same_answer(text, "5") is True

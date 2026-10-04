@@ -9,16 +9,27 @@
    Листание у каждого списка своё. Общий `offset` на три списка означал, что
    кнопки считаются по одному из них: при двадцати одном черновике и нуле
    разборов кнопки не было вовсе, и двадцать первый черновик оставался
-   недостижим. #}
-{% macro pager(name, at, total, extra='') %}
+   недостижим.
+
+   Но ссылка листания несёт и положение остальных списков, и фильтр: со своим
+   одним параметром «Новее» у черновиков уводило из «Незаконченных» во «Все»
+   и сбрасывало страницу разборов. #}
+{% macro history_link(name, at) -%}
+{%- set spot = {'only': 'open' if only_open else '', 'offset': offset,
+                'drafts': drafts_offset, 'quizzes': quizzes_offset} -%}
+{%- set _ = spot.update({name: at}) -%}
+{{ base }}/child/{{ child['id'] }}/history
+{%- for key, value in spot.items() if value %}{{ '?' if loop.first else '&' }}{{ key }}={{ value }}{% endfor %}
+{%- endmacro %}
+{% macro pager(name, at, total) %}
 <div class="button-row">
   {% if at > 0 %}
   <a class="button button-soft button-tiny"
-     href="{{ base }}/child/{{ child['id'] }}/history?{{ extra }}{{ name }}={{ [at - page, 0]|max }}">Новее</a>
+     href="{{ history_link(name, [at - page, 0]|max) }}">Новее</a>
   {% endif %}
   {% if at + page < total %}
   <a class="button button-soft button-tiny"
-     href="{{ base }}/child/{{ child['id'] }}/history?{{ extra }}{{ name }}={{ at + page }}">Показать ещё</a>
+     href="{{ history_link(name, at + page) }}">Показать ещё</a>
   {% endif %}
 </div>
 {% if total %}
@@ -67,7 +78,7 @@
   <p class="muted">{% if only_open %}Незаконченных разборов нет.{% else %}Разборов пока нет.{% endif %}</p>
   {% endif %}
 
-  {{ pager('offset', offset, total, 'only=open&' if only_open else '') }}
+  {{ pager('offset', offset, total) }}
 </section>
 
 {% if drafts_total %}

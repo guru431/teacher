@@ -449,7 +449,8 @@ def erase_pending(
         if erased:
             marks = ", ".join("?" * len(erased))
             conn.execute(f"DELETE FROM pending_file_delete WHERE id IN ({marks})", erased)
-        left = [job["id"] for job in jobs if job["id"] not in set(erased)]
+        done = set(erased)
+        left = [job["id"] for job in jobs if job["id"] not in done]
         if left:
             marks = ", ".join("?" * len(left))
             conn.execute(
