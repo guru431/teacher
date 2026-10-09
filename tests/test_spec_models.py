@@ -1,11 +1,11 @@
-"""Модели из спецификации должны существовать там, где их собираются вызывать.
+"""Модели и роли должны существовать там, где их собираются вызывать.
 
 Спецификация называла основной моделью `gemini-3.5-flash`, которой в каталоге
 нет, — то есть первый же вызов вернул бы ошибку, а проектная wiki при этом
 сообщала, что проблема закрыта. Проверять это должен запрос к каталогу, а не
-память. То же и для локальных моделей: `qwen3-vl:8b` и `qwen3-vl:8b-instruct` —
-разные теги Ollama, и в спецификации какое-то время стояли оба. Сетевой тест,
-поэтому `integration` и вне быстрого набора:
+память. Само приложение с 2026-09-18 называет шлюзу роль, а не модель, и его
+каталог — список ролей, выданных ключу teacher. Сетевой тест, поэтому
+`integration` и вне быстрого набора:
 
     pytest -m integration tests/test_spec_models.py
 """
@@ -13,18 +13,19 @@
 import json
 import os
 import re
-import urllib.error
 import urllib.request
 from pathlib import Path
 
 import pytest
+
+from app.llm import GATEWAY_URL, PRICES, ROLES
+from tests.conftest import gateway_key
 
 SPEC = (
     Path(__file__).resolve().parent.parent
     / "docs/superpowers/specs/2026-08-19-teacher-homework-assistant-design.md"
 )
 CATALOGUE = "https://ai-gateway.helicone.ai/v1/models"
-OLLAMA_TAGS = "http://storage-host:11434/api/tags"
 
 pytestmark = pytest.mark.integration
 
@@ -33,39 +34,60 @@ def _spec_model_ids() -> set[str]:
     return set(re.findall(r"`(gemini-[a-z0-9.\-]+)`", SPEC.read_text(encoding="utf-8")))
 
 
-def _spec_ollama_tags() -> set[str]:
-    """Теги вида `qwen3-vl:8b-instruct` — с двоеточием, в обратных кавычках.
+def test_every_role_the_app_calls_is_granted_to_its_key():
+    """Роли — тоже идентификаторы, и тоже врут при опечатке.
 
-    В версии обязательна буква: иначе под разбор попадают `storage-host:11434` и
-    прочие адреса, и тест уходит проверять, «установлена ли модель 8080».
+    До 2026-10-09 здесь сверялись теги Ollama из спецификации со списком на
+    storage-host: `qwen3-vl:8b` и `qwen3-vl:8b-instruct` — разные теги, и в
+    спецификации какое-то время стояли оба. Ollama на storage-host выведена, веса
+    стоят на model-host за шлюзом, а тег модели приложение не называет вовсе.
+    `/v1/models` шлюза отдаёт ровно роли, выданные ключу: роль, которой там нет,
+    — отказ на первом же вызове. Шлюз не ответил — тест красный, а не skip:
+    прежняя проверка пропускалась при недоступной Ollama и так и умерла молча.
     """
-    return set(
-        re.findall(
-            r"`([a-z0-9][a-z0-9.\-]*:[a-z0-9.\-]*[a-z][a-z0-9.\-]*)`",
-            SPEC.read_text(encoding="utf-8"),
-        )
+    key = gateway_key()
+    if not key:
+        pytest.skip("нет GATEWAY_KEY_TEACHER ни в окружении, ни в vault")
+
+    request = urllib.request.Request(
+        GATEWAY_URL.removesuffix("/chat/completions") + "/models",
+        headers={"Authorization": f"Bearer {key}"},
     )
+    with urllib.request.urlopen(request, timeout=15) as response:
+        payload = json.load(response)
+    granted = {item["id"] for item in payload["data"]}
+
+    called = set(ROLES.values())
+    assert called <= granted, f"ключу teacher не выдано: {sorted(called - granted)}"
 
 
-def test_every_ollama_tag_in_the_spec_is_installed():
-    """Локальные модели — тоже идентификаторы, и тоже врут при опечатке.
+def test_prices_match_the_gateway():
+    """Дневной предел считается по `PRICES`, бюджет ключа — по цене роли на шлюзе.
 
-    Проверяется список установленного на storage-host: тег, которого там нет, — это
-    отказ на первом же вызове, только уже не облачный, а «основной режим».
+    Разойтись им легко: цена правится в model-gateway, а не здесь. 2026-09-20 шлюз
+    поднял `chat` с 0.07/0.22 до 0.15/0.50 за миллион, и предел в доллар
+    пропускал больше двух долларов в день — заметить это было нечем.
     """
-    try:
-        with urllib.request.urlopen(OLLAMA_TAGS, timeout=15) as response:
-            payload = json.load(response)
-    except (urllib.error.URLError, TimeoutError) as error:
-        pytest.skip(f"Ollama на storage-host недоступна: {error}")
+    key = gateway_key()
+    if not key:
+        pytest.skip("нет GATEWAY_KEY_TEACHER ни в окружении, ни в vault")
 
-    installed = {model["name"] for model in payload.get("models", [])}
-    # Ollama отдаёт полное имя с тегом; `name:latest` в спецификации пишется без суффикса.
-    installed |= {name.removesuffix(":latest") for name in installed}
+    request = urllib.request.Request(
+        GATEWAY_URL.removesuffix("/chat/completions") + "/model/info",
+        headers={"Authorization": f"Bearer {key}"},
+    )
+    with urllib.request.urlopen(request, timeout=15) as response:
+        payload = json.load(response)
+    gateway = {
+        item["model_name"]: (
+            item["model_info"]["input_cost_per_token"] * 1_000_000,
+            item["model_info"]["output_cost_per_token"] * 1_000_000,
+        )
+        for item in payload["data"]
+    }
 
-    named = _spec_ollama_tags()
-    assert named, "в спецификации не нашлось ни одного тега — сломался разбор"
-    assert named <= installed, f"на storage-host не установлено: {sorted(named - installed)}"
+    for role, price in PRICES.items():
+        assert gateway.get(role) == pytest.approx(price), f"цена роли {role} разошлась со шлюзом"
 
 
 def test_every_gemini_id_in_the_spec_exists_in_the_gateway():

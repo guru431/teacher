@@ -34,13 +34,13 @@ from app.llm import KEY_ENV, LLMUnavailable, ask
 
 log = logging.getLogger("teacher.vision")
 
-# Сквозной маршрут шлюза в слот asr пульта gpu-ctl: распознаёт тот же Whisper на
-# storage-host, запись из домашней сети не уходит. До 2026-09-29 здесь стоял прямой
+# Сквозной маршрут шлюза в слот asr: распознаёт Whisper на model-host (до 2026-10-09 —
+# на storage-host), запись из домашней сети не уходит. До 2026-09-29 здесь стоял прямой
 # адрес службы — он работал без авторизации и обходил пульт и учёт незаметно.
 # Право на маршрут выдано ключу teacher (the gateway access policy).
 WHISPER_URL = "http://gateway.example.com:4000/speech/transcriptions"
 WHISPER_TIMEOUT = 180
-# Сервис на storage-host — OpenAI-совместимый: имя модели обязательно.
+# Сервис на model-host — OpenAI-совместимый: имя модели обязательно.
 WHISPER_MODEL = "whisper-1"
 # Снимок с телефона — 3–8 МБ; 20 даёт запас на планшетную камеру и отсекает
 # видео, случайно выбранное вместо фотографии.

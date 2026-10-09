@@ -238,7 +238,7 @@ def test_child_cannot_reach_the_data_screen(client, child_login):
 
 @pytest.mark.integration
 def test_real_photo_recognition(client, child_login, conn_factory):
-    """Живая проверка: картинка с текстом задачи читается моделью на storage-host."""
+    """Живая проверка: картинка с текстом задачи читается моделью на model-host."""
     from pathlib import Path
 
     sample = Path(__file__).parent / "data" / "task.png"
@@ -299,7 +299,7 @@ def test_voice_goes_through_gateway_with_teacher_key(monkeypatch, tmp_path):
 
     Служба на storage-host авторизации не требует, поэтому прямой адрес работал и
     обходил пульт и учёт незаметно — нашёл его только аудит потребителей LLM
-    (2026-09-28). Распознаёт по-прежнему storage-host, запись дом не покидает.
+    (2026-09-28). Распознаёт Whisper на model-host, запись дом не покидает.
     """
     from app.vision import store
 
