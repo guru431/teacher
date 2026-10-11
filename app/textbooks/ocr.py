@@ -139,7 +139,15 @@ def recognise(
         raise Invalid("К учебнику не приложен файл.")
 
     pdf = Path(book["file_path"])
-    total = total_pages(pdf)
+    # Файл лежит на шаре и с момента загрузки мог пропасть или испортиться:
+    # разборщик ронял своё исключение, и команда отвечала трассировкой вместо
+    # причины. Перевод тот же, что в `verify_pdf`.
+    try:
+        total = total_pages(pdf)
+    except Exception as error:
+        raise Invalid(
+            f"Файл учебника не читается ({type(error).__name__}) — приложите его заново."
+        ) from error
     last = min(last or total, total)
     known = _read_pages(conn, textbook_id)
     start = (

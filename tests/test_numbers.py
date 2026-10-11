@@ -36,6 +36,9 @@ from app.tutor.numbers import same_answer, share_a_number
         # Ответ словом.
         ("подлежащее", "Подлежащее", True),
         ("сказуемое", "подлежащее", False),
+        # Порядок слов не важен, как и порядок чисел; а вот состав — важен.
+        ("Ока, Волга", "Волга, Ока", True),
+        ("Волга", "Волга, Ока", False),
     ],
 )
 def test_records_of_one_number_count_as_one_answer(given, expected, same):
@@ -150,6 +153,20 @@ def test_typographic_minus_is_a_minus():
     assert same_answer("−5", "-5") is True
     assert same_answer("−5", "5") is False
     assert share_a_number("Получается −5", "-5") is True
+
+
+def test_a_hyphen_right_after_a_digit_is_not_a_sign():
+    """«20-15» — вычитание, диапазон или дата, а не 20 и −15.
+
+    Та же запись с пробелами читалась верно, а слитная прятала число от стража:
+    эталон «15» в реплике «20-15» он не узнавал.
+    """
+    assert share_a_number("Посчитай 20-15", "15") is True
+    assert same_answer("3-5", "3 и 5") is True
+    assert same_answer("1-1/2", "1 и 1/2") is True
+    # Настоящий минус остаётся минусом.
+    assert same_answer("x=-5", "5") is False
+    assert same_answer("-5", "-5") is True
 
 
 def test_zero_denominator_does_not_swallow_the_numerator():

@@ -104,6 +104,11 @@ def build(
     messages = [{"role": "system", "content": system}]
     messages.append({"role": "user", "content": f"Задача: {task_text}"})
     for role, content in history[-6:]:
+        # Реплика взрослого (`message.role = 'parent'`) — не слова ребёнка. Без
+        # пометки модель читала объяснение родителя как мысль самого ученика и
+        # отвечала ему так, будто тот уже всё понял.
+        if role == "parent":
+            content = f"Взрослый объяснил ребёнку: {content}"
         messages.append(
             {"role": "assistant" if role == "helper" else "user", "content": content}
         )

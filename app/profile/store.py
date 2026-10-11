@@ -224,10 +224,14 @@ def start_school_year(
         moved["children"] = conn.execute(
             "UPDATE child SET grade = grade + 1 WHERE grade < ?", (GRADE_MAX,)
         ).rowcount
+        # Явный переход — единственное, что двигает действующий год само, и от
+        # переноса предметов он не зависит. Прежде без переноса год оставался
+        # прошлым: предметы нового года, заведённые после перехода руками, в
+        # рабочие списки не попадали. Пока новый год пуст, списки держатся на
+        # прошлом (`active_year`), а первый же предмет нового их переключает.
+        conn.execute("UPDATE child SET active_year = ?", (year,))
         if not copy_subjects:
             return moved
-        # Явный переход — единственное, что двигает действующий год само.
-        conn.execute("UPDATE child SET active_year = ?", (year,))
 
         for subject in conn.execute(
             "SELECT id, child_id, name, teacher_id FROM subject WHERE year = ?", (year - 1,)

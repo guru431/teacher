@@ -19,6 +19,7 @@ import threading
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
+from time import monotonic
 from typing import TypeAlias, TypeVar
 
 from app.backup import PREFIX, SUFFIX, stamp_of
@@ -37,7 +38,8 @@ BACKUP_MAX_AGE_HOURS = 48
 T = TypeVar("T")
 
 _probes_lock = threading.Lock()
-_probes_in_flight: dict[str, threading.Thread] = {}
+# имя → (поток, срок по `monotonic`, до которого его ждёт запустивший запрос)
+_probes_in_flight: dict[str, tuple[threading.Thread, float]] = {}
 
 
 def with_deadline(
@@ -46,14 +48,22 @@ def with_deadline(
     """Выполнить пробу в отдельном потоке и не ждать её дольше `timeout`.
 
     Поток, повисший в ядре на CIFS, не убить — поэтому пока прежняя проба с тем
-    же именем жива, новая не запускается: `/ready` опрашивают регулярно, и
+    же именем висит, новая не запускается: `/ready` опрашивают регулярно, и
     каждый опрос добавлял бы ещё один вечный поток.
+
+    «Жива» ещё не значит «висит». Прежде отказ получал любой, кто пришёл, пока
+    чужая проба с тем же именем просто работала: просмотрщик PDF шлёт несколько
+    Range-запросов разом, и второй получал «файл книги недоступен» при
+    исправной шаре, а совпавшие опрос монитора и экран «Система» давали 503.
+    Проба, чей срок ещё не вышел, — работающая: её дожидаются и запускают свою.
+    Срок вышел — шара висит, и отказ приходит сразу, как и раньше.
 
     Без `timeout` — `SHARE_TIMEOUT`, прочитанный в момент вызова, а не
     значением по умолчанию: то связалось бы при импорте. Двух секунд хватает
     пробе, но не копии учебника в двести мегабайт: там срок считается от
     размера (`app.textbooks.store.attach_file`).
     """
+    limit = SHARE_TIMEOUT if timeout is None else timeout
     answer = [fallback]
 
     def run() -> None:
@@ -63,18 +73,28 @@ def with_deadline(
             answer[0] = fallback
         finally:
             with _probes_lock:
-                if _probes_in_flight.get(name) is thread:
+                if _probes_in_flight.get(name, (None,))[0] is thread:
                     del _probes_in_flight[name]
 
-    with _probes_lock:
-        hung = _probes_in_flight.get(name)
-        if hung is not None and hung.is_alive():
+    # Чужую пробу ждём не дольше, чем ждали бы свою.
+    patience = monotonic() + limit
+    while True:
+        with _probes_lock:
+            running = _probes_in_flight.get(name)
+            if running is None or not running[0].is_alive():
+                thread = threading.Thread(
+                    target=run, daemon=True, name=f"teacher-probe-{name}"
+                )
+                _probes_in_flight[name] = (thread, monotonic() + limit)
+                thread.start()
+                break
+        neighbour, due = running
+        left = min(due, patience) - monotonic()
+        if left <= 0:
             return fallback
-        thread = threading.Thread(target=run, daemon=True, name=f"teacher-probe-{name}")
-        _probes_in_flight[name] = thread
+        neighbour.join(left)
 
-    thread.start()
-    thread.join(SHARE_TIMEOUT if timeout is None else timeout)
+    thread.join(limit)
     return fallback if thread.is_alive() else answer[0]
 
 

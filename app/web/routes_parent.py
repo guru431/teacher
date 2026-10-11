@@ -729,13 +729,15 @@ def progress_screen(
             "totals": totals,
             "guard": guard_stats,
             "sessions": recent_sessions(conn, child_id, limit=25),
+            # По серии, а не по названию уровня: алфавит ставил «known» первым,
+            # и блок «Где буксует» открывался выученными темами.
             "shaky": list(
                 conn.execute(
                     "SELECT m.level, m.streak, m.due_date, t.name AS topic_name,"
                     " s.name AS subject_name"
                     " FROM mastery m JOIN topic t ON t.id = m.topic_id"
                     " JOIN subject s ON s.id = t.subject_id"
-                    " WHERE m.child_id = ? ORDER BY m.level, m.due_date",
+                    " WHERE m.child_id = ? ORDER BY m.streak, m.due_date",
                     (child_id,),
                 )
             ),

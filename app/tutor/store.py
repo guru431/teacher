@@ -864,9 +864,7 @@ def make_practice(
     if task is None:
         raise NotFound("Такой задачи нет.")
 
-    existing = list(
-        conn.execute("SELECT * FROM practice_item WHERE task_id = ? ORDER BY difficulty", (task_id,))
-    )
+    existing = _practice_of(conn, task_id)
     if existing:
         return existing
 
@@ -887,26 +885,16 @@ def make_practice(
             # транзакция всё равно не давала — `ask` пишет расход в `llm_usage`
             # и коммитит сама, то есть фиксировала уже вставленные пункты.
             references = [solve_statement(conn, statement) or "" for statement in picked]
-            with conn:
-                for level, (statement, reference) in enumerate(
-                    zip(picked, references), start=1
-                ):
-                    conn.execute(
-                        "INSERT INTO practice_item (task_id, statement, answer, difficulty,"
-                        " created_at) VALUES (?, ?, ?, ?, ?)",
-                        (
-                            task_id,
-                            statement[:TASK_TEXT_MAX],
-                            reference[:ANSWER_MAX],
-                            min(level, 3),
-                            moment.isoformat(),
-                        ),
+            return _keep_practice(
+                conn,
+                task_id,
+                [
+                    (statement[:TASK_TEXT_MAX], reference[:ANSWER_MAX], min(level, 3))
+                    for level, (statement, reference) in enumerate(
+                        zip(picked, references), start=1
                     )
-            return list(
-                conn.execute(
-                    "SELECT * FROM practice_item WHERE task_id = ? ORDER BY difficulty",
-                    (task_id,),
-                )
+                ],
+                moment,
             )
 
     prompt = (
@@ -924,22 +912,52 @@ def make_practice(
     items = _parse_items(reply.text, max_statement=TASK_TEXT_MAX)[:count]
     if not items:
         return []
+    return _keep_practice(
+        conn,
+        task_id,
+        [
+            (item["statement"], item["answer"][:ANSWER_MAX], item["difficulty"])
+            for item in items
+        ],
+        moment,
+    )
+
+
+def _practice_of(conn: sqlite3.Connection, task_id: int) -> list[sqlite3.Row]:
+    return list(
+        conn.execute(
+            "SELECT * FROM practice_item WHERE task_id = ? ORDER BY difficulty", (task_id,)
+        )
+    )
+
+
+def _keep_practice(
+    conn: sqlite3.Connection,
+    task_id: int,
+    items: list[tuple[str, str, int]],
+    moment: datetime,
+) -> list[sqlite3.Row]:
+    """Записать составленные задания — если их не записал кто-то раньше.
+
+    Проверка «заданий ещё нет» в начале `make_practice` и эта запись разделены
+    вызовом модели на секунды: двойное нажатие «составить задания» проходило
+    проверку дважды и оставляло два набора. Блокировку через сам вызов не
+    протянуть (сетевое — вне транзакции), поэтому сверка повторяется здесь,
+    под `BEGIN IMMEDIATE`: опоздавший запрос отдаёт уже записанное, а своё
+    выбрасывает.
+    """
     with conn:
-        for item in items:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = _practice_of(conn, task_id)
+        if existing:
+            return existing
+        for statement, answer, difficulty in items:
             conn.execute(
                 "INSERT INTO practice_item (task_id, statement, answer, difficulty,"
                 " created_at) VALUES (?, ?, ?, ?, ?)",
-                (
-                    task_id,
-                    item["statement"],
-                    item["answer"][:ANSWER_MAX],
-                    item["difficulty"],
-                    moment.isoformat(),
-                ),
+                (task_id, statement, answer, difficulty, moment.isoformat()),
             )
-    return list(
-        conn.execute("SELECT * FROM practice_item WHERE task_id = ? ORDER BY difficulty", (task_id,))
-    )
+    return _practice_of(conn, task_id)
 
 
 def _parse_items(text: str, *, max_statement: int = TASK_TEXT_MAX) -> list[dict]:
@@ -1051,6 +1069,11 @@ def task_for_practice_item(
 
     Эталон брать у модели не надо: ответ этого задания уже известен — модель
     сама его и придумала вместе с условием.
+
+    Ссылка записывается условно, только на пустое место, — как у вопроса теста
+    (`task_for_quiz_item`). Два одновременных нажатия оба видели пустую ссылку
+    и оба заводили задачу, а второй `UPDATE` затирал первый. Опоздавший запрос
+    свою задачу убирает и открывает ту, что успела первой.
     """
     item = conn.execute(
         "SELECT p.*, t.child_id, t.subject_id, t.chapter_id"
@@ -1071,11 +1094,20 @@ def task_for_practice_item(
         chapter_id=item["chapter_id"],
         answer=item["answer"],
     )
-    conn.execute(
-        "UPDATE practice_item SET discussion_task_id = ? WHERE id = ?", (task_id, item_id)
+    with conn:
+        linked = conn.execute(
+            "UPDATE practice_item SET discussion_task_id = ?"
+            " WHERE id = ? AND discussion_task_id IS NULL",
+            (task_id, item_id),
+        )
+        if linked.rowcount == 1:
+            return task_id
+        conn.execute("DELETE FROM task WHERE id = ?", (task_id,))
+    return int(
+        conn.execute(
+            "SELECT discussion_task_id FROM practice_item WHERE id = ?", (item_id,)
+        ).fetchone()["discussion_task_id"]
     )
-    conn.commit()
-    return task_id
 
 
 def ensure_topic(

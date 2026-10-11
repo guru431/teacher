@@ -391,6 +391,24 @@ def test_ocr_that_read_nothing_is_a_failure_not_a_done_book(conn, subject_id, tm
     assert conn.execute("SELECT COUNT(*) FROM chapter").fetchone()[0] == 0
 
 
+def test_ocr_of_a_missing_file_names_the_reason(conn, subject_id, tmp_path):
+    """Файл пропал с шары — команда называет причину, а не роняет трассировку.
+
+    `_main` переводит в сообщение только `Invalid` и `NotFound`, а разборщик
+    ронял своё исключение ещё до первой страницы.
+    """
+    from app.textbooks import ocr
+
+    book = add_textbook(conn, subject_id, "География 5-6")
+    conn.execute(
+        "UPDATE textbook SET file_path = ? WHERE id = ?", (str(tmp_path / "нет.pdf"), book)
+    )
+    conn.commit()
+
+    with pytest.raises(Invalid, match="не читается"):
+        ocr.recognise(conn, book)
+
+
 def test_a_multi_year_book_can_be_continued_without_ocr_again(conn, subject_id):
     """Исключение из «книги не копируются»: издание на два класса.
 

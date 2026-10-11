@@ -272,7 +272,7 @@ def test_voice_request_carries_the_required_model_field(monkeypatch, tmp_path):
 
     class FakeResponse:
         def read(self):
-            return b'{"text": "\u0437\u0430\u0434\u0430\u0447\u0430"}'
+            return rb'{"text": "\u0437\u0430\u0434\u0430\u0447\u0430"}'
 
         def __enter__(self):
             return self
@@ -598,6 +598,47 @@ def test_a_bad_file_in_the_batch_leaves_nothing_behind(
         assert conn.execute("SELECT COUNT(*) FROM task").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM attachment").fetchone()[0] == 0
     assert list((seen_photo / "photos").glob("*")) == [], "файл остался на шаре без строки"
+
+
+def test_a_move_that_fails_midway_leaves_nothing_behind(
+    client, child_login, conn_factory, seen_photo, settings_env, monkeypatch
+):
+    """Переезд оригиналов стоял вне отката: упавший на втором файле бросал первый.
+
+    Первый снимок уже лежал на шаре, строк вложений ещё не было, и очередь
+    стирания о нём не знала — файл без единой ссылки, которого не видит уборка.
+    Задача при этом оставалась черновиком без вложений.
+    """
+    import app.web.routes_tutor as routes
+
+    real, calls = routes.keep_original, []
+
+    def second_one_fails(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            raise sqlite3.OperationalError("база отвалилась посреди пакета")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(routes, "keep_original", second_one_fails)
+    with conn_factory() as conn:
+        set_retention(conn, media_days=90, keep_originals=True, moment=NOW)
+    child_login()
+
+    with pytest.raises(sqlite3.OperationalError):
+        client.post(
+            "/child/1/ask",
+            files=[
+                ("files", ("first.jpg", JPEG, "image/jpeg")),
+                ("files", ("second.jpg", JPEG, "image/jpeg")),
+            ],
+        )
+
+    with conn_factory() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM task").fetchone()[0] == 0
+    assert list((seen_photo / "photos").glob("*")) == [], "первый оригинал остался на шаре"
+    assert list((settings_env / "incoming" / "photos").glob("*")) == [], (
+        "второй остался во временном каталоге"
+    )
 
 
 def test_too_many_attachments_are_refused_before_any_recognition(

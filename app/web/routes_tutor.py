@@ -413,12 +413,18 @@ def _settle_attachments(
     Порядок именно такой: сначала переезд файлов (их пути тогда известны), потом
     ОДНА транзакция на все вложения. Сорвалась она — файлы уходят в очередь
     стирания, а задача удаляется: половина пакета хуже, чем понятный отказ.
+
+    Переезд стоит под тем же откатом, что и запись. Прежде он шёл до `try`, и
+    сбой на втором файле бросал первый на шаре — без строки вложения и без
+    записи в очереди, — а задача оставалась черновиком без вложений.
     """
     if not pieces:
         return
 
-    settled = [(piece, piece.settle(conn, moment)) for piece in pieces]
+    settled: list[tuple[_Piece, str | None]] = []
     try:
+        for piece in pieces:
+            settled.append((piece, piece.settle(conn, moment)))
         with conn:
             for piece, path in settled:
                 add_attachment(
@@ -438,6 +444,9 @@ def _settle_attachments(
         conn.execute("DELETE FROM task WHERE id = ?", (task_id,))
         _remember_to_erase(conn, [path for _, path in settled if path], moment)
         conn.commit()
+        # Не доехавшие до шары оригиналы лежат во временном каталоге.
+        for piece in pieces[len(settled) :]:
+            piece.discard()
         erase_pending(conn, moment)
         raise
 
@@ -759,6 +768,10 @@ def next_hint(
     account: dict = Depends(current_account),
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
+    # «Следующий шаг» двигает лестницу ребёнка и пишет реплику в его разбор —
+    # такое же учебное действие, как ответ. Кнопку родителю экран не показывает,
+    # но прямой запрос проходил: из всех детских форм без отказа оставалась она.
+    _not_for_the_parent(account)
     hint(conn, session_id, _session_owner(conn, session_id, account), now(), advance=advance)
     return _back_to_session(session_id)
 

@@ -185,6 +185,30 @@ def test_practice_is_not_regenerated_twice(lesson, monkeypatch):
     assert len(calls) == 1
 
 
+def test_two_requests_for_practice_store_one_set(lesson, conn_factory, monkeypatch):
+    """Двойное нажатие «составить задания» оставляло два набора.
+
+    Оба запроса видели пустой список и оба ждали модель: проверка стояла до
+    сетевого вызова, а запись после него ничего не сверяла.
+    """
+    neighbour = []
+
+    def slow_model(*args, **kwargs):
+        if not neighbour:
+            # Второй запрос приходит, пока первый ждёт модель.
+            neighbour.append(1)
+            with conn_factory() as other:
+                make_practice(other, lesson["task"], NOW)
+        return Reply('[{"statement": "2/5 от 30", "answer": "12"}]', "m", 1, 1, 0.0)
+
+    monkeypatch.setattr("app.tutor.store.ask", slow_model)
+
+    items = make_practice(lesson["conn"], lesson["task"], NOW)
+
+    assert len(items) == 1
+    assert lesson["conn"].execute("SELECT COUNT(*) FROM practice_item").fetchone()[0] == 1
+
+
 def test_mistake_moves_the_topic_closer_but_does_not_reset_it(client, conn_factory, accounts):
     """Ошибка не обнуляет прогресс — иначе один промах стирает месяц работы."""
     from app.profile.store import add_subject
@@ -524,6 +548,42 @@ def test_a_practice_item_can_be_discussed_on_its_own(lesson, spy):
     assert (row["text"], row["answer"]) == ("Найди 3/4 от 40", "30")
 
 
+def test_two_requests_to_discuss_one_item_open_one_task(lesson, conn_factory, monkeypatch):
+    """Два одновременных «разобрать это задание» заводили две задачи.
+
+    Оба видели пустую ссылку, и второй `UPDATE` затирал первый: одна из задач
+    оставалась без связи с заданием и не была видна нигде.
+    """
+    from app.tutor import store
+
+    conn = lesson["conn"]
+    item = conn.execute(
+        "INSERT INTO practice_item (task_id, statement, answer, difficulty, created_at)"
+        " VALUES (?, 'Найди 3/4 от 40', '30', 1, ?) RETURNING id",
+        (lesson["task"], NOW.isoformat()),
+    ).fetchone()[0]
+    conn.commit()
+    real_add_task = store.add_task
+    neighbour = []
+
+    def add_task_after_the_neighbour(*args, **kwargs):
+        if not neighbour:
+            # Сосед успевает целиком, пока первый запрос между проверкой и записью.
+            neighbour.append(None)
+            with conn_factory() as other:
+                neighbour[0] = store.task_for_practice_item(other, item, 1, NOW)
+        return real_add_task(*args, **kwargs)
+
+    monkeypatch.setattr(store, "add_task", add_task_after_the_neighbour)
+
+    task_id = store.task_for_practice_item(conn, item, 1, NOW)
+
+    assert task_id == neighbour[0], "опоздавший открывает задачу того, кто успел"
+    assert conn.execute(
+        "SELECT COUNT(*) FROM task WHERE text = 'Найди 3/4 от 40'"
+    ).fetchone()[0] == 1
+
+
 def test_a_book_of_another_child_is_not_found(client, conn_factory, accounts):
     """Внешний ключ подтверждает, что книга есть, а не что она этого ребёнка."""
     from app.profile.store import add_child, add_subject
@@ -677,6 +737,23 @@ def test_a_reopened_session_can_be_finished_again(lesson):
     assert conn.execute(
         "SELECT outcome FROM session WHERE id = ?", (session,)
     ).fetchone()["outcome"] == "solved"
+
+
+def test_a_parent_reply_reaches_the_model_as_an_adults_words(lesson, spy):
+    """Реплика взрослого уходила модели как слова ребёнка.
+
+    История отдаётся в запрос двумя ролями, и всё, что не от помощника, было
+    «user» без пометки: объяснение родителя читалось как мысль самого ученика.
+    """
+    from app.tutor.store import reopen_with_parent
+
+    conn, session = lesson["conn"], lesson["session"]
+    reopen_with_parent(conn, session, 1, "Смотри на знаменатель", NOW)
+    hint(conn, session, 1, NOW)
+
+    said = [message["content"] for message in spy[-1]["messages"]]
+    assert "Взрослый объяснил ребёнку: Смотри на знаменатель" in said
+    assert "Смотри на знаменатель" not in said
 
 
 def test_the_child_note_reaches_the_model_once(lesson, spy):

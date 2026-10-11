@@ -221,6 +221,61 @@ def test_a_hung_share_degrades_instead_of_hanging_the_request(client, settings_e
     assert time.monotonic() - started < 5, "запрос ждал зависшую шару"
 
 
+def test_a_probe_at_work_does_not_refuse_its_neighbour():
+    """Работающая проба — не повисшая: второй запрос с тем же именем ждёт её.
+
+    Отказ получал любой, кто пришёл, пока чужая проба ещё шла. Просмотрщик PDF
+    шлёт несколько Range-запросов разом, и второй получал 404 «файл книги
+    недоступен» при исправной шаре.
+    """
+    import threading
+
+    import app.health as health
+
+    entered, release = threading.Event(), threading.Event()
+    answers = {}
+
+    def slow():
+        entered.set()
+        release.wait(5)
+        return "первый"
+
+    first = threading.Thread(
+        target=lambda: answers.update(first=health.with_deadline("book-file", slow, None))
+    )
+    first.start()
+    assert entered.wait(5)
+    threading.Timer(0.05, release.set).start()
+
+    answers["second"] = health.with_deadline("book-file", lambda: "второй", None)
+    first.join(5)
+
+    assert answers == {"first": "первый", "second": "второй"}
+
+
+def test_a_hung_probe_is_refused_at_once_and_not_started_again(monkeypatch):
+    """А вот повисшая — отказ сразу и без нового потока: их не убить."""
+    import threading
+    import time
+
+    import app.health as health
+
+    monkeypatch.setattr(health, "SHARE_TIMEOUT", 0.05)
+    release = threading.Event()
+    started_again = []
+
+    assert health.with_deadline("files", lambda: release.wait(5), "нет ответа") == "нет ответа"
+    began = time.monotonic()
+    answer = health.with_deadline(
+        "files", lambda: started_again.append(1), "нет ответа", timeout=5
+    )
+    release.set()
+
+    assert answer == "нет ответа"
+    assert started_again == []
+    assert time.monotonic() - began < 2, "срок повисшей пробы вышел — ждать её незачем"
+
+
 def test_ready_says_nothing_about_paths(client):
     """Роут анонимный: наружу уходят названия проверок, а не устройство хоста."""
     body = client.get("/ready").text

@@ -13,6 +13,7 @@ from app.profile.store import (
     add_child,
     add_subject,
     add_teacher,
+    list_subjects,
     school_year_of,
     school_year_plan,
     start_school_year,
@@ -103,6 +104,25 @@ def test_subjects_stay_put_when_the_parent_says_so(client, conn_factory):
         start_school_year(conn, 2026, MOMENT, copy_subjects=False)
 
         assert conn.execute("SELECT COUNT(*) FROM subject WHERE year = 2026").fetchone()[0] == 0
+
+
+def test_the_year_moves_even_when_subjects_are_not_copied(client, conn_factory):
+    """Переход без переноса предметов оставлял действующим прошлый год.
+
+    Предметы нового года, заведённые после перехода руками, в рабочие списки
+    не попадали: там по-прежнему стояла прошлогодняя программа.
+    """
+    with conn_factory() as conn:
+        child = add_child(conn, "Миша", grade=5, login="uch82", password="пароль-ученика", now=NOW)
+        add_subject(conn, child, "Математика", year=2025)
+
+        start_school_year(conn, 2026, MOMENT, copy_subjects=False)
+        while_empty = [row["name"] for row in list_subjects(conn, child)]
+        add_subject(conn, child, "Алгебра", year=2026)
+        filled = [row["name"] for row in list_subjects(conn, child)]
+
+    assert while_empty == ["Математика"], "пока новый год пуст, списки держатся на прошлом"
+    assert filled == ["Алгебра"]
 
 
 def test_the_same_year_cannot_be_started_twice(client, conn_factory):

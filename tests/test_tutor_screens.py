@@ -134,6 +134,39 @@ def test_parent_dashboard_names_what_it_measures(client, parent_login, child_log
     assert "доля сработавших блокировок, а не доля утечек" in page.text
 
 
+def test_dashboard_starts_with_the_topics_that_struggle(client, parent_login, conn_factory):
+    """«Где буксует» открывался выученными темами.
+
+    Сортировка шла по названию уровня, а по алфавиту `known` стоит раньше
+    `shaky` и `unknown`: то, ради чего родитель открывает блок, уезжало вниз.
+    """
+    from datetime import date, timedelta
+
+    from app.profile.store import add_subject
+    from app.tutor.store import update_mastery
+
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Математика", 2026)
+        learnt, stuck = (
+            conn.execute(
+                "INSERT INTO topic (subject_id, name) VALUES (?, ?) RETURNING id",
+                (subject, name),
+            ).fetchone()[0]
+            for name in ("Тема выученная", "Тема трудная")
+        )
+        conn.commit()
+        for day in range(3):
+            update_mastery(
+                conn, 1, learnt, correct=True, today=date(2026, 9, 1) + timedelta(days=day)
+            )
+        update_mastery(conn, 1, stuck, correct=False, today=date(2026, 9, 3))
+
+    parent_login()
+    page = client.get("/parent/progress/1").text
+
+    assert page.index("Тема трудная") < page.index("Тема выученная")
+
+
 def test_dashboard_is_closed_to_the_child(client, child_login):
     child_login()
 
@@ -685,12 +718,16 @@ def test_a_parent_viewing_a_session_does_not_score_the_child(
     # А сервер отвергает такой ответ и напрямую: экран — не единственный вход.
     refused = client.post(f"{session_url}/answer", data={"given": "15"})
     assert refused.status_code == 400
+    # «Следующий шаг» — такое же действие ученика: лестница его, а не родителя.
+    assert client.post(f"{session_url}/hint", data={"advance": "true"}).status_code == 400
 
     with conn_factory() as conn:
         assert conn.execute("SELECT COUNT(*) FROM mastery").fetchone()[0] == 0
-        assert conn.execute(
-            "SELECT ended_at FROM session ORDER BY id DESC LIMIT 1"
-        ).fetchone()["ended_at"] is None
+        last = conn.execute(
+            "SELECT ended_at, stage FROM session ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        assert last["ended_at"] is None
+        assert last["stage"] == 1, "ступень двигает только сам ученик"
 
     # Свой канал у взрослого остаётся и помечается явно.
     client.post(f"{session_url}/reply", data={"note": "Посмотри на знаменатель"})

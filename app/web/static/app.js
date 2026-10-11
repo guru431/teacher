@@ -136,13 +136,19 @@
   }
 
   // Убрать один файл: FileList только для чтения, поэтому набор собирается
-  // заново без ненужного.
+  // заново без ненужного. Старый браузер собрать его не даёт (`new
+  // DataTransfer()` бросает исключение) — тогда снимается весь выбор этого
+  // входа: грубо, но кнопка «×» не остаётся мёртвой, а файл — неубираемым.
   function remove(input, index) {
-    var carrier = new DataTransfer();
-    Array.prototype.forEach.call(input.files || [], function (file, position) {
-      if (position !== index) carrier.items.add(file);
-    });
-    input.files = carrier.files;
+    try {
+      var carrier = new DataTransfer();
+      Array.prototype.forEach.call(input.files || [], function (file, position) {
+        if (position !== index) carrier.items.add(file);
+      });
+      input.files = carrier.files;
+    } catch (error) {
+      input.value = "";
+    }
     refresh();
     say("");
   }

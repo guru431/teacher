@@ -28,9 +28,10 @@ from base64 import b64encode
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from app.errors import Invalid
-from app.llm import KEY_ENV, LLMUnavailable, ask
+from app.llm import GATEWAY_URL, KEY_ENV, LLMUnavailable, ask
 
 log = logging.getLogger("teacher.vision")
 
@@ -38,7 +39,10 @@ log = logging.getLogger("teacher.vision")
 # на storage-host), запись из домашней сети не уходит. До 2026-09-29 здесь стоял прямой
 # адрес службы — он работал без авторизации и обходил пульт и учёт незаметно.
 # Право на маршрут выдано ключу teacher (the gateway access policy).
-WHISPER_URL = "http://gateway.example.com:4000/speech/transcriptions"
+# Хост — тот же, что у ролей (`LLM_GATEWAY_URL`), а не свой литерал: шлюз один,
+# и при его переезде адрес из окружения менял бы модели, а голос оставался бы
+# на прежней машине.
+WHISPER_URL = urlsplit(GATEWAY_URL)._replace(path="/speech/transcriptions").geturl()
 WHISPER_TIMEOUT = 180
 # Сервис на model-host — OpenAI-совместимый: имя модели обязательно.
 WHISPER_MODEL = "whisper-1"
