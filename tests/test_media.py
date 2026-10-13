@@ -325,7 +325,9 @@ def test_voice_goes_through_gateway_with_teacher_key(monkeypatch, tmp_path):
     recording.write_bytes(b"RIFF0000WAVE")
 
     assert store.transcribe(recording) == "ok"
-    assert sent["request"].full_url == "http://gateway.example.com:4000/speech/transcriptions"
+    # С 2026-10-13 — маршрут службы диктовки (GigaAM v3 на процессоре model-host): слот карты
+    # не нужен, и голос в одном пакете с фото не ждёт, пока gemma4 освободит карту.
+    assert sent["request"].full_url == "http://gateway.example.com:4000/speech/lite/transcriptions"
     assert sent["request"].get_header("Authorization") == "Bearer gw-test"
 
 

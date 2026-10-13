@@ -35,16 +35,18 @@ from app.llm import GATEWAY_URL, KEY_ENV, LLMUnavailable, ask
 
 log = logging.getLogger("teacher.vision")
 
-# Сквозной маршрут шлюза в слот asr: распознаёт Whisper на model-host (до 2026-10-09 —
-# на storage-host), запись из домашней сети не уходит. До 2026-09-29 здесь стоял прямой
-# адрес службы — он работал без авторизации и обходил пульт и учёт незаметно.
+# Сквозной маршрут шлюза к службе диктовки на model-host (GigaAM v3 на процессоре, с
+# 2026-10-13), запись из домашней сети не уходит. До этого голос шёл в Whisper (слот
+# asr, `/speech/transcriptions`), но с раскладки карты v2 Whisper и gemma4 (роль
+# `local-vision` — фото) на карте вместе не живут: пакет «фото + голос» ждал бы дольше
+# своего бюджета. Служба диктовки карту не занимает и слот не ждёт; только русская речь.
 # Право на маршрут выдано ключу teacher (the gateway access policy).
 # Хост — тот же, что у ролей (`LLM_GATEWAY_URL`), а не свой литерал: шлюз один,
 # и при его переезде адрес из окружения менял бы модели, а голос оставался бы
 # на прежней машине.
-WHISPER_URL = urlsplit(GATEWAY_URL)._replace(path="/speech/transcriptions").geturl()
+WHISPER_URL = urlsplit(GATEWAY_URL)._replace(path="/speech/lite/transcriptions").geturl()
 WHISPER_TIMEOUT = 180
-# Сервис на model-host — OpenAI-совместимый: имя модели обязательно.
+# Контракт OpenAI-совместимый: поле `model` шлём, служба диктовки его принимает и не читает.
 WHISPER_MODEL = "whisper-1"
 # Снимок с телефона — 3–8 МБ; 20 даёт запас на планшетную камеру и отсекает
 # видео, случайно выбранное вместо фотографии.
@@ -222,7 +224,7 @@ def read_task_from_photo(
 
 
 def transcribe(path: Path, *, timeout: float | None = None) -> str:
-    """Голос → текст через Whisper на model-host. Наружу запись не уходит.
+    """Голос → текст через службу диктовки на model-host. Наружу запись не уходит.
 
     Ответ читается как JSON: у whisper-совместимого API поле `text`. Сетевые
     ошибки переводятся в понятную фразу — «модель не ответила» ребёнку ничего
