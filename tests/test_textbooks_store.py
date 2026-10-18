@@ -60,6 +60,22 @@ def test_current_chapter_is_unique_per_textbook(conn, subject_id):
     assert marked["n"] == 1
 
 
+def test_marking_the_current_chapter_leaves_the_search_index_alone(conn, subject_id):
+    """Триггер индекса срабатывал на правку любой колонки главы.
+
+    Отметка текущей главы снимается со всего учебника, и каждое открытие главы
+    удаляло и заново вставляло в FTS текст всех глав книги.
+    """
+    book = add_textbook(conn, subject_id, "Математика 5 класс")
+    chapters = [add_chapter(conn, book, f"Глава {n}", number=str(n)) for n in range(1, 4)]
+
+    before = conn.total_changes
+    set_current_chapter(conn, book, chapters[0])
+
+    # Три снятые отметки и одна поставленная — и ни одной строки индекса.
+    assert conn.total_changes - before == 4
+
+
 def test_new_textbook_has_no_current_chapter(conn, subject_id):
     book = add_textbook(conn, subject_id, "Русский язык 5 класс")
 

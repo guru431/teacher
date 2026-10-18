@@ -262,15 +262,23 @@ def transcribe(path: Path, *, timeout: float | None = None) -> str:
         },
     )
     waiting = WHISPER_TIMEOUT if timeout is None else min(WHISPER_TIMEOUT, timeout)
+    unreadable = (
+        "Не получилось разобрать запись — попробуйте ещё раз или напечатайте"
+        " задачу текстом."
+    )
     try:
         with urllib.request.urlopen(request, timeout=waiting) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as error:
         log.warning("whisper не ответил (%s)", type(error).__name__)
-        raise Invalid(
-            "Не получилось разобрать запись — попробуйте ещё раз или напечатайте"
-            " задачу текстом."
-        ) from error
+        raise Invalid(unreadable) from error
+
+    # Валидный JSON — ещё не ответ службы: заглушка прокси или сменившийся
+    # контракт дают массив или строку, и `payload.get` падал мимо перехвата —
+    # ребёнок видел 500 вместо этой фразы.
+    if not isinstance(payload, dict) or not isinstance(payload.get("text") or "", str):
+        log.warning("служба диктовки ответила не текстом (%s)", type(payload).__name__)
+        raise Invalid(unreadable)
 
     text = (payload.get("text") or "").strip()
     if not text:

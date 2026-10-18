@@ -331,6 +331,35 @@ def test_voice_goes_through_gateway_with_teacher_key(monkeypatch, tmp_path):
     assert sent["request"].get_header("Authorization") == "Bearer gw-test"
 
 
+@pytest.mark.parametrize("answer", [b'["text"]', b'"ok"', b'{"text": 5}'])
+def test_voice_answer_that_is_not_a_text_object_is_a_clear_refusal(
+    monkeypatch, tmp_path, answer
+):
+    """Валидный JSON — ещё не ответ службы.
+
+    Заглушка прокси или сменившийся контракт дают массив или строку, и
+    `payload.get` падал мимо перехвата: ребёнок видел 500 вместо фразы.
+    """
+    from app.vision import store
+
+    class FakeResponse:
+        def read(self):
+            return answer
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(store.urllib.request, "urlopen", lambda request, timeout=None: FakeResponse())
+    recording = tmp_path / "note.wav"
+    recording.write_bytes(b"RIFF0000WAVE")
+
+    with pytest.raises(Invalid, match="Не получилось разобрать запись"):
+        store.transcribe(recording)
+
+
 def test_photo_is_read_by_the_local_role_of_the_gateway(conn_factory, monkeypatch, tmp_path):
     """Снимок задачи читает `local-vision`, а не облачный `vision`.
 

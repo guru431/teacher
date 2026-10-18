@@ -65,13 +65,16 @@ def clean_multiline_text(value: str | None, *, field: str, max_length: int) -> s
     (поймано на живом 2026-09-07). Переводы строки здесь разрешены, `\\r\\n`
     приводится к `\\n`, остальные управляющие по-прежнему запрещены — они
     ломают разметку списков и обрывают строку внутри SQLite.
+
+    Табуляция тоже содержание: текст страницы PDF приходит с ней, и таблица
+    значений из учебника отвергалась тем же отказом.
     """
     text = (value or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     if not text:
         raise Invalid(f"Заполните поле «{field}».")
     if len(text) > max_length:
         raise Invalid(f"Поле «{field}» длиннее {max_length} знаков.")
-    if (_CONTROL - {"\n"}) & set(text):
+    if (_CONTROL - {"\n", "\t"}) & set(text):
         raise Invalid(f"Поле «{field}» содержит недопустимые символы.")
     return text
 

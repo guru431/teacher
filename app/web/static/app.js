@@ -253,14 +253,30 @@
     return button;
   }
 
+  // Записанный файл узнаётся по себе, а не по префиксу имени: выбранный
+  // ребёнком «zapis_uroka.mp3» снимался вместе с записью. Сравниваются имя,
+  // размер и время создания — браузер не обещает, что `input.files` вернёт
+  // тот же объект File, который в него положили.
+  var recorded = null;
+
+  function isRecorded(file) {
+    return !!recorded && file.name === recorded.name &&
+      file.size === recorded.size && file.lastModified === recorded.lastModified;
+  }
+
+  function withoutRecording() {
+    var carrier = new DataTransfer();
+    Array.prototype.forEach.call(voiceInput.files || [], function (kept) {
+      if (!isRecorded(kept)) carrier.items.add(kept);
+    });
+    return carrier;
+  }
+
   // Снять именно записанное, а не первый попавшийся файл: во вход голоса
   // ребёнок мог до этого выбрать файл сам.
   function forgetRecording() {
-    var carrier = new DataTransfer();
-    Array.prototype.forEach.call(voiceInput.files || [], function (kept) {
-      if (kept.name.indexOf("zapis") !== 0) carrier.items.add(kept);
-    });
-    voiceInput.files = carrier.files;
+    voiceInput.files = withoutRecording().files;
+    recorded = null;
     dropPreview();
     say("");
     refresh();
@@ -309,12 +325,10 @@
 
         // Запись становится обычным вложением: форма уходит тем же POST, и
         // сервер не знает разницы между ней и выбранным файлом.
-        var carrier = new DataTransfer();
-        Array.prototype.forEach.call(voiceInput.files || [], function (kept) {
-          if (kept.name.indexOf("zapis") !== 0) carrier.items.add(kept);
-        });
+        var carrier = withoutRecording();
         carrier.items.add(file);
         voiceInput.files = carrier.files;
+        recorded = file;
 
         say("Записано " + clock(seconds()) + " — послушай, прежде чем отправлять");
         finish();

@@ -584,6 +584,7 @@ def _add_override(
 ) -> int:
     when = clean_date(day, field="Дата")
     target_day = clean_date(new_date, field="Новая дата") if new_date else None
+    number = clean_lesson_no(new_lesson_no) if new_lesson_no is not None else None
     # Проверка и запись — под одной блокировкой: занятость места назначения,
     # как и пересечение периодов, ограничением схемы не выразить, и два
     # одновременных переноса оба увидели бы свободную клетку.
@@ -591,11 +592,20 @@ def _add_override(
         conn.execute("BEGIN IMMEDIATE")
         _refuse_impossible(conn, child_id, when, slot_id, new_subject_id)
         if action in ("moved", "added"):
+            # Перенос без нового номера встаёт под номером своего слота
+            # (`_moved_lesson`) — его и проверяем. Прежде проверка получала
+            # `None` и молчала: перенос с 7 на 14 сентября без номера ставил в
+            # 14-е второй урок с тем же номером.
+            landing = number
+            if landing is None and slot_id is not None:
+                landing = conn.execute(
+                    "SELECT lesson_no FROM schedule_slot WHERE id = ?", (slot_id,)
+                ).fetchone()["lesson_no"]
             _refuse_occupied(
                 conn,
                 child_id,
                 target_day or when,
-                clean_lesson_no(new_lesson_no) if new_lesson_no is not None else None,
+                landing,
                 moving=slot_id,
                 origin_day=when,
             )
@@ -609,7 +619,7 @@ def _add_override(
                 slot_id,
                 action,
                 target_day,
-                clean_lesson_no(new_lesson_no) if new_lesson_no is not None else None,
+                number,
                 clean_optional_time(new_time_from, field="Начало урока"),
                 clean_optional_time(new_time_to, field="Конец урока"),
                 new_subject_id,

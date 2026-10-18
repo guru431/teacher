@@ -229,12 +229,23 @@ def history_screen(
     только от числа разборов, и при двадцати одном черновике без единого
     разбора кнопки не появлялось вовсе — двадцать первый черновик оставался
     недостижим.
+
+    Сдвиг приводится к длине списка: после удаления записей ссылка «Показать
+    ещё» вела за конец, и экран печатал «Показаны 21–20 из 20» над пустым списком.
     """
     child = _child_or_404(conn, account, child_id)
-    offset = max(offset, 0)
-    drafts_offset = max(drafts, 0)
-    quizzes_offset = max(quizzes, 0)
     only_open = only == "open"
+    total = count_sessions(conn, child_id, only_open=only_open)
+    drafts_total = count_drafts(conn, child_id)
+    quizzes_total = count_quizzes(conn, child_id)
+
+    def within(at: int, count: int) -> int:
+        last_page = max(count - 1, 0) // HISTORY_PAGE * HISTORY_PAGE
+        return min(max(at, 0), last_page)
+
+    offset = within(offset, total)
+    drafts_offset = within(drafts, drafts_total)
+    quizzes_offset = within(quizzes, quizzes_total)
     return templates.TemplateResponse(
         request,
         "tutor_history.html",
@@ -246,14 +257,14 @@ def history_screen(
             "drafts": drafts_of(
                 conn, child_id, limit=HISTORY_PAGE, offset=drafts_offset
             ),
-            "drafts_total": count_drafts(conn, child_id),
+            "drafts_total": drafts_total,
             "drafts_offset": drafts_offset,
             "quizzes": list_quizzes(
                 conn, child_id, limit=HISTORY_PAGE, offset=quizzes_offset
             ),
-            "quizzes_total": count_quizzes(conn, child_id),
+            "quizzes_total": quizzes_total,
             "quizzes_offset": quizzes_offset,
-            "total": count_sessions(conn, child_id, only_open=only_open),
+            "total": total,
             "offset": offset,
             "page": HISTORY_PAGE,
             "only_open": only_open,

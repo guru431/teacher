@@ -536,6 +536,23 @@ def test_moving_a_weekly_lesson_onto_its_own_next_occurrence_is_refused(school):
         move_lesson(conn, child, slot, MONDAY, new_date=NEXT_MONDAY, new_lesson_no=1)
 
 
+def test_moving_to_another_day_without_a_number_checks_the_lessons_own_number(school):
+    """Без `new_lesson_no` проверка занятости не делалась вовсе.
+
+    Перенесённый урок встаёт под номером своего слота, и тот же перенос с 7 на
+    14 сентября, но без номера, ставил в 14-е второй урок №1.
+    """
+    conn, child = school["conn"], school["child_id"]
+    slot = add_slot(conn, school["period_id"], 1, 1, school["math"])
+
+    with pytest.raises(Conflict, match="урок 1 уже занят"):
+        move_lesson(conn, child, slot, MONDAY, new_date=NEXT_MONDAY)
+
+    # На свободный день перенос без номера по-прежнему проходит.
+    move_lesson(conn, child, slot, MONDAY, new_date=TUESDAY)
+    assert [lesson.lesson_no for lesson in day_schedule(conn, child, TUESDAY)] == [1]
+
+
 def test_moving_a_lesson_within_its_own_day_is_still_allowed(school):
     """Само переносимое занятие себе не мешает — иначе перенести нельзя ничего."""
     conn, child = school["conn"], school["child_id"]

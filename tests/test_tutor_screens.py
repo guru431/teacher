@@ -696,6 +696,26 @@ def test_history_pages_through_a_long_list(client, child_login, conn_factory):
     assert "Показать ещё" not in later, "дальше ничего нет"
 
 
+def test_history_offset_past_the_end_shows_the_last_page(client, child_login, conn_factory):
+    """После удаления записей ссылка листания вела за конец списка.
+
+    Было двадцать пять разборов, родитель удалил пять — и `offset=20` давал
+    «Показаны 21–20 из 20» над пустым списком.
+    """
+    from app.tutor.store import add_task, start_session
+
+    with conn_factory() as conn:
+        for number in range(20):
+            task = add_task(conn, 1, f"Задача номер {number}", NOW)
+            start_session(conn, 1, task, NOW)
+
+    child_login()
+    page = client.get("/child/1/history?offset=20").text
+    assert "Задача номер 0" in page
+    assert "Показаны 1–20 из 20" in page
+    assert "Новее" not in page, "это и есть первая страница"
+
+
 def test_a_parent_viewing_a_session_does_not_score_the_child(
     client, child_login, parent_login, conn_factory
 ):
@@ -940,11 +960,14 @@ def test_paging_one_history_list_keeps_the_others_in_place(
     import re
     from urllib.parse import parse_qs, urlsplit
 
-    from app.tutor.store import add_task
+    from app.tutor.store import add_task, start_session
 
     with conn_factory() as conn:
         for number in range(21):
             add_task(conn, 1, f"Черновик номер {number}", NOW, status="draft")
+            # Сдвиг за концом списка приводится к последней странице, поэтому
+            # `offset=20` держится только на двадцати одном настоящем разборе.
+            start_session(conn, 1, add_task(conn, 1, f"Задача номер {number}", NOW), NOW)
 
     child_login()
     page = client.get("/child/1/history?only=open&offset=20&drafts=20").text

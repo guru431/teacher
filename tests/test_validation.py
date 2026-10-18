@@ -140,6 +140,21 @@ def test_task_text_keeps_line_breaks(client, conn_factory, accounts):
     assert stored == "У Маши было 36 конфет.\nОна отдала треть.", "перевод строки сохранён и нормализован"
 
 
+def test_task_text_keeps_tabs(client, conn_factory, accounts):
+    """Текст со страницы PDF приходит с табуляцией — тот же класс отказа.
+
+    Таблица значений из учебника («x\\t1\\t2») получала «поле содержит
+    недопустимые символы», и разбор не начинался.
+    """
+    from app.tutor.store import add_task
+
+    with conn_factory() as conn:
+        task_id = add_task(conn, 1, "Заполни таблицу:\nx\t1\t2\ny\t?\t?", NOW)
+        stored = conn.execute("SELECT text FROM task WHERE id = ?", (task_id,)).fetchone()[0]
+
+    assert stored == "Заполни таблицу:\nx\t1\t2\ny\t?\t?"
+
+
 def test_task_text_still_rejects_other_control_characters(client, conn_factory, accounts):
     from app.errors import Invalid
     from app.tutor.store import add_task
