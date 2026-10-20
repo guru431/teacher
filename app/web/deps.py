@@ -57,7 +57,7 @@ def plural(count: int, one: str, few: str, many: str) -> str:
 
 
 def template_globals() -> dict[str, object]:
-    """Значения, доступные всем шаблонам. base — префикс Apache (/teacher)."""
+    """Значения, доступные всем шаблонам. base — префикс Apache (на teacher.example.com пустой)."""
     return {
         "base": get_settings().base_path,
         "static_version": static_version(),

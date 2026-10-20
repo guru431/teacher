@@ -141,7 +141,7 @@ def test_overlong_credentials_are_refused_before_hashing(client, accounts):
 
 
 def test_login_body_is_capped(client, accounts):
-    """Apache пускает в /teacher/ до 12 МиБ — форме входа столько не нужно."""
+    """Apache пускает в сервис до 12 МиБ — форме входа столько не нужно."""
     response = client.post(
         "/login",
         content=b"login=mama&password=" + b"x" * 9000,

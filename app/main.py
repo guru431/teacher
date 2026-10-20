@@ -28,8 +28,8 @@ SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 # страницами Range-запросами, и с no-store часть браузеров перекачивает
 # двадцатимегабайтный учебник на каждый прыжок по оглавлению. `private`
 # обязателен: между браузером и сервисом стоит Apache, а `public` разрешил бы
-# ему держать чужую книгу. Путь ищется, а не сверяется с начала строки: снаружи
-# адрес приходит с префиксом /teacher.
+# ему держать чужую книгу. Путь ищется, а не сверяется с начала строки: под
+# префиксом (TEACHER_BASE_PATH) адрес начинается с него.
 BOOK_FILE = re.compile(r"/child/\d+/book/\d+/file$")
 
 
@@ -95,8 +95,8 @@ def _wants_html(request: Request) -> bool:
 
 
 def create_app() -> FastAPI:
-    # root_path — префикс, под которым Apache публикует приложение; префикс он
-    # НЕ срезает. openapi_url=None: docs_url/redoc_url убирают только Swagger и
+    # root_path — префикс, под которым Apache публикует приложение (на
+    # teacher.example.com пустой); префикс он НЕ срезает. openapi_url=None: docs_url/redoc_url убирают только Swagger и
     # ReDoc, а /openapi.json остаётся и отдаёт схему со всеми роутами всему
     # интернету.
     app = FastAPI(
@@ -175,7 +175,7 @@ def create_app() -> FastAPI:
     # Форма входа — единственный анонимный роут, который что-то принимает.
     # Проверка по Content-Length отсекает большое тело до чтения; запрос без
     # длины (chunked) закрывает `LimitRequestBody` в Apache — см.
-    # deploy/apache-location.conf.
+    # deploy/apache-vhost.conf.
     @app.middleware("http")
     async def limit_login_body(request: Request, call_next) -> Response:
         if request.method == "POST" and request.url.path.endswith("/login"):
@@ -189,10 +189,11 @@ def create_app() -> FastAPI:
     # это целиком на совести браузера; Sec-Fetch-Site и Origin шлют те же
     # браузеры и стоят десяток строк — второй замок на той же двери.
     #
-    # Соседей по example.com (/other-app/, /other-crm/) это НЕ закрывает и закрыть не
-    # может: у них тот же origin. Их страница и cookie получает, и любую нашу
-    # страницу читает — вместе с любым токеном внутри неё. Граница между
-    # сервисами одного vhost проводится на уровне vhost, а не приложения.
+    # Соседи по example.com (/other-app/, /other-crm/, another-app.example.com) с переезда на
+    # свой поддомен (2026-10-21) — тот же сайт, но другой origin: их запрос
+    # приходит с `Sec-Fetch-Site: same-site` и отвергается здесь же. Пока
+    # сервис жил префиксом /teacher/ в их vhost, origin был общий, и такая
+    # страница читала любую нашу — граница проходила только по vhost.
     @app.middleware("http")
     async def reject_cross_origin_writes(request: Request, call_next) -> Response:
         if request.method not in SAFE_METHODS and _comes_from_elsewhere(request):

@@ -35,7 +35,8 @@ def get_settings() -> Settings:
         backup_dir=Path(os.environ.get("TEACHER_BACKUP_DIR", str(files_root / "backups"))),
         session_secret=secret,
         socket_path=os.environ.get("TEACHER_SOCKET", "/run/teacher/web.sock"),
-        # base_path может быть пустым (локальный запуск и тесты без прокси).
-        base_path=os.environ.get("TEACHER_BASE_PATH", "/teacher").rstrip("/"),
+        # Префикс, под которым Apache публикует приложение. На своём поддомене
+        # (teacher.example.com, с 2026-10-21) его нет — пустой, как и в тестах.
+        base_path=os.environ.get("TEACHER_BASE_PATH", "").rstrip("/"),
         secure_cookies=os.environ.get("TEACHER_SECURE_COOKIES", "1") == "1",
     )

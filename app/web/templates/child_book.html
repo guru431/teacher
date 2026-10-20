@@ -13,8 +13,9 @@
 
   {% if book['file_path'] %}
   {# Открывается новой вкладкой: страницы сервиса запрещено вставлять в кадр
-     (`frame-ancestors 'none'`), и встроить просмотрщик в эту страницу нельзя,
-     не ослабив политику для соседей по example.com. #}
+     (`frame-ancestors 'none'`). Пока сервис жил префиксом в vhost example.com,
+     ослабление до `'self'` пустило бы и соседей; на своём поддомене это уже
+     не так (см. IDEAS.md). #}
   <p class="button-row">
     <a class="button button-primary" href="{{ file_url }}" target="_blank" rel="noopener">Открыть книгу</a>
     <a class="button button-soft" href="{{ file_url }}?download=1">Скачать</a>

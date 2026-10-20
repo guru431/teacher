@@ -383,17 +383,18 @@ def test_null_origin_without_fetch_metadata_is_still_refused(client, parent_logi
 
 
 def test_session_cookie_flags_in_production_mode(tmp_path, monkeypatch):
-    """Secure и Path=/teacher/ проверяются при продовых настройках.
+    """Secure и Path=/ проверяются при продовых настройках.
 
-    Дальнейшие запросы этим клиентом делать нельзя: cookie с Path=/teacher/
-    не отправляется на /login — это и есть проверяемое здесь свойство.
+    С 2026-10-21 сервис живёт на своём поддомене teacher.example.com от корня:
+    префикса нет, и cookie относится ко всему хосту. Прежде, под префиксом
+    /teacher/ общего vhost, путь был /teacher/.
     """
     from fastapi.testclient import TestClient
 
     monkeypatch.setenv("TEACHER_DB_PATH", str(tmp_path / "teacher.db"))
     monkeypatch.setenv("TEACHER_FILES_ROOT", str(tmp_path / "files"))
     monkeypatch.setenv("TEACHER_SESSION_SECRET", "test-secret")
-    monkeypatch.setenv("TEACHER_BASE_PATH", "/teacher")
+    monkeypatch.setenv("TEACHER_BASE_PATH", "")
     monkeypatch.setenv("TEACHER_SECURE_COOKIES", "1")
 
     from app.accounts import create_account
@@ -408,13 +409,13 @@ def test_session_cookie_flags_in_production_mode(tmp_path, monkeypatch):
 
     # follow_redirects=False: после входа отдаётся 303, и по редиректу клиент
     # уехал бы на страницу, в заголовках которой set-cookie уже нет.
-    cookie = TestClient(app, base_url="https://example.com").post(
-        "/teacher/login",
+    cookie = TestClient(app, base_url="https://teacher.example.com").post(
+        "/login",
         data={"login": "mama", "password": "секрет-родителя"},
         follow_redirects=False,
     ).headers["set-cookie"]
 
-    assert "Path=/teacher/" in cookie
+    assert "Path=/;" in cookie
     assert "HttpOnly" in cookie
     assert "Secure" in cookie
     get_settings.cache_clear()
