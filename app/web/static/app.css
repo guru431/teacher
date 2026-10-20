@@ -825,6 +825,21 @@ select { cursor: pointer; }
 .chapter-text { max-width: 68ch; overflow-wrap: break-word; }
 .chapter-text p { margin: 0 0 12px; line-height: 1.55; }
 
+/* Книга рядом с оглавлением — только когда app.js завёл кадр; без него экран
+   остаётся одной колонкой. `minmax(0, …)`: иначе колонка растёт под ширину
+   кадра и выталкивает его за край секции. */
+.book-layout.has-viewer {
+  display: grid; grid-template-columns: minmax(200px, 1fr) minmax(0, 2.4fr);
+  gap: 24px; align-items: start;
+}
+.book-viewer iframe {
+  display: block; width: 100%; height: min(85vh, 1100px);
+  background: white; border: 1px solid var(--line); border-radius: 14px;
+}
+@media (max-width: 900px) {
+  .book-layout.has-viewer { grid-template-columns: minmax(0, 1fr); }
+}
+
 /* Schedule */
 .week-switch { display: flex; margin-bottom: 16px; flex-wrap: wrap; gap: 9px; }
 /* Семь дней: на телефоне колонкой, на планшете и шире — сеткой. Суббота с

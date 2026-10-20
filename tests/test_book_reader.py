@@ -218,6 +218,36 @@ def test_book_screen_offers_open_and_download(client, child_login, book_with_fil
     assert f"/child/1/book/{book_with_file}/file?download=1" in page.text
 
 
+def test_only_the_book_file_may_be_framed_by_our_own_pages(client, child_login, book_with_file):
+    """На компьютере книга открывается во встроенном окне рядом с оглавлением.
+
+    `'self'` — только у файла книги: остальные страницы не вставляет в кадр
+    никто, в том числе свой экран. И `'self'` безопасен лишь на своём
+    поддомене: в vhost `example.com` им же были соседи `/other-app/`, `/other-crm/`.
+    """
+    child_login()
+
+    book = client.get(f"/child/1/book/{book_with_file}/file").headers["content-security-policy"]
+    screen = client.get(f"/child/1/book/{book_with_file}").headers["content-security-policy"]
+
+    assert "frame-ancestors 'self'" in book
+    assert "frame-ancestors 'none'" not in book
+    assert "frame-ancestors 'none'" in screen
+
+
+def test_book_screen_leaves_the_frame_to_the_script(client, child_login, book_with_file):
+    """Разметка даёт адрес, кадр заводит `app.js` — и только там, где PDF в кадре
+    показывается. Кадр в самой разметке грузил бы книгу и на планшете, который
+    её там не покажет; вкладка «Открыть книгу» остаётся у всех."""
+    child_login()
+
+    page = client.get(f"/child/1/book/{book_with_file}").text
+
+    assert f'data-book-frame="/child/1/book/{book_with_file}/file"' in page
+    assert "<iframe" not in page
+    assert 'target="_blank"' in page
+
+
 def test_book_screen_of_another_child_is_absent(
     client, child_login, book_with_file, conn_factory
 ):

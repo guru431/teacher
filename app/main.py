@@ -225,6 +225,9 @@ def create_app() -> FastAPI:
         # запрещает: внедрённый в разметку код остаётся неисполнимым.
         # frame-ancestors — второй замок на той же двери, что и SameSite=Lax:
         # cookie в чужой iframe не уходит, но и кадра теперь не будет.
+        # Исключение — файл книги: экран книги показывает его во встроенном
+        # окне, поэтому ему `'self'`. Шире не ослаблять, и `'self'` безопасен
+        # лишь на своём поддомене: в vhost example.com им были и соседи /other-app/.
         #
         # `media-src` с `blob:` — ровно для того, чтобы ребёнок мог послушать
         # свою запись до отправки: проигрыватель получает `URL.createObjectURL`
@@ -239,9 +242,10 @@ def create_app() -> FastAPI:
         # Приложение всё равно ставит своё: чужой конфиг может поменяться, а
         # значения выбраны те же, чтобы два источника не спорили о разном.
         # HSTS остаётся за Apache — он и владеет TLS.
+        framed_by = "'self'" if BOOK_FILE.search(request.url.path) else "'none'"
         response.headers.setdefault(
             "Content-Security-Policy",
-            "default-src 'self'; media-src 'self' blob:; frame-ancestors 'none'",
+            f"default-src 'self'; media-src 'self' blob:; frame-ancestors {framed_by}",
         )
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Referrer-Policy", "no-referrer")

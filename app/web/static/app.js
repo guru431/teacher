@@ -1,6 +1,7 @@
 // Единственный скрипт проекта. Нужен ровно для того, что разметкой не делается:
 // записать голос микрофоном, показать список прикреплённого и дать снять
-// лишнее. Всё остальное на страницах — обычные формы, и таким остаётся.
+// лишнее, показать книгу во встроенном окне там, где оно работает. Всё
+// остальное на страницах — обычные формы, и таким остаётся.
 //
 // Загружается отдельным файлом, а не inline: политика страниц
 // `default-src 'self'` разрешает скрипт со своего адреса и запрещает
@@ -56,6 +57,21 @@
       });
     }
   );
+
+  // --- книга рядом с оглавлением ------------------------------------------
+  // Кадр заводится здесь, а не разметкой: планшет и телефон PDF в кадре
+  // показывают плохо или никак, и кадр в разметке тянул бы книгу зря.
+  // `pdfViewerEnabled` — браузер показывает PDF сам; `pointer: fine` — мышь,
+  // а не палец. Остальным остаётся вкладка «Открыть книгу».
+  var viewer = document.querySelector("[data-book-frame]");
+  if (viewer && navigator.pdfViewerEnabled && window.matchMedia("(pointer: fine)").matches) {
+    var frame = document.createElement("iframe");
+    frame.src = viewer.getAttribute("data-book-frame");
+    frame.title = viewer.getAttribute("data-book-title");
+    viewer.appendChild(frame);
+    viewer.hidden = false;
+    viewer.parentNode.classList.add("has-viewer");
+  }
 
   var form = document.querySelector("[data-recorder]");
   if (!form) return;

@@ -12,10 +12,7 @@
   </div>
 
   {% if book['file_path'] %}
-  {# Открывается новой вкладкой: страницы сервиса запрещено вставлять в кадр
-     (`frame-ancestors 'none'`). Пока сервис жил префиксом в vhost example.com,
-     ослабление до `'self'` пустило бы и соседей; на своём поддомене это уже
-     не так (см. IDEAS.md). #}
+  {# Вкладка — у всех: встроенное окно рядом с оглавлением есть не везде. #}
   <p class="button-row">
     <a class="button button-primary" href="{{ file_url }}" target="_blank" rel="noopener">Открыть книгу</a>
     <a class="button button-soft" href="{{ file_url }}?download=1">Скачать</a>
@@ -34,31 +31,44 @@
     {% endif %}
   </p>
 
-  <h2 class="section-kicker">Оглавление</h2>
+  <div class="book-layout">
+    <div>
+      <h2 class="section-kicker">Оглавление</h2>
 
-  {# Оглавление ведёт на экран главы, а не прямо в PDF. Две причины. Место
-     чтения запоминает именно этот экран (`textbook.last_chapter_id`), и при
-     ссылке в файл «Продолжить чтение» не появлялось никогда: обычный путь
-     через полку его не задевал. И у книги без файла название вообще не было
-     ссылкой — распознанный текст главы прочитать было негде. Со страницы
-     главы PDF открывается одной кнопкой.
+      {# Оглавление ведёт на экран главы, а не прямо в PDF. Две причины. Место
+         чтения запоминает именно этот экран (`textbook.last_chapter_id`), и при
+         ссылке в файл «Продолжить чтение» не появлялось никогда: обычный путь
+         через полку его не задевал. И у книги без файла название вообще не было
+         ссылкой — распознанный текст главы прочитать было негде. Со страницы
+         главы PDF открывается одной кнопкой.
 
-     Число в подписи — НАПЕЧАТАННОЕ на странице, а `page_from` считает листы
-     файла с обложки; разницу задаёт родитель (`page_offset`). #}
-  {% if chapters %}
-  <ul class="chapter-list">
-    {% for chapter in chapters %}
-    {% set printed = (chapter['page_from'] - (book['page_offset'] or 0)) if chapter['page_from'] else None %}
-    <li class="{% if chapter['is_current'] %}is-current{% endif %}">
-      {% if chapter['number'] %}<span class="chapter-no">{{ chapter['number'] }}</span>{% endif %}
-      <a href="{{ base }}/child/{{ child['id'] }}/chapter/{{ chapter['id'] }}">{{ chapter['title'] }}</a>
-      {% if printed and printed > 0 %}<small>с. {{ printed }}</small>{% endif %}
-    </li>
-    {% endfor %}
-  </ul>
-  {% else %}
-  <p class="muted">Оглавления пока нет.</p>
-  {% endif %}
+         Число в подписи — НАПЕЧАТАННОЕ на странице, а `page_from` считает листы
+         файла с обложки; разницу задаёт родитель (`page_offset`). #}
+      {% if chapters %}
+      <ul class="chapter-list">
+        {% for chapter in chapters %}
+        {% set printed = (chapter['page_from'] - (book['page_offset'] or 0)) if chapter['page_from'] else None %}
+        <li class="{% if chapter['is_current'] %}is-current{% endif %}">
+          {% if chapter['number'] %}<span class="chapter-no">{{ chapter['number'] }}</span>{% endif %}
+          <a href="{{ base }}/child/{{ child['id'] }}/chapter/{{ chapter['id'] }}">{{ chapter['title'] }}</a>
+          {% if printed and printed > 0 %}<small>с. {{ printed }}</small>{% endif %}
+        </li>
+        {% endfor %}
+      </ul>
+      {% else %}
+      <p class="muted">Оглавления пока нет.</p>
+      {% endif %}
+    </div>
+
+    {# Встроенное окно: книга рядом с оглавлением. Кадр заводит app.js, и только
+       там, где браузер сам показывает PDF и управляется мышью: планшет и телефон
+       PDF в кадре показывают плохо или никак, им остаётся вкладка. В разметке
+       кадра нет, чтобы такой браузер не тянул книгу зря. Файлу книги разрешён
+       `frame-ancestors 'self'` (app/main.py), остальным страницам — `'none'`. #}
+    {% if book['file_path'] %}
+    <div class="book-viewer" data-book-frame="{{ file_url }}" data-book-title="{{ book['title'] }}" hidden></div>
+    {% endif %}
+  </div>
 </section>
 
 <a class="back-link" href="{{ base }}/child/{{ child['id'] }}/books"><span aria-hidden="true">←</span> К книгам</a>

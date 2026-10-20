@@ -14,8 +14,8 @@
       <p class="section-kicker">{{ chapter['subject_name'] }} · {{ chapter['book_title'] }}</p>
       <h2 id="chapter-title">{% if chapter['number'] %}{{ chapter['number'] }} · {% endif %}{{ chapter['title'] }}</h2>
     </div>
-    {# Страница открывается новой вкладкой: `frame-ancestors 'none'` запрещает
-       кадр и со своего origin, поэтому встроенного окна у книги нет. #}
+    {# Страница открывается новой вкладкой; встроенное окно — только на экране
+       книги, рядом с оглавлением. #}
     {% if chapter['file_path'] %}
     <a class="button button-soft button-tiny" target="_blank" rel="noopener"
        href="{{ base }}/child/{{ child['id'] }}/book/{{ chapter['book_id'] }}/file{% if chapter['page_from'] %}#page={{ chapter['page_from'] }}{% endif %}">
