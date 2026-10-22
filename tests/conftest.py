@@ -161,7 +161,13 @@ def _test_env(root: Path, monkeypatch, template: Path) -> None:
 
 @pytest.fixture
 def settings_env(tmp_path, monkeypatch, migrated_template):
+    from app.config import get_settings
+
     _test_env(tmp_path, monkeypatch, migrated_template)
+    # Кэш настроек переживает тест. Без сброса здесь тест без `client` получал
+    # базу соседа, а с `tmp_path_retention_policy = "failed"` — пустой файл на
+    # месте удалённого каталога (test_db, пара про `conn_factory`).
+    get_settings.cache_clear()
     return tmp_path
 
 
@@ -176,8 +182,8 @@ def shared_app(tmp_path_factory, migrated_template):
 
     Делить можно, потому что приложение ничего не запоминает о запросах:
     путь к базе, каталог файлов и секрет оно читает через `get_settings()` на
-    каждом запросе, а фикстура `client` сбрасывает кэш настроек под окружение
-    теста. Запекается при сборке только `root_path` — он у всех тестов пустой;
+    каждом запросе, а фикстура `settings_env` сбрасывает кэш настроек под
+    окружение теста. Запекается при сборке только `root_path` — он у всех тестов пустой;
     тест с иным префиксом собирает своё приложение (test_auth). Состояние
     модулей (счётчики перебора, пробы шары) сбрасывают autouse-фикстуры ниже.
     """
@@ -197,9 +203,6 @@ def shared_app(tmp_path_factory, migrated_template):
 
 @pytest.fixture
 def client(settings_env, shared_app):
-    from app.config import get_settings
-
-    get_settings.cache_clear()
     # Внутри `with` у клиента один цикл событий на весь тест. Без него каждый
     # запрос заводит свой поток с новым циклом, а на Windows это ещё и пара
     # сокетов на цикл: ~20 мс на запрос, 19 с из 50 быстрого набора (замер 30.09).

@@ -218,3 +218,22 @@ def test_the_kind_rebuild_keeps_chapters_and_links(tmp_path):
     conn.execute("DELETE FROM textbook WHERE id = ?", (book,))
     conn.commit()
     assert conn.execute("SELECT COUNT(*) FROM chapter").fetchone()[0] == 0
+
+
+def test_conn_factory_of_one_test_fills_the_settings_cache(conn_factory):
+    """Первая половина пары: оставляет в кэше `get_settings` свою базу."""
+    with conn_factory() as conn:
+        conn.execute("SELECT 1 FROM llm_usage").fetchall()
+
+
+def test_conn_factory_opens_this_tests_database(conn_factory, settings_env):
+    """Вторая половина: тест без `client` получал базу соседа из кэша настроек.
+
+    Кэш сбрасывала только фикстура `client`. Пока каталоги тестов жили до конца
+    прогона, тест молча писал в чужую базу; с `tmp_path_retention_policy =
+    "failed"` каталог прошедшего соседа удаляется сразу, и SQLite открывал на
+    его месте пустой файл — «no such table: llm_usage» (ClaudeTestSweep, 2026-10-22).
+    """
+    from app.config import get_settings
+
+    assert get_settings().db_path == settings_env / "teacher.db"
