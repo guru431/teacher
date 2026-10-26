@@ -148,7 +148,12 @@ def recognise(
         raise Invalid(
             f"Файл учебника не читается ({type(error).__name__}) — приложите его заново."
         ) from error
-    last = min(last or total, total)
+    last = total if last is None else min(last, total)
+    # Границы проверяются явно: `last or total` превращал `--to-page 0` в «до
+    # конца книги», а нулевая или отрицательная `--from-page` уходила в
+    # `pdftoppm` номером несуществующей страницы.
+    if last < 1 or (first is not None and not 1 <= first <= last):
+        raise Invalid(f"Страницы — от 1 до {total}, и первая не позже последней.")
     known = _read_pages(conn, textbook_id)
     start = (
         first

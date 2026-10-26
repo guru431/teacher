@@ -21,6 +21,7 @@ SQLite на CIFS не работают.
 каждый вызов проверяет СВОЙ файл на локальном диске, до переноса.
 """
 
+import logging
 import shutil
 import sqlite3
 import tempfile
@@ -29,6 +30,8 @@ from pathlib import Path
 from uuid import uuid4
 
 from app.db import connect
+
+log = logging.getLogger("teacher.backup")
 
 PREFIX = "teacher-"
 SUFFIX = ".db"
@@ -95,18 +98,27 @@ def _prune(dest_dir: Path, keep_days: int, now: datetime) -> list[Path]:
 
     Самая свежая копия не удаляется никогда: даже протухшая копия лучше, чем
     пустой каталог, а её возраст видно и на экране «Система», и в /ready.
+
+    Не удалившийся файл уборку не роняет: она идёт после готовой копии, и
+    мигнувшая на `unlink` шара объявляла провалом уже лежащую на месте копию —
+    ночному таймеру и `sync.sh`, который из-за этого бросал выкладку. Файл
+    уберёт следующая уборка.
     """
     copies = sorted(dest_dir.glob(f"{PREFIX}*{SUFFIX}"))
     if not keep_days or len(copies) < 2:
         return []
     edge = now - timedelta(days=keep_days)
-    removed = [
-        path
-        for path in copies[:-1]
-        if (made := stamp_of(path)) is not None and made < edge
-    ]
-    for path in removed:
-        path.unlink()
+    removed = []
+    for path in copies[:-1]:
+        made = stamp_of(path)
+        if made is None or made >= edge:
+            continue
+        try:
+            path.unlink()
+        except OSError as error:
+            log.warning("старая копия %s не удалилась (%s)", path.name, type(error).__name__)
+            continue
+        removed.append(path)
     return removed
 
 

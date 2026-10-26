@@ -152,12 +152,14 @@ def spread(text: str, *, limit: int) -> str:
     spent = 0
     # Шаг подбирается так, чтобы куски легли по всей главе, а не сгрудились в
     # начале: берётся каждый N-й абзац, где N — длина главы, делённая на бюджет.
+    # Не поместившийся кусок пропускается, а не обрывает отбор, как и в
+    # `about`: один длинный пример в начале оставлял тест без конца главы.
     average = max(sum(len(piece) for piece in pieces) // len(pieces), 1)
     step = max(len(pieces) // max(limit // average, 1), 1)
     for piece in pieces[::step]:
         cost = len(piece) + (GLUE if chosen else 0)
         if spent + cost > limit:
-            break
+            continue
         chosen.append(piece)
         spent += cost
     return "\n\n…\n\n".join(chosen) if chosen else text[:limit]

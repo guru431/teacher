@@ -174,6 +174,20 @@ def test_a_hyphen_right_after_a_digit_is_not_a_sign():
     assert same_answer("-5", "-5") is True
 
 
+def test_worded_minus_between_numbers_is_subtraction():
+    """«20 минус 15» — то же, что «20 - 15»: вычитание, а не 20 и −15.
+
+    Дефис между числами знаком уже не считался, а слово «минус» — всегда, и
+    страж не узнавал эталон «15» в реплике «20 минус 15».
+    """
+    assert share_a_number("Посчитай 20 минус 15", "15") is True
+    assert share_a_number("Двадцать минус пятнадцать", "15") is True
+    assert share_a_number("Отрежь 20 см минус 15 см", "15 см") is True
+    # Знак перед числом остаётся знаком.
+    assert same_answer("x = минус 5", "-5") is True
+    assert same_answer("2 и минус 3", "2 и -3") is True
+
+
 def test_zero_denominator_does_not_swallow_the_numerator():
     """«5/0» не дробь, но и не пустое место: числитель пропадал вместе с ней."""
     assert share_a_number("Подели 5/0 — так нельзя", "5") is True

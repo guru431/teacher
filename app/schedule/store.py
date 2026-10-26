@@ -518,10 +518,17 @@ def move_lesson(
 
     Хотя бы что-то должно измениться: перенос, ничего не меняющий, отменял бы
     урок в исходном дне и добавлял его туда же — на экране это выглядит как
-    пропавший урок.
+    пропавший урок. Другой кабинет или конец урока — тоже изменение: форма
+    принимает кабинет, а перенос только с ним отвергался как пустой.
     """
-    if new_date is None and new_lesson_no is None and new_time_from is None:
-        raise Invalid("Укажите, куда переносится урок: дату, номер или время.")
+    if (
+        new_date is None
+        and new_lesson_no is None
+        and new_time_from is None
+        and new_time_to is None
+        and new_room is None
+    ):
+        raise Invalid("Укажите, куда переносится урок: дату, номер, время или кабинет.")
     return _add_override(
         conn,
         child_id,

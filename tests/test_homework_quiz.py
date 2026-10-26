@@ -334,6 +334,41 @@ def test_answering_a_quiz_question_twice_changes_nothing(school, monkeypatch):
     assert conn.execute("SELECT streak FROM mastery").fetchone()["streak"] == 0
 
 
+def test_a_failed_mastery_update_does_not_keep_the_answer(school, monkeypatch):
+    """Ответ коммитился раньше мастерства.
+
+    Сбой в мастерстве оставлял ответ записанным, повтор уходил в ранний выход
+    «уже отвечено» — и тема не получала эту попытку никогда.
+    """
+    import sqlite3
+
+    from app.tutor import homework
+
+    conn, subject = school["conn"], school["subject"]
+    _with_chapter(conn, subject, "Дроби", "Про дроби.")
+    monkeypatch.setattr(
+        "app.tutor.homework.ask",
+        lambda *a, **k: Reply('[{"statement": "2+2", "answer": "4"}]', "m", 1, 1, 0.0),
+    )
+    [item] = quiz_items(conn, make_quiz(conn, 1, subject, NOW))
+
+    def locked(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(homework, "record_mastery", locked)
+        with pytest.raises(sqlite3.OperationalError):
+            answer_quiz_item(conn, item["id"], 1, "4", TODAY)
+
+    answered = conn.execute(
+        "SELECT answered_at FROM quiz_item WHERE id = ?", (item["id"],)
+    ).fetchone()["answered_at"]
+    assert answered is None, "ответ откатился вместе с мастерством"
+
+    assert answer_quiz_item(conn, item["id"], 1, "4", TODAY) is True
+    assert conn.execute("SELECT day_total FROM mastery").fetchone()["day_total"] == 1
+
+
 def test_a_due_topic_can_actually_be_repeated(client, school, child_login, monkeypatch):
     """«Повторить сегодня» был списком названий без единого действия.
 

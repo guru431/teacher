@@ -659,12 +659,20 @@ def finish(
     # очки и семейная цель без единого нового учебного действия. Повтор теперь
     # ничего не делает и оставляет прежний результат; заново открыть разбор
     # может только взрослый (`reopen_with_parent`) — это отдельный переход.
-    conn.execute(
+    _close(conn, session_id, outcome, source, moment)
+    conn.commit()
+
+
+def _close(
+    conn: sqlite3.Connection, session_id: int, outcome: str, source: str, moment: datetime
+) -> bool:
+    """Закрыть открытый разбор без коммита. `False` — он уже был закрыт."""
+    closed = conn.execute(
         "UPDATE session SET ended_at = ?, outcome = ?, outcome_source = ?"
         " WHERE id = ? AND ended_at IS NULL",
         (moment.isoformat(), outcome, source, session_id),
     )
-    conn.commit()
+    return closed.rowcount == 1
 
 
 NO_REFERENCE = (
@@ -678,9 +686,9 @@ WRONG = (
     " последний шаг — где именно расходится?"
 )
 ENOUGH_GUESSING = (
-    "Мы перебрали уже много вариантов, и сверять я их больше не буду. Расскажи,"
-    " как ты считал, — напиши это в поле «сказать помощнику», и разберём место,"
-    " где сбилось. После твоего рассказа проверка снова откроется."
+    "Мы перебрали уже много вариантов, и сверять я их больше не буду. Расскажи"
+    " своими словами, как ты считал, — напиши это в поле «сказать помощнику»,"
+    " и разберём место, где сбилось. После твоего рассказа проверка снова откроется."
 )
 
 
@@ -792,8 +800,18 @@ def check_answer(
         return None
     if correct:
         _remember(conn, session_id, "helper", RIGHT, moment, stage=stage)
-        finish(conn, session_id, child_id, "solved", moment, source="checked")
-        _score_topic(conn, session, correct=True, today=local_date(moment))
+        # Закрытие разбора и мастерство — одной транзакцией, и начисляет его
+        # только запрос, который разбор закрыл: двойное нажатие «Проверить»
+        # засчитывало теме один ответ дважды, а сбой между двумя коммитами
+        # оставлял решённый разбор без мастерства навсегда.
+        topic_id = ensure_topic(conn, session["subject_id"], session["chapter_id"])
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            closed = _close(conn, session_id, "solved", "checked", moment)
+            if closed and topic_id is not None:
+                record_mastery(
+                    conn, child_id, topic_id, correct=True, today=local_date(moment)
+                )
         return True
 
     _score_topic(conn, session, correct=False, today=local_date(moment))
@@ -812,15 +830,42 @@ def _guesses_since_explaining(conn: sqlite3.Connection, session_id: int) -> int:
     перебор останавливается, а рассказ о ходе решения открывает проверку
     заново. Без такого сброса единственным выходом из разбора оставалась бы
     кнопка «я застрял».
+
+    Рассказом считается не любая реплика: «.» через «сказать помощнику»
+    сбрасывала счёт, и перебор шёл дальше без единого слова о решении. Теперь
+    нужна хоть короткая фраза (`_explains`), а повтор уже сказанного в этом
+    разборе не считается. Смысла это не проверяет — его видит взрослый в
+    истории; граница лишь не даёт обойти себя одним символом.
     """
-    return conn.execute(
-        "SELECT COUNT(*) FROM message WHERE session_id = ? AND role = 'child'"
-        " AND content LIKE 'Мой ответ: %' AND id > COALESCE("
-        "  (SELECT MAX(id) FROM message WHERE session_id = ?"
-        "   AND (role = 'parent' OR (role = 'child' AND content NOT LIKE 'Мой ответ: %'))"
-        " ), 0)",
-        (session_id, session_id),
-    ).fetchone()[0]
+    guesses = 0
+    told: set[str] = set()
+    for row in conn.execute(
+        "SELECT role, content FROM message WHERE session_id = ?"
+        " AND role IN ('child', 'parent') ORDER BY id",
+        (session_id,),
+    ):
+        if row["role"] == "parent":
+            guesses = 0
+        elif row["content"].startswith("Мой ответ: "):
+            guesses += 1
+        else:
+            said = " ".join(row["content"].casefold().split())
+            if said not in told and _explains(said):
+                guesses = 0
+            told.add(said)
+    return guesses
+
+
+# Сколько надо написать, чтобы реплика считалась рассказом о ходе решения.
+# «Я сложил 7 и 8» проходит, «.», «ок» и «не знаю» — нет.
+EXPLANATION_MIN_WORDS = 3
+EXPLANATION_MIN_LETTERS = 8
+
+
+def _explains(note: str) -> bool:
+    words = re.findall(r"\w+", note)
+    letters = sum(char.isalpha() for char in note)
+    return len(words) >= EXPLANATION_MIN_WORDS and letters >= EXPLANATION_MIN_LETTERS
 
 
 # Номер упражнения в начале строки: «Упражнение 6.», «6.», «№ 6». Строки без
@@ -1048,13 +1093,18 @@ def answer_practice(
     if correct is None:
         raise Invalid(UNREADABLE)
 
-    conn.execute(
-        "UPDATE practice_item SET given = ?, correct = ?, attempts = attempts + 1,"
-        " answered_at = ? WHERE id = ?",
-        (given.strip()[:ANSWER_MAX], int(correct), today.isoformat(), item_id),
-    )
-    conn.commit()
-    _score_topic(conn, item, correct=correct, today=today)
+    # Тема — до записи (у неё своя транзакция), а ответ и мастерство — одной:
+    # сбой между двумя коммитами оставлял засчитанную попытку без мастерства.
+    topic_id = ensure_topic(conn, item["subject_id"], item["chapter_id"])
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "UPDATE practice_item SET given = ?, correct = ?, attempts = attempts + 1,"
+            " answered_at = ? WHERE id = ?",
+            (given.strip()[:ANSWER_MAX], int(correct), today.isoformat(), item_id),
+        )
+        if topic_id is not None:
+            record_mastery(conn, child_id, topic_id, correct=correct, today=today)
     return correct
 
 
@@ -1200,6 +1250,24 @@ def update_mastery(
     Ошибка по-прежнему не обнуляет серию, а откатывает её на шаг: иначе один
     промах на хорошо знакомой теме возвращает её в ежедневную очередь и
     вытесняет то, что действительно шатко.
+
+    Чтение счётчиков дня и запись — под одной блокировкой (`BEGIN IMMEDIATE`),
+    как в `ensure_topic`: два одновременных ответа по одной теме оба читали
+    одни и те же счётчики, и одна попытка молча терялась.
+    """
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        record_mastery(conn, child_id, topic_id, correct=correct, today=today)
+
+
+def record_mastery(
+    conn: sqlite3.Connection, child_id: int, topic_id: int, *, correct: bool, today: date
+) -> None:
+    """`update_mastery` внутри уже взятой `BEGIN IMMEDIATE`, без коммита.
+
+    Для тех, кто записывает результат ответа: ответ и мастерство фиксируются
+    вместе. Иначе сбой между двумя коммитами оставлял записанный ответ без
+    мастерства, а повтор отвечал прежним результатом и не начислял ничего.
     """
     row = conn.execute(
         "SELECT streak, streak_before, day_date, day_right, day_total"
@@ -1241,7 +1309,6 @@ def update_mastery(
             total,
         ),
     )
-    conn.commit()
 
 
 def due_topics(conn: sqlite3.Connection, child_id: int, today: date) -> list[sqlite3.Row]:

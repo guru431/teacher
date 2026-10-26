@@ -296,6 +296,21 @@ def test_shelf_filters_accept_the_all_option(client, child_login, book_with_file
     assert 'class="book-row"' in page.text
 
 
+def test_shelf_search_ignores_case_and_wildcards(client, child_login, book_with_file):
+    """Поиск по названию шёл через `LIKE`.
+
+    SQLite не знает регистра кириллицы — «математика» не находила «Математика
+    5 класс», — а `%` из строки поиска работал подстановкой и находил всё.
+    """
+    child_login()
+
+    found = client.get("/child/1/books", params={"q": "математика"})
+    assert "Математика 5 класс" in found.text
+
+    wildcard = client.get("/child/1/books", params={"q": "%"})
+    assert "Математика 5 класс" not in wildcard.text
+
+
 def test_shelf_shows_only_the_current_school_year(
     client, child_login, conn_factory, settings_env
 ):

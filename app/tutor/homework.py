@@ -16,7 +16,7 @@ from app.tutor.store import (
     _parse_items,
     ensure_topic,
     own_subject,
-    update_mastery,
+    record_mastery,
 )
 from app.validation import TITLE_MAX, clean_date, clean_multiline_text
 
@@ -280,6 +280,9 @@ def answer_quiz_item(
 
     Поэтому результат фиксируется условным `UPDATE`: меняется только
     неотвеченный вопрос, а повтор возвращает прежний результат без начисления.
+    Ответ и мастерство — одной транзакцией: прежде ответ коммитился раньше, и
+    при сбое в мастерстве повтор уходил в ранний выход ниже — тема не получала
+    эту попытку уже никогда.
     """
     item = conn.execute(
         "SELECT qi.*, q.child_id FROM quiz_item qi JOIN quiz q ON q.id = qi.quiz_id"
@@ -294,12 +297,15 @@ def answer_quiz_item(
     correct = numbers.same_answer(given, item["answer"])
     if correct is None:
         raise Invalid(UNREADABLE)
-    recorded = conn.execute(
-        "UPDATE quiz_item SET given = ?, correct = ?, answered_at = ?"
-        " WHERE id = ? AND answered_at IS NULL",
-        (given.strip()[:TITLE_MAX], int(correct), today.isoformat(), item_id),
-    )
-    conn.commit()
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        recorded = conn.execute(
+            "UPDATE quiz_item SET given = ?, correct = ?, answered_at = ?"
+            " WHERE id = ? AND answered_at IS NULL",
+            (given.strip()[:TITLE_MAX], int(correct), today.isoformat(), item_id),
+        )
+        if recorded.rowcount == 1 and item["topic_id"] is not None:
+            record_mastery(conn, child_id, item["topic_id"], correct=correct, today=today)
     if recorded.rowcount != 1:
         # Кто-то успел ответить между чтением и записью: результат уже есть, и
         # второй раз он не начисляется.
@@ -308,8 +314,6 @@ def answer_quiz_item(
                 "SELECT correct FROM quiz_item WHERE id = ?", (item_id,)
             ).fetchone()["correct"]
         )
-    if item["topic_id"] is not None:
-        update_mastery(conn, child_id, item["topic_id"], correct=correct, today=today)
     return correct
 
 

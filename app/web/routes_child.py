@@ -149,10 +149,18 @@ def bookshelf_screen(
         if kind in dict(BOOK_KINDS):
             query += " AND b.kind = ?"
             params.append(kind)
-        if q.strip():
-            query += " AND (b.title LIKE ? OR b.authors LIKE ?)"
-            params += [f"%{q.strip()}%"] * 2
         books = list(conn.execute(query + " ORDER BY s.name, b.kind, b.title", params))
+        # Поиск — в Python, а не `LIKE`: SQLite не знает регистра кириллицы, и
+        # «математика» не находила «Математика 5 класс», а `%` и `_` из строки
+        # поиска работали подстановкой. Книг у ребёнка десятки.
+        needle = q.strip().casefold()
+        if needle:
+            books = [
+                book
+                for book in books
+                if needle in (book["title"] or "").casefold()
+                or needle in (book["authors"] or "").casefold()
+            ]
 
     return templates.TemplateResponse(
         request,

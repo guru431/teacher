@@ -68,6 +68,31 @@ def test_a_test_over_the_whole_chapter_reaches_its_end():
     assert len(picked) <= 1500, "склейка «…» тоже считается бюджетом"
 
 
+def test_a_piece_that_does_not_fit_does_not_cut_off_the_rest_of_the_chapter():
+    """Один длинный кусок обрывал выборку «по всей главе».
+
+    `spread` останавливался на первом не поместившемся куске, и остаток бюджета
+    пропадал, хотя дальше шли короткие куски, — до конца главы тест не доходил.
+    `about` в том же случае уже шёл дальше.
+    """
+    limit = 1000
+    long = "Длинный пример с подробным разбором. " * 26
+    tail = "Последнее правило главы: проверяй ответ прикидкой."
+    chapter = "\n\n".join([
+        "Начало главы: вводный абзац о предмете и его истории.",
+        long,
+        "Середина главы: короткое правило про порядок действий.",
+        "Ещё одно правило: умножение выполняется раньше сложения.",
+        tail,
+    ])
+    assert len(long.strip()) < limit < len(chapter), "кусок помещается сам, но не вместе с первым"
+
+    picked = excerpt.spread(chapter, limit=limit)
+
+    assert tail in picked
+    assert len(picked) <= limit
+
+
 def test_many_small_pieces_do_not_overflow_the_budget():
     """Бюджет — это предел РЕЗУЛЬТАТА, а не суммы кусков.
 

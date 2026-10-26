@@ -187,6 +187,19 @@ def test_move_that_moves_nothing_is_refused(school):
         move_lesson(conn, school["child_id"], slot_id, MONDAY)
 
 
+def test_a_move_that_only_changes_the_room_is_accepted(school):
+    """Урок в другом кабинете — тоже перенос, а форма отвечала «укажите, куда»."""
+    conn = school["conn"]
+    slot_id = add_slot(
+        conn, school["period_id"], weekday=1, lesson_no=1, subject_id=school["math"], room="214"
+    )
+
+    move_lesson(conn, school["child_id"], slot_id, MONDAY, new_room="301")
+
+    [lesson] = day_schedule(conn, school["child_id"], MONDAY)
+    assert (lesson.room, lesson.lesson_no, lesson.status) == ("301", 1, "moved")
+
+
 def test_added_lesson_appears_without_any_slot(school):
     conn = school["conn"]
     add_lesson(

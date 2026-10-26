@@ -379,6 +379,57 @@ def test_telling_how_you_counted_opens_the_check_again(lesson, spy):
     assert check_answer(conn, session, 1, "15", NOW) is True
 
 
+def test_a_dot_is_not_a_story_of_the_solution(lesson, spy):
+    """Счёт попыток сбрасывала любая реплика — хватало «.» в «сказать помощнику».
+
+    Повтор уже рассказанного тоже не новый рассказ: иначе одна фраза,
+    вставленная заново, открывала проверку раз за разом.
+    """
+    conn, session = lesson["conn"], lesson["session"]
+    for attempt in range(ANSWER_ATTEMPTS_MAX):
+        check_answer(conn, session, 1, str(attempt), NOW)
+
+    hint(conn, session, 1, NOW, child_note=".")
+    assert check_answer(conn, session, 1, "15", NOW) is None
+
+    hint(conn, session, 1, NOW, child_note="Я делил столбиком и потерял ноль")
+    for attempt in range(ANSWER_ATTEMPTS_MAX):
+        check_answer(conn, session, 1, str(attempt), NOW)
+    hint(conn, session, 1, NOW, child_note="я делил столбиком  и потерял ноль")
+    assert check_answer(conn, session, 1, "15", NOW) is None
+
+
+def test_a_double_check_scores_the_topic_once(client, conn_factory, accounts, monkeypatch):
+    """Двойное нажатие «Проверить» засчитывало теме один верный ответ дважды.
+
+    Оба запроса видели открытый разбор, и оба начисляли мастерство; теперь
+    начисляет только тот, кто разбор закрыл. Второй запрос здесь — тот же
+    вызов по строке, прочитанной до закрытия.
+    """
+    from app.profile.store import add_subject
+    from app.textbooks.store import add_chapter, add_textbook
+    from app.tutor import store
+
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Математика", 2026)
+        chapter = add_chapter(conn, add_textbook(conn, subject, "Математика 5"), "Дроби")
+        task = add_task(
+            conn, 1, "Найди 3/4 от 20", NOW, subject_id=subject, chapter_id=chapter,
+            answer="15",
+        )
+        session = start_session(conn, 1, task, NOW)
+        still_open = store.session_of(conn, session, 1)
+
+        assert check_answer(conn, session, 1, "15", NOW) is True
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "session_of", lambda *args: still_open)
+            assert check_answer(conn, session, 1, "15", NOW) is True
+
+        totals = conn.execute("SELECT day_right, day_total FROM mastery").fetchone()
+
+    assert (totals["day_right"], totals["day_total"]) == (1, 1)
+
+
 def test_a_solved_task_puts_its_topic_into_mastery(client, conn_factory, accounts):
     """Тема — это отмеченная глава: таблица `topic` наполняется разбором.
 

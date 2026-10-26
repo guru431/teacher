@@ -425,6 +425,26 @@ def test_ocr_of_a_missing_file_names_the_reason(conn, subject_id, tmp_path):
         ocr.recognise(conn, book)
 
 
+@pytest.mark.parametrize("first, last", [(None, 0), (0, None), (-1, None), (3, 2)])
+def test_ocr_refuses_a_page_range_outside_the_book(
+    conn, subject_id, monkeypatch, tmp_path, first, last
+):
+    """`--to-page 0` значил «до конца книги»: граница разбиралась через `or`."""
+    from app.errors import Invalid
+    from app.textbooks import ocr
+
+    pdf = tmp_path / "book.pdf"
+    pdf.write_bytes(PDF_BYTES)
+    book = add_textbook(conn, subject_id, "Тетрадь")
+    conn.execute("UPDATE textbook SET file_path = ? WHERE id = ?", (str(pdf), book))
+    conn.commit()
+    monkeypatch.setattr(ocr, "total_pages", lambda path: 4)
+    monkeypatch.setattr(ocr, "render_page", lambda *args: pytest.fail("рендер начался"))
+
+    with pytest.raises(Invalid, match="от 1 до 4"):
+        ocr.recognise(conn, book, first=first, last=last)
+
+
 def test_a_multi_year_book_can_be_continued_without_ocr_again(conn, subject_id):
     """Исключение из «книги не копируются»: издание на два класса.
 

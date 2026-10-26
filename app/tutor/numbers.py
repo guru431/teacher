@@ -102,7 +102,9 @@ _UNIT_AFTER = re.compile(r"^\s*(%|°|[A-Za-zА-Яа-яЁё]{1,8}[²³]?)", re.UN
 # `_MEASURES`), но два числа друг от друга отличает только он.
 _NOUN_AFTER = re.compile(r"^\s*([A-Za-zА-Яа-яЁё]{3,})\b", re.UNICODE)
 # «минус» словом перед числом — хоть перед цифрой, хоть перед числительным.
-_MINUS_BEFORE = re.compile(r"(?:^|[^\w])минус\s*$", re.IGNORECASE | re.UNICODE)
+_MINUS_BEFORE = re.compile(r"(?<!\w)минус\s*$", re.IGNORECASE | re.UNICODE)
+# Слово или отдельный знак: так видно, что стоит прямо перед «минус».
+_TOKEN = re.compile(r"[\w-]+|[^\w\s]", re.UNICODE)
 # Сколько знаков основы сравнивать у предмета счёта. Склонение меняет хвост
 # («яблоко», «яблока», «яблок»), а начало слова — нет.
 _STEM = 4
@@ -179,8 +181,24 @@ def _label_before(text: str, position: int) -> str | None:
 
 
 def _negated_before(text: str, position: int) -> bool:
-    """Перед числом стоит слово «минус»? «минус пять» — это −5, а не 5."""
-    return bool(_MINUS_BEFORE.search(text[:position]))
+    """Перед числом стоит слово «минус»? «минус пять» — это −5, а не 5.
+
+    Между двумя числами «минус» — вычитание, а не знак: «20 минус 15» — это 20
+    и 15, как и «20 - 15» (см. `_SIGN`). Прежде слово было знаком всегда, и
+    страж не узнавал эталон «15» в той записи, которую дефисом узнавал.
+    """
+    found = _MINUS_BEFORE.search(text[:position])
+    return found is not None and not _after_a_number(text, found.start())
+
+
+def _after_a_number(text: str, position: int) -> bool:
+    """Прямо перед позицией — число, хоть с единицей: «20», «20 см», «двадцать»."""
+    tokens = _TOKEN.findall(text[max(position - 40, 0) : position])
+    if tokens and tokens[-1].casefold() in _MEASURES:
+        tokens.pop()
+    if not tokens:
+        return False
+    return tokens[-1][-1].isdigit() or tokens[-1].casefold() in NUMERAL_WORDS
 
 
 def _attributes(source: str, position: int) -> tuple[str | None, str | None]:
@@ -301,7 +319,8 @@ def _worded(text: str) -> list[Reading]:
             negative = False
         if word == "минус":
             flush()
-            negative = True
+            # Между двумя числами — вычитание, а не знак (`_negated_before`).
+            negative = not _after_a_number(source, match.start())
             minus_end = match.end()
             continue
         if word in _PARTS:

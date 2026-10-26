@@ -108,6 +108,7 @@
         <span class="session-text">{{ row['task_text'][:140] }}</span>
         <span class="session-meta">
           {% if row['outcome'] == 'solved' and row['outcome_source'] == 'checked' %}<span class="badge-ok">решено, проверено</span>
+          {% elif row['outcome'] == 'solved' and row['outcome_source'] == 'parent' %}<span class="badge-ok">подтвердил взрослый</span>
           {% elif row['outcome'] == 'solved' %}<span class="badge-ok">отметил сам</span>
           {% elif row['outcome'] == 'gave_up' %}<span class="badge-soft">застрял</span>
           {% else %}<span class="badge-soft">в работе</span>{% endif %}

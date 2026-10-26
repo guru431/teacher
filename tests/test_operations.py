@@ -317,6 +317,34 @@ def test_backup_keeps_only_recent_copies(tmp_path):
     ]
 
 
+def test_a_failed_cleanup_does_not_fail_a_finished_backup(tmp_path, monkeypatch):
+    """Шара мигнула на удалении старой копии — готовая копия провалом не стала.
+
+    Уборка идёт после копии, и её исключение выходило из `backup_database`:
+    таймер и `sync.sh` объявляли провал копии, которая уже лежала на месте.
+    """
+    source = tmp_path / "teacher.db"
+    conn = connect(source)
+    migrate(conn, MIGRATIONS)
+    conn.close()
+    dest = tmp_path / "backups"
+    old = backup_database(source, dest, STAMP.replace(day=1), keep_days=3)
+
+    real_unlink = Path.unlink
+
+    def share_blinks(self, *args, **kwargs):
+        if self == old:
+            raise OSError("Host is down")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", share_blinks)
+
+    fresh = backup_database(source, dest, STAMP.replace(day=10), keep_days=3)
+
+    assert verify_backup(fresh)
+    assert old.exists(), "не удалившуюся копию уберёт следующая уборка"
+
+
 def test_a_day_of_deploys_does_not_eat_the_history(tmp_path):
     """Копия перед выкладкой пишется в тот же каталог с тем же префиксом.
 
