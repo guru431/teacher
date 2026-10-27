@@ -862,6 +862,38 @@ def test_a_two_page_text_pdf_is_not_called_a_scan():
     assert has_text_layer([]) is False
 
 
+def test_a_parser_failure_leaves_its_traceback_in_the_log(
+    conn, subject_id, tmp_path, monkeypatch, caplog
+):
+    """Ошибка в нашем разборщике выдавалась за повреждённый файл без следа.
+
+    Родителю — по-прежнему «не разбирается», а в журнал — где именно упало:
+    `split_into_chapters` — код проекта, и его `IndexError` иначе не отличить
+    от битого PDF.
+    """
+    import logging
+
+    from app.textbooks import pdf as pdf_module
+    from app.textbooks.store import parse_file
+
+    def broken(pages):
+        raise IndexError("list index out of range")
+
+    book, attached = _attached(conn, subject_id, tmp_path)
+    monkeypatch.setattr(pdf_module, "read_pages", lambda path: ["текст"] * 3)
+    monkeypatch.setattr(pdf_module, "split_into_chapters", broken)
+
+    with caplog.at_level(logging.WARNING, logger="teacher.textbooks"):
+        with pytest.raises(Invalid, match="IndexError"):
+            parse_file(conn, book, NOW, source=attached)
+
+    assert conn.execute(
+        "SELECT parse_error FROM textbook WHERE id = ?", (book,)
+    ).fetchone()["parse_error"] == "broken"
+    logged = [record for record in caplog.records if record.name == "teacher.textbooks"]
+    assert logged and logged[0].exc_info[0] is IndexError
+
+
 def test_a_failed_parse_records_why(conn, subject_id, tmp_path):
     """Один статус `failed` ставился четырём разным бедам, а экран звал их сканом."""
     from app.textbooks.store import PARSE_ERRORS, parse_file

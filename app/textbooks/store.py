@@ -1,3 +1,4 @@
+import logging
 import re
 import shutil
 import sqlite3
@@ -18,6 +19,8 @@ from app.validation import (
     clean_publish_year,
     clean_text,
 )
+
+log = logging.getLogger("teacher.textbooks")
 
 
 def add_textbook(
@@ -525,7 +528,10 @@ def parse_file(
         ) from None
     except Exception as error:
         # Структурная ошибка разборщика — это состояние файла, а не сервиса:
-        # наружу уходит 400 с честным статусом, а не пятисотка.
+        # наружу уходит 400 с честным статусом, а не пятисотка. Но сюда же
+        # попадает и ошибка в нашем `split_into_chapters` — её место остаётся
+        # в журнале, иначе баг сервиса не отличить от битого PDF.
+        log.warning("разбор учебника %d не удался", textbook_id, exc_info=True)
         _mark_failed(conn, textbook_id, "broken")
         raise Invalid(
             f"Файл не разбирается ({type(error).__name__}) — похоже, он повреждён."
@@ -677,6 +683,9 @@ def continue_book(
         # `from_file` — копируется: без него все главы копии считались
         # набранными руками, и замена файла у неё оставляла оглавление прежнего
         # издания (см. `_forget_derived_text`).
+        # `parent_id` — нет: вложенных глав не заводит ни один путь (форма даёт
+        # название и номер, разбор PDF — плоский список). Появится вложенность —
+        # копировать по одной главе, сверяя старые id с новыми.
         conn.execute(
             "INSERT INTO chapter (textbook_id, number, title, text, page_from, page_to,"
             " from_file)"

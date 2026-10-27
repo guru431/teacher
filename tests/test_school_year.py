@@ -96,6 +96,31 @@ def test_subjects_move_with_their_teachers_but_books_stay(client, conn_factory):
     assert kept["kind"] == "workbook", "прошлогодняя тетрадь осталась тетрадью"
 
 
+def test_a_subject_set_up_ahead_is_not_copied_twice(client, conn_factory):
+    """Предмет нового года можно завести заранее, и перенос заводил его второй раз.
+
+    Уникальности у `subject` нет, так что в новом году появлялись две
+    «Математики», а копия сетки (`copy_period`) сопоставляет предметы по
+    названию и взяла бы одну из двух наугад.
+    """
+    with conn_factory() as conn:
+        child = add_child(conn, "Миша", grade=5, login="uch83", password="пароль-ученика", now=NOW)
+        add_subject(conn, child, "Математика", year=2025)
+        add_subject(conn, child, "Русский язык", year=2025)
+        add_subject(conn, child, "Математика", year=2026)
+
+        plan = school_year_plan(conn, 2026)
+        moved = start_school_year(conn, 2026, MOMENT, copy_subjects=True)
+        names = [
+            row["name"]
+            for row in conn.execute("SELECT name FROM subject WHERE year = 2026 ORDER BY name")
+        ]
+
+    assert plan["subjects"] == 1, "план называет то, что действительно перенесётся"
+    assert moved["subjects"] == 1
+    assert names == ["Математика", "Русский язык"]
+
+
 def test_subjects_stay_put_when_the_parent_says_so(client, conn_factory):
     with conn_factory() as conn:
         child = add_child(conn, "Миша", grade=5, login="uch77", password="пароль-ученика", now=NOW)

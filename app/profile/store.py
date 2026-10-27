@@ -165,6 +165,16 @@ def add_teacher(
     return int(cursor.lastrowid)
 
 
+# Предметы прошлого года, которые перейдут в новый; параметры — прошлый год и
+# новый. Предмет нового года можно завести заранее (`add_subject`), и перенос заводил
+# его второй раз: уникальности у `subject` нет. Одноимённый — тот же предмет:
+# так же их сопоставляет `copy_period`.
+_CARRIED_OVER = (
+    "s.year = ? AND NOT EXISTS (SELECT 1 FROM subject n"
+    " WHERE n.child_id = s.child_id AND n.name = s.name AND n.year = ?)"
+)
+
+
 def school_year_plan(conn: sqlite3.Connection, year: int) -> dict:
     """Что произойдёт при переходе на учебный год `year`. Ничего не меняет.
 
@@ -183,7 +193,7 @@ def school_year_plan(conn: sqlite3.Connection, year: int) -> dict:
         "year": year,
         "children": children,
         "subjects": conn.execute(
-            "SELECT COUNT(*) FROM subject WHERE year = ?", (year - 1,)
+            f"SELECT COUNT(*) FROM subject s WHERE {_CARRIED_OVER}", (year - 1, year)
         ).fetchone()[0],
         "started": bool(
             conn.execute("SELECT 1 FROM school_year WHERE year = ?", (year,)).fetchone()
@@ -234,7 +244,8 @@ def start_school_year(
             return moved
 
         for subject in conn.execute(
-            "SELECT id, child_id, name, teacher_id FROM subject WHERE year = ?", (year - 1,)
+            f"SELECT id, child_id, name, teacher_id FROM subject s WHERE {_CARRIED_OVER}",
+            (year - 1, year),
         ).fetchall():
             conn.execute(
                 "INSERT INTO subject (child_id, name, year, teacher_id) VALUES (?, ?, ?, ?)",

@@ -335,6 +335,46 @@ def test_file_behind_registration_is_offered_as_a_link(
     assert "за регистрацией" in page.text
 
 
+def test_a_candidate_page_that_did_not_open_keeps_the_others(
+    client, parent_login, conn_factory, monkeypatch
+):
+    """Страница одного кандидата не открылась — выдача терялась целиком.
+
+    Поиск уже ответил, родитель прождал его, и сбой на первой странице
+    превращал всё в «каталог не отвечает», хотя вторая лежала с файлом.
+    """
+    from app.books.search import Look
+    from app.errors import Invalid
+    from app.profile.store import add_subject
+    from app.textbooks.store import add_textbook
+
+    with conn_factory() as conn:
+        book = add_textbook(conn, add_subject(conn, 1, "Математика", year=2026), "Математика 5")
+
+    found = [
+        Candidate(title="Математика. 5 класс. Часть 1", url="https://example.org/1.html"),
+        Candidate(title="Математика. 5 класс. Часть 2", url="https://example.org/2.html"),
+    ]
+    monkeypatch.setattr("app.web.routes_parent.find", lambda *args: found)
+    monkeypatch.setattr("app.web.routes_parent.find_companion", lambda *args: found)
+
+    def look(url, isbn):
+        if url.endswith("/1.html"):
+            raise Invalid("Каталог учебников сейчас не отвечает.")
+        return Look(file_urls=("https://example.org/2.pdf",), isbn_matches=False)
+
+    monkeypatch.setattr("app.web.routes_parent.look_at", look)
+    parent_login()
+
+    for screen in (f"/parent/books/{book}/find", f"/parent/books/{book}/companion"):
+        page = client.post(screen, data={"child_id": "1"})
+
+        assert page.status_code == 200, screen
+        assert "Часть 1" in page.text and "https://example.org/1.html" in page.text
+        assert "страница не открылась" in page.text
+        assert "https://example.org/2.pdf" in page.text, "второй кандидат с файлом на месте"
+
+
 def test_a_page_with_two_parts_offers_both(client, parent_login, conn_factory, monkeypatch):
     """Часть 2 пропадала молча: `look_at` возвращал только первую ссылку."""
     from app.books.search import Look

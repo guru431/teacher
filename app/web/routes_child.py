@@ -288,12 +288,14 @@ def chapter_screen(
 
     # Запоминается ЯВНО открытая глава — по ней книга предлагает «Продолжить
     # чтение». Не «текущая глава» родителя: та про то, что проходят в школе, а
-    # это про то, где остановился читающий.
-    conn.execute(
-        "UPDATE textbook SET last_chapter_id = ? WHERE id = ?",
-        (chapter_id, chapter["book_id"]),
-    )
-    conn.commit()
+    # это про то, где остановился читающий. Читающий — ребёнок: родитель видит
+    # его экраны, и его просмотр главы переписывал ребёнку место чтения.
+    if account["role"] == "child":
+        conn.execute(
+            "UPDATE textbook SET last_chapter_id = ? WHERE id = ?",
+            (chapter_id, chapter["book_id"]),
+        )
+        conn.commit()
 
     return templates.TemplateResponse(
         request,

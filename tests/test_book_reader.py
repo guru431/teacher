@@ -209,6 +209,70 @@ def test_reading_through_the_table_of_contents_is_remembered(
     assert "Продолжить чтение: Дроби" in page.text
 
 
+def test_a_parent_looking_at_a_chapter_does_not_move_the_childs_place(
+    client, parent_login, book_with_file, conn_factory
+):
+    """Место чтения — ребёнка. Родитель видит его экраны, но читает не он.
+
+    Родитель, заглянувший в книгу проверить оглавление, переписывал ребёнку
+    «Продолжить чтение» на свою главу.
+    """
+    from app.textbooks.store import add_chapter
+
+    with conn_factory() as conn:
+        chapter_id = add_chapter(conn, book_with_file, "Дроби", number="§ 3")
+
+    parent_login()
+    assert client.get(f"/child/1/chapter/{chapter_id}").status_code == 200
+
+    with conn_factory() as conn:
+        place = conn.execute(
+            "SELECT last_chapter_id FROM textbook WHERE id = ?", (book_with_file,)
+        ).fetchone()["last_chapter_id"]
+    assert place is None
+
+
+def test_a_failed_upload_leaves_no_staged_file(
+    client, parent_login, conn_factory, settings_env, monkeypatch
+):
+    """Сбой записи (диск полон, обрыв клиента) оставлял PDF рядом с базой.
+
+    Уборка стояла в `finally`, до которого исключение из цикла записи не
+    доходило. На хосте свободно около гигабайта — повторные сбои копили бы мусор
+    на том же диске, что и база.
+    """
+    import tempfile
+
+    from app.config import get_settings
+    from app.profile.store import add_subject
+    from app.textbooks.store import add_textbook
+
+    with conn_factory() as conn:
+        book = add_textbook(conn, add_subject(conn, 1, "Математика", year=2026), "Математика 5")
+
+    real = tempfile.NamedTemporaryFile
+
+    def full_disk(*args, **kwargs):
+        handle = real(*args, **kwargs)
+
+        def write(chunk):
+            raise OSError(28, "No space left on device")
+
+        handle.write = write
+        return handle
+
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", full_disk)
+    parent_login()
+
+    with pytest.raises(OSError):
+        client.post(
+            f"/parent/textbooks/{book}/file",
+            files={"file": ("book.pdf", PDF, "application/pdf")},
+        )
+
+    assert list(get_settings().db_path.parent.glob("*.pdf")) == []
+
+
 def test_book_screen_offers_open_and_download(client, child_login, book_with_file):
     child_login()
 

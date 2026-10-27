@@ -951,14 +951,16 @@ def upload_textbook_file(
         raise Invalid("Нужен файл PDF.")
 
     settings = get_settings()
-    with tempfile.NamedTemporaryFile(
+    staged = tempfile.NamedTemporaryFile(
         suffix=".pdf", dir=settings.db_path.parent, delete=False
-    ) as staged:
-        staged_path = Path(staged.name)
-        while chunk := file.file.read(1 << 20):
-            staged.write(chunk)
-
+    )
+    staged_path = Path(staged.name)
+    # Запись — внутри того же `try`: сбой на ней (диск полон, обрыв клиента)
+    # оставлял файл рядом с базой, потому что до уборки исключение не доходило.
     try:
+        with staged:
+            while chunk := file.file.read(1 << 20):
+                staged.write(chunk)
         moment = now()
         attach_file(conn, textbook_id, staged_path, settings.files_root, moment)
         parse_file(conn, textbook_id, moment, source=staged_path)
@@ -1014,7 +1016,13 @@ def find_book_file(
     # чтобы найти файл, и мало, чтобы родитель успел закрыть вкладку.
     seen = []
     for candidate in candidates[:LOOK_AT_CANDIDATES]:
-        look = look_at(candidate.url, book["isbn"])
+        # Не открылась одна страница — остальные кандидаты не пропадают: выдача
+        # уже получена, и родитель выберет из неё сам.
+        try:
+            look = look_at(candidate.url, book["isbn"])
+        except Invalid:
+            seen.append({"row": candidate, "files": [], "failed": True})
+            continue
         if look.file_urls and look.isbn_matches:
             attach_from_url(
                 conn,
@@ -1159,7 +1167,11 @@ def find_companion_for(
 
     seen = []
     for candidate in candidates[:LOOK_AT_CANDIDATES]:
-        look = look_at(candidate.url, None)
+        try:
+            look = look_at(candidate.url, None)
+        except Invalid:
+            seen.append({"row": candidate, "files": [], "failed": True})
+            continue
         seen.append({"row": candidate, "files": list(look.file_urls)})
     seen += [{"row": candidate, "files": []} for candidate in candidates[LOOK_AT_CANDIDATES:]]
 

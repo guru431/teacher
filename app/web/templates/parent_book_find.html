@@ -57,6 +57,8 @@
         <button class="button" type="submit">{% if candidate.files|length > 1 %}Часть {{ loop.index }} — {% endif %}{% if new_book_for %}подходит к этому учебнику{% else %}это она — приложить{% endif %}</button>
       </form>
       {% endfor %}
+      {% elif candidate.failed %}
+      <span class="muted">страница не открылась — откройте её сами</span>
       {% else %}
       <span class="muted">файл за регистрацией</span>
       {% endif %}
