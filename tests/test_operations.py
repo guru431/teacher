@@ -1,7 +1,9 @@
 """Эксплуатация: кэш страниц, готовность и резервные копии."""
 
+import re
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import urljoin
 
 import pytest
 
@@ -36,6 +38,33 @@ def test_static_is_versioned_and_cacheable(client):
 
     assert "app.css?v=" in page.text
     assert "max-age=31536000" in style.headers["cache-control"]
+    # Манифест тоже под годовым кэшем: без метки новые иконки до установленного
+    # приложения не дошли бы.
+    assert "manifest.webmanifest?v=" in page.text
+
+
+def _png_size(response) -> tuple[int, int]:
+    assert response.status_code == 200
+    body = response.content
+    assert body[:8] == b"\x89PNG\r\n\x1a\n", "не PNG"
+    return int.from_bytes(body[16:20], "big"), int.from_bytes(body[20:24], "big")
+
+
+def test_home_screen_icons_are_png(client):
+    """SVG на домашний экран не берут: iPhone вместо него кладёт снимок
+    страницы, Android не собирает приложение (WebAPK). Нужны растровые."""
+    page = client.get("/login").text
+    touch_icon = re.search(r'rel="apple-touch-icon" href="([^"]+)"', page).group(1)
+    assert _png_size(client.get(touch_icon)) == (180, 180)
+
+    manifest_url = "/static/manifest.webmanifest"
+    icons = client.get(manifest_url).json()["icons"]
+    sizes = {
+        icon["sizes"]: _png_size(client.get(urljoin(manifest_url, icon["src"])))
+        for icon in icons
+        if icon["type"] == "image/png"
+    }
+    assert sizes == {"192x192": (192, 192), "512x512": (512, 512)}
 
 
 def test_a_missing_static_file_is_not_cached_for_a_year(client):
