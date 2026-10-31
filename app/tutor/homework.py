@@ -294,6 +294,7 @@ def answer_quiz_item(
     if item["answered_at"] is not None:
         return bool(item["correct"])
 
+    given = clean_multiline_text(given, field="Ответ", max_length=TITLE_MAX)
     correct = numbers.same_answer(given, item["answer"])
     if correct is None:
         raise Invalid(UNREADABLE)
@@ -302,7 +303,7 @@ def answer_quiz_item(
         recorded = conn.execute(
             "UPDATE quiz_item SET given = ?, correct = ?, answered_at = ?"
             " WHERE id = ? AND answered_at IS NULL",
-            (given.strip()[:TITLE_MAX], int(correct), today.isoformat(), item_id),
+            (given, int(correct), today.isoformat(), item_id),
         )
         if recorded.rowcount == 1 and item["topic_id"] is not None:
             record_mastery(conn, child_id, item["topic_id"], correct=correct, today=today)

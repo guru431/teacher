@@ -334,6 +334,27 @@ def test_answering_a_quiz_question_twice_changes_nothing(school, monkeypatch):
     assert conn.execute("SELECT streak FROM mastery").fetchone()["streak"] == 0
 
 
+def test_quiz_checks_and_stores_the_same_answer(school, monkeypatch):
+    from app.validation import TITLE_MAX
+
+    conn, subject = school["conn"], school["subject"]
+    _with_chapter(conn, subject, "Дроби", "Про дроби.")
+    monkeypatch.setattr(
+        "app.tutor.homework.ask",
+        lambda *a, **k: Reply('[{"statement": "2+2", "answer": "4"}]', "m", 1, 1, 0.0),
+    )
+    [item] = quiz_items(conn, make_quiz(conn, 1, subject, NOW))
+
+    with pytest.raises(Invalid, match="длиннее"):
+        answer_quiz_item(conn, item["id"], 1, "4" + " " * TITLE_MAX + "5", TODAY)
+    assert quiz_items(conn, item["quiz_id"])[0]["answered_at"] is None
+    assert conn.execute("SELECT COUNT(*) FROM mastery").fetchone()[0] == 0
+
+    assert answer_quiz_item(conn, item["id"], 1, "  4  ", TODAY) is True
+    row = conn.execute("SELECT given, correct FROM quiz_item WHERE id = ?", (item["id"],)).fetchone()
+    assert (row["given"], row["correct"]) == ("4", 1)
+
+
 def test_a_failed_mastery_update_does_not_keep_the_answer(school, monkeypatch):
     """Ответ коммитился раньше мастерства.
 

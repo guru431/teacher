@@ -219,6 +219,17 @@ def test_outline_reads_the_number_with_or_without_a_space(conn, subject_id):
     assert chapters == {"Древний Египет": "12", "Древняя Греция": "13", "Введение": None}
 
 
+def test_outline_accepts_a_title_right_after_the_number_separator():
+    from app.web.routes_parent import parse_outline
+
+    assert parse_outline(
+        "12.Название\n§13)Другая глава\n14—Ещё глава\n15 34 задачи\n2026 год\n1234.Название\nВведение"
+    ) == [
+        ("12", "Название"), ("13", "Другая глава"), ("14", "Ещё глава"),
+        ("15", "34 задачи"), (None, "2026 год"), (None, "1234.Название"), (None, "Введение"),
+    ]
+
+
 def test_two_chapters_with_the_same_title_both_survive(conn, subject_id):
     """«Повторение» стоит и после первой главы, и после десятой."""
     from app.textbooks.store import import_outline, list_chapters

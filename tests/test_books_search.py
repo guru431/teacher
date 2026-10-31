@@ -759,6 +759,8 @@ def test_a_file_is_streamed_to_disk_and_cut_at_the_limit(monkeypatch, tmp_path):
     """200 МБ в память на хосте со свободным гигабайтом — не вариант."""
     from app.books import search
 
+    monkeypatch.setattr(search, "MAX_PDF_BYTES", (1 << 20) + 17)
+
     class FakeAnswer:
         def __init__(self):
             self.headers = {"Content-Type": "application/pdf"}
@@ -786,6 +788,7 @@ def test_a_file_is_streamed_to_disk_and_cut_at_the_limit(monkeypatch, tmp_path):
     target = tmp_path / "book.pdf"
     with pytest.raises(Invalid, match="больше 200 МБ"):
         search.fetch_pdf_to("https://example.org/book.pdf", target)
+    assert target.stat().st_size <= search.MAX_PDF_BYTES
 
 
 def test_tests_are_asked_for_by_their_own_word():

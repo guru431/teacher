@@ -325,11 +325,16 @@ def solve(conn: sqlite3.Connection, task_id: int) -> str | None:
         return task["answer"]
 
     answer = solve_statement(conn, task["text"])
-    if answer is None:
-        return None
-    conn.execute("UPDATE task SET answer = ? WHERE id = ?", (answer, task_id))
-    conn.commit()
-    return answer
+    # Веб-вызовы защищены `claim_new_session`, но запоздавший solver тоже не
+    # должен подменять уже сохранённый эталон. Модель вызывается ДО транзакции.
+    with conn:
+        if answer is not None:
+            conn.execute(
+                "UPDATE task SET answer = ? WHERE id = ? AND (answer IS NULL OR answer = '')",
+                (answer, task_id),
+            )
+        saved = conn.execute("SELECT answer FROM task WHERE id = ?", (task_id,)).fetchone()
+    return saved["answer"] if saved else None
 
 
 def start_session(
@@ -1089,6 +1094,7 @@ def answer_practice(
         # там, где сверки не было, значит наказывать за молчание solver'а.
         raise Invalid(NO_REFERENCE)
 
+    given = clean_multiline_text(given, field="Ответ", max_length=ANSWER_MAX)
     correct = numbers.same_answer(given, item["answer"])
     if correct is None:
         raise Invalid(UNREADABLE)
@@ -1098,11 +1104,15 @@ def answer_practice(
     topic_id = ensure_topic(conn, item["subject_id"], item["chapter_id"])
     with conn:
         conn.execute("BEGIN IMMEDIATE")
-        conn.execute(
+        recorded = conn.execute(
             "UPDATE practice_item SET given = ?, correct = ?, attempts = attempts + 1,"
-            " answered_at = ? WHERE id = ?",
-            (given.strip()[:ANSWER_MAX], int(correct), today.isoformat(), item_id),
+            " answered_at = ? WHERE id = ? AND correct IS NOT 1 AND attempts < ?",
+            (given, int(correct), today.isoformat(), item_id, PRACTICE_ATTEMPTS_MAX),
         )
+        if recorded.rowcount != 1:
+            # Между чтением и записью другой запрос мог решить задание или
+            # потратить последнюю попытку. Мастерство ему уже начислено.
+            raise Invalid("Это задание уже решено или попытки по нему закончились.")
         if topic_id is not None:
             record_mastery(conn, child_id, topic_id, correct=correct, today=today)
     return correct

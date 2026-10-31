@@ -52,6 +52,7 @@ WHISPER_MODEL = "whisper-1"
 # видео, случайно выбранное вместо фотографии.
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_AUDIO_BYTES = 25 * 1024 * 1024
+MAX_DOCUMENT_BYTES = 25 * 1024 * 1024
 # HEIC здесь нет: модель его не читает, и снимок уходил к ней под видом JPEG —
 # ребёнок получал «текста не видно» на исправной фотографии. Браузер с
 # `accept="image/*"` (кнопка 📷) сам присылает JPEG; HEIC приходит готовым
@@ -126,7 +127,9 @@ def store_upload(
     allowed = {
         "image": IMAGE_SUFFIXES, "audio": AUDIO_SUFFIXES, "document": DOCUMENT_SUFFIXES
     }[kind]
-    limit = MAX_IMAGE_BYTES if kind == "image" else MAX_AUDIO_BYTES
+    limit = {
+        "image": MAX_IMAGE_BYTES, "audio": MAX_AUDIO_BYTES, "document": MAX_DOCUMENT_BYTES
+    }[kind]
     what = {
         "image": "фотографию", "audio": "запись голоса", "document": "документ"
     }[kind]
@@ -386,7 +389,7 @@ def stored_media(conn: sqlite3.Connection, child_id: int) -> list[sqlite3.Row]:
     хранится» показывал «снимков: 0» всегда, задачу «текст + фото» не показывал
     вовсе (у неё `source = 'text'`), а колонку «Оригинал» всегда объявлял
     удалённой — даже когда файл лежал на шаре. Строки до 011 добираются вторым
-    запросом: у них вложений нет, а снимок был.
+    запросом, если этот файл ещё не представлен во вложениях.
     """
     return list(
         conn.execute(
@@ -398,6 +401,8 @@ def stored_media(conn: sqlite3.Connection, child_id: int) -> list[sqlite3.Row]:
             " SELECT t.created_at, CASE t.source WHEN 'voice' THEN 'audio' ELSE 'image' END,"
             " t.text, (t.image_path IS NOT NULL), t.id"
             " FROM task t WHERE t.child_id = ? AND t.image_path IS NOT NULL"
+            " AND NOT EXISTS (SELECT 1 FROM attachment a"
+            " WHERE a.task_id = t.id AND a.path = t.image_path)"
             " ORDER BY created_at DESC, task_id DESC",
             (child_id, child_id),
         )
@@ -409,7 +414,9 @@ def media_count(conn: sqlite3.Connection, child_id: int) -> int:
     return conn.execute(
         "SELECT (SELECT COUNT(*) FROM attachment a JOIN task t ON t.id = a.task_id"
         "  WHERE t.child_id = ?)"
-        " + (SELECT COUNT(*) FROM task WHERE child_id = ? AND image_path IS NOT NULL)",
+        " + (SELECT COUNT(*) FROM task t WHERE t.child_id = ? AND t.image_path IS NOT NULL"
+        " AND NOT EXISTS (SELECT 1 FROM attachment a"
+        " WHERE a.task_id = t.id AND a.path = t.image_path))",
         (child_id, child_id),
     ).fetchone()[0]
 

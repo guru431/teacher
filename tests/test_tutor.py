@@ -681,6 +681,101 @@ def test_the_workbook_text_is_cut_short():
     assert "я" * (dialog.WORKBOOK_TEXT_LIMIT + 1) not in request.messages[0]["content"]
 
 
+def test_service_messages_are_not_the_childs_words():
+    request = dialog.build(
+        stage=2,
+        grade=5,
+        task_text="Сложи числа",
+        history=[
+            ("child", "Я сначала складываю десятки"),
+            ("system", "Страж убрал подсказку"),
+            ("parent", "Попробуй нарисовать десятки"),
+            ("helper", "Какие десятки ты видишь?"),
+        ],
+    )
+
+    assert request.messages[2:-1] == [
+        {"role": "user", "content": "Я сначала складываю десятки"},
+        {"role": "user", "content": "Взрослый объяснил ребёнку: Попробуй нарисовать десятки"},
+        {"role": "assistant", "content": "Какие десятки ты видишь?"},
+    ]
+
+
+@pytest.mark.parametrize("model_answer", ["16", "неизвестно"])
+def test_a_late_solver_keeps_the_reference_already_written(
+    lesson, conn_factory, monkeypatch, model_answer
+):
+    conn = lesson["conn"]
+    task = add_task(conn, 1, "Сложи 7 и 8", NOW)
+
+    def reply_after_neighbour(conn_, *args, **kwargs):
+        assert not conn_.in_transaction, "модель не должна держать блокировку базы"
+        with conn_factory() as other:
+            other.execute("UPDATE task SET answer = '15' WHERE id = ?", (task,))
+            other.commit()
+        return Reply(model_answer, "m", 1, 1, 0.0)
+
+    monkeypatch.setattr("app.tutor.store.ask", reply_after_neighbour)
+
+    assert solve(conn, task) == "15"
+    assert conn.execute("SELECT answer FROM task WHERE id = ?", (task,)).fetchone()[0] == "15"
+
+
+@pytest.mark.parametrize("neighbour_answer", ["9", "12"])
+def test_only_one_request_can_use_the_last_practice_attempt(
+    lesson, conn_factory, monkeypatch, neighbour_answer
+):
+    from app.profile.store import add_subject
+    from app.tutor import store
+
+    conn = lesson["conn"]
+    subject = add_subject(conn, 1, "Математика", 2026)
+    conn.execute("UPDATE task SET subject_id = ? WHERE id = ?", (subject, lesson["task"]))
+    item = conn.execute(
+        "INSERT INTO practice_item (task_id, statement, answer, difficulty, attempts, created_at)"
+        " VALUES (?, 'Сложи 6 и 6', '12', 1, ?, ?) RETURNING id",
+        (lesson["task"], store.PRACTICE_ATTEMPTS_MAX - 1, NOW.isoformat()),
+    ).fetchone()[0]
+    conn.commit()
+    real_ensure = store.ensure_topic
+    neighbour = []
+
+    def ensure_after_neighbour(*args, **kwargs):
+        if not neighbour:
+            neighbour.append(True)
+            with conn_factory() as other:
+                store.answer_practice(other, item, 1, neighbour_answer, TODAY)
+        return real_ensure(*args, **kwargs)
+
+    monkeypatch.setattr(store, "ensure_topic", ensure_after_neighbour)
+
+    with pytest.raises(Invalid):
+        store.answer_practice(conn, item, 1, "7", TODAY)
+
+    row = conn.execute("SELECT * FROM practice_item WHERE id = ?", (item,)).fetchone()
+    assert (row["given"], row["attempts"], row["correct"]) == (
+        neighbour_answer, store.PRACTICE_ATTEMPTS_MAX, int(neighbour_answer == "12")
+    )
+    assert conn.execute("SELECT day_total FROM mastery").fetchone()[0] == 1
+
+
+def test_practice_checks_and_stores_the_same_answer(lesson, monkeypatch):
+    from app.tutor.store import ANSWER_MAX
+
+    monkeypatch.setattr(
+        "app.tutor.store.ask",
+        lambda *a, **k: Reply('[{"statement": "2/5 от 30", "answer": "12"}]', "m", 1, 1, 0.0),
+    )
+    conn = lesson["conn"]
+    [item] = make_practice(conn, lesson["task"], NOW)
+
+    with pytest.raises(Invalid, match="длиннее"):
+        answer_practice(conn, item["id"], 1, "12" + " " * ANSWER_MAX + "5", TODAY)
+    assert conn.execute("SELECT attempts FROM practice_item WHERE id = ?", (item["id"],)).fetchone()[0] == 0
+    assert answer_practice(conn, item["id"], 1, "  12  ", TODAY) is True
+    assert conn.execute("SELECT given FROM practice_item WHERE id = ?", (item["id"],)).fetchone()[0] == "12"
+
+
 def test_the_page_named_in_the_task_goes_into_the_context(client, conn_factory, accounts):
     """«с. 14» подставляет страницу 14, а не главу целиком."""
     from app.profile.store import add_subject

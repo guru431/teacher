@@ -29,6 +29,38 @@ TODAY = date(2026, 9, 7)
 JPEG = b"\xff\xd8\xff\xe0" + b"0" * 200
 
 
+def test_document_upload_has_its_own_size_limit(monkeypatch, tmp_path):
+    from app.vision import store
+
+    monkeypatch.setattr(store, "MAX_DOCUMENT_BYTES", 4)
+    monkeypatch.setattr(store, "MAX_AUDIO_BYTES", 2)
+
+    assert store_upload(b"text", "lesson.txt", tmp_path, kind="document").read_bytes() == b"text"
+    with pytest.raises(Invalid, match="Файл больше"):
+        store_upload(b"large", "lesson.txt", tmp_path, kind="document")
+
+
+@pytest.mark.parametrize("same_file", [True, False])
+def test_legacy_media_is_counted_once_without_hiding_other_files(
+    client, conn_factory, accounts, same_file
+):
+    from app.tutor.store import add_task
+    from app.vision.store import add_attachment, media_count
+
+    with conn_factory() as conn:
+        task = add_task(conn, 1, "Условие", NOW, source="photo", image_path="photos/old.jpg")
+        add_attachment(
+            conn, task, kind="image", filename="page.jpg", text="Распознанное условие",
+            path="photos/old.jpg" if same_file else "photos/new.jpg", moment=NOW,
+        )
+
+        expected = 1 if same_file else 2
+        assert media_count(conn, 1) == expected
+        assert len(stored_media(conn, 1)) == expected
+        assert media_count(conn, 999) == 0
+        assert stored_media(conn, 999) == []
+
+
 @pytest.fixture
 def seen_photo(client, conn_factory, accounts, monkeypatch, settings_env, model_stub):
     """Фото распознаётся заглушкой: быстрый набор не ходит к модели."""

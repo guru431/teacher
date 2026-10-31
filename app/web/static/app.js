@@ -107,7 +107,7 @@
     var bytes = 0;
 
     inputs.forEach(function (input) {
-      Array.prototype.forEach.call(input.files || [], function (file, index) {
+      Array.prototype.forEach.call(input.files || [], function (file) {
         total += 1;
         bytes += file.size || 0;
         var item = document.createElement("li");
@@ -119,7 +119,7 @@
         drop.textContent = "×";
         drop.title = "Убрать " + file.name;
         drop.addEventListener("click", function () {
-          remove(input, index);
+          remove(input, file);
         });
 
         item.appendChild(drop);
@@ -153,16 +153,38 @@
 
   // Убрать один файл: FileList только для чтения, поэтому набор собирается
   // заново без ненужного. Старый браузер собрать его не даёт (`new
-  // DataTransfer()` бросает исключение) — тогда снимается весь выбор этого
-  // входа: грубо, но кнопка «×» не остаётся мёртвой, а файл — неубираемым.
-  function remove(input, index) {
+  // DataTransfer()` бросает исключение) — тогда весь выбор можно очистить
+  // только при единственном файле, остальные вложения сохраняем.
+  function remove(input, selected) {
+    var files = Array.prototype.slice.call(input.files || []);
+    var index = files.indexOf(selected);
+    // FileList может вернуть другую обёртку File для того же файла.
+    if (index < 0) {
+      files.some(function (file, position) {
+        if (file.name === selected.name && file.size === selected.size &&
+            file.lastModified === selected.lastModified) {
+          index = position;
+          return true;
+        }
+        return false;
+      });
+    }
+    if (index < 0) {
+      refresh();
+      return;
+    }
     try {
       var carrier = new DataTransfer();
-      Array.prototype.forEach.call(input.files || [], function (file, position) {
+      files.forEach(function (file, position) {
         if (position !== index) carrier.items.add(file);
       });
       input.files = carrier.files;
     } catch (error) {
+      if (files.length > 1) {
+        refresh();
+        say("Браузер не умеет убирать один файл из набора. Выберите нужные файлы заново.");
+        return;
+      }
       input.value = "";
     }
     refresh();
