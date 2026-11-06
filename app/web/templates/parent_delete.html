@@ -6,7 +6,7 @@
   <h1>Удалить {{ what }} «{{ title }}»?</h1>
 
   {% if losses %}
-  <p class="confirm-note">Вместе с записью уйдёт:</p>
+  <p class="confirm-note">Удаление затронет:</p>
   <ul class="confirm-list">
     {% for loss in losses %}<li>{{ loss }}</li>{% endfor %}
   </ul>

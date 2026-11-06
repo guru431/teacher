@@ -42,8 +42,12 @@
       {% endfor %}
     </select>
     <button class="button button-soft button-tiny" type="submit">Сделать действующим</button>
-    <small class="muted">Рабочие списки — задачи, домашка, тесты, расписание — показывают предметы этого года.</small>
+    <small class="muted">Выбор определяет предметы и полку книг. Незавершённая домашка остаётся видна за все годы; расписание строится по датам периодов.</small>
   </form>
+  {% endif %}
+
+  {% if child['active_year'] and child['active_year'] != current_year %}
+  <p class="warn-inline">Выбран {{ child['active_year'] }}/{{ (child['active_year'] + 1) % 100 }} год, в нём пока нет предметов. В рабочих списках временно показана программа {{ current_year or '—' }}. Добавьте предмет нового года, чтобы перейти к ней.</p>
   {% endif %}
 
   {# Предмет раскрывается по требованию. Все ветви разом превращали обычную
@@ -81,6 +85,13 @@
     {% macro book_block(book) %}
     {% set textbook = book['row'] %}
     <div class="book-block">
+      {% if textbook['outline_needs_review'] %}
+      <p class="warn-inline">Издание или файл изменились. Сверьте все сохранённые главы и текущую отметку с новой книгой; история сохранена.</p>
+      <form method="post" action="{{ base }}/parent/textbooks/{{ textbook['id'] }}/confirm-outline">
+        <input type="hidden" name="stamp" value="{{ outline_identity_of(textbook) }}">
+        <button class="button button-soft button-tiny" type="submit">Оглавление и текущая глава проверены</button>
+      </form>
+      {% endif %}
       <div class="book-head">
         <div>
           <strong>{{ textbook['title'] }}</strong>
@@ -557,6 +568,8 @@
             <option value="large"{% if child['text_scale'] == 'large' %} selected{% endif %}>крупный</option>
           </select>
         </label>
+        {% set appearance = child %}
+        {% include "appearance_fields.html" %}
         <label class="field-check"><input type="checkbox" name="high_contrast" value="true"{% if child['high_contrast'] %} checked{% endif %}> Высокий контраст</label>
         <label class="field-check"><input type="checkbox" name="reduce_motion" value="true"{% if child['reduce_motion'] %} checked{% endif %}> Меньше движения</label>
         <button class="button button-soft" type="submit">Сохранить</button>

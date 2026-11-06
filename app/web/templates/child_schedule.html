@@ -24,7 +24,7 @@
       {% if day['is_today'] %}<span class="today-badge">сегодня</span>{% endif %}
     </h2>
     {% for mark in day['marks'] %}
-    <p class="lesson-mark">{{ mark_title(mark['kind']) }}{% if mark['text'] %}: {{ mark['text'] }}{% endif %}</p>
+    <p class="lesson-mark">{{ mark_title(mark['kind']) }}{% if mark['text'] %}: {{ mark['text'] }}{% endif %}{% if mark['kind'] == 'test' %} · <a href="{{ base }}/child/{{ child['id'] }}/prepare/{{ mark['id'] }}">Подготовиться</a>{% endif %}</p>
     {% endfor %}
 
     {% if day['lessons'] %}
@@ -43,7 +43,7 @@
           {% elif lesson.status == 'moved' %}<span class="lesson-mark">перенесён в этом дне</span>
           {% elif lesson.status == 'added' %}<span class="lesson-mark">добавлен</span>{% endif %}
           {% for mark in marks_on(lesson, day['date']) %}
-          <span class="lesson-mark">{{ mark_title(mark['kind']) }}{% if mark['text'] %}: {{ mark['text'] }}{% endif %}</span>
+          <span class="lesson-mark">{{ mark_title(mark['kind']) }}{% if mark['text'] %}: {{ mark['text'] }}{% endif %}{% if mark['kind'] == 'test' and lesson.status != 'cancelled' %} · <a href="{{ base }}/child/{{ child['id'] }}/prepare/{{ mark['id'] }}">Подготовиться</a>{% endif %}</span>
           {% endfor %}
           {% if lesson.note %}<small class="muted">{{ lesson.note }}</small>{% endif %}
         </span>

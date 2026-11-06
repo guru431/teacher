@@ -156,6 +156,7 @@ def current_chapters(conn: sqlite3.Connection, subject_id: int) -> list[sqlite3.
             "SELECT ch.id, ch.title, ch.text, b.title AS book_title"
             " FROM chapter ch JOIN textbook b ON b.id = ch.textbook_id"
             " WHERE b.subject_id = ? AND b.kind = 'textbook' AND ch.is_current = 1"
+            " AND b.outline_needs_review = 0"
             " ORDER BY ch.id",
             (subject_id,),
         )
@@ -387,7 +388,7 @@ def list_quizzes(
             "SELECT q.*, s.name AS subject_name,"
             " (SELECT COUNT(*) FROM quiz_item WHERE quiz_id = q.id) AS total,"
             " (SELECT COALESCE(SUM(correct), 0) FROM quiz_item WHERE quiz_id = q.id)"
-            " AS right_ones"
+            " AS right_ones, (SELECT COUNT(*) FROM quiz_item WHERE quiz_id = q.id AND given IS NOT NULL) AS answered"
             " FROM quiz q LEFT JOIN subject s ON s.id = q.subject_id"
             " WHERE q.child_id = ? ORDER BY q.id DESC LIMIT ? OFFSET ?",
             (child_id, limit, offset),

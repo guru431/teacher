@@ -1,10 +1,16 @@
 <!doctype html>
-<html lang="ru">
+{% set appearance = child if child and not is_parent else request.state.account_view|default({}) %}
+<html lang="ru" class="theme-{{ appearance['theme']|default('light') }} density-{{ appearance['density']|default('comfortable') }}{% if 'text-large' in view_classes|default('') %} text-large{% endif %}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#fff8ef">
-  <meta name="color-scheme" content="light">
+  {% if appearance['theme']|default('light') == 'system' %}
+  <meta name="theme-color" content="#fff8ef" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#191820" media="(prefers-color-scheme: dark)">
+  {% else %}
+  <meta name="theme-color" content="{{ '#191820' if appearance['theme']|default('light') == 'dark' else '#fff8ef' }}">
+  {% endif %}
+  <meta name="color-scheme" content="{{ 'light dark' if appearance['theme']|default('light') == 'system' else appearance['theme']|default('light') }}">
   <title>{% block title %}Учимся вместе{% endblock %} · Умники</title>
   <link rel="stylesheet" href="{{ base }}/static/app.css?v={{ static_version }}">
   <link rel="manifest" href="{{ base }}/static/manifest.webmanifest?v={{ static_version }}">
@@ -38,7 +44,7 @@
          возвращался на неё, чтобы открыть домашку. Активный пункт помечен и
          визуально, и `aria-current`. «Выйти» — действие над входом, а не
          раздел, поэтому стоит после разделителя. #}
-      <nav class="main-nav" aria-label="Основная навигация">
+      <nav class="main-nav" id="main-navigation" aria-label="Основная навигация">
         {% if is_parent %}
         <a class="nav-link{% if active_page == 'home' %} is-active{% endif %}"
            {% if active_page == 'home' %}aria-current="page"{% endif %} href="{{ base }}/">

@@ -220,6 +220,7 @@ def update_period(
             " parity_anchor_date = ?, kind = ? WHERE id = ?",
             (title, begins, ends, anchor, kind, period_id),
         )
+        refuse_schedule_conflicts(conn, row["child_id"])
 
 
 def copy_period(
@@ -291,6 +292,7 @@ def copy_period(
                     slot["note"],
                 ),
             )
+        refuse_schedule_conflicts(conn, child_id)
     return fresh
 
 
@@ -351,6 +353,8 @@ def add_slot(
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (period_id, day, number, subject_id, teacher_id, begins, ends, parity, where, remark),
         )
+        owner = conn.execute("SELECT child_id FROM schedule_period WHERE id = ?", (period_id,)).fetchone()
+        refuse_schedule_conflicts(conn, owner["child_id"])
     return int(cursor.lastrowid)
 
 
@@ -422,6 +426,8 @@ def update_slot(
             " note = ? WHERE id = ?",
             (day, number, subject_id, teacher_id, begins, ends, parity, where, remark, slot_id),
         )
+        owner = conn.execute("SELECT child_id FROM schedule_period WHERE id = ?", (row["period_id"],)).fetchone()
+        refuse_schedule_conflicts(conn, owner["child_id"])
 
 
 # Учитель урока: свой, если задан у слота, иначе учитель предмета. Так это и
@@ -636,6 +642,27 @@ def _add_override(
             ),
         )
     return int(cursor.lastrowid)
+
+
+def refuse_schedule_conflicts(conn: sqlite3.Connection, child_id: int, *, extra_dates=()) -> None:
+    """Проверить итог дня после изменения сетки или удаления исключения.
+
+    Пересечения базовых слотов проверяются отдельно; дополнительные конфликты
+    возможны только на датах исключений. Вызывается внутри транзакции записи.
+    """
+    dates = set(extra_dates)
+    for row in conn.execute(
+        "SELECT date, new_date FROM schedule_override WHERE child_id = ?", (child_id,)
+    ):
+        dates.add(row["date"])
+        if row["new_date"]:
+            dates.add(row["new_date"])
+    for stamp in sorted(dates):
+        occupied = {}
+        for lesson in day_schedule(conn, child_id, date.fromisoformat(stamp), with_cancelled=False):
+            if lesson.lesson_no in occupied:
+                raise Conflict(f"{stamp}, урок {lesson.lesson_no}: конфликт «{occupied[lesson.lesson_no]}» и «{lesson.subject_name}».")
+            occupied[lesson.lesson_no] = lesson.subject_name
 
 
 def _refuse_occupied(

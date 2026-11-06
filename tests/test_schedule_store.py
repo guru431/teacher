@@ -27,6 +27,42 @@ TUESDAY = date(2026, 9, 8)
 NEXT_MONDAY = date(2026, 9, 14)
 
 
+def test_base_slot_cannot_occupy_a_one_off_lesson(school):
+    conn, child = school["conn"], school["child_id"]
+    add_lesson(conn, child, MONDAY, new_subject_id=school["russian"], new_lesson_no=1)
+    with pytest.raises(Conflict, match="2026-09-07.*Русский"):
+        add_slot(conn, school["period_id"], 1, 1, school["math"])
+    assert len(day_schedule(conn, child, MONDAY, with_cancelled=False)) == 1
+
+
+def test_removing_a_cancellation_cannot_restore_an_occupied_lesson(school):
+    from app.deletion import delete_record
+    conn, child = school["conn"], school["child_id"]
+    slot = add_slot(conn, school["period_id"], 1, 1, school["math"])
+    cancelled = cancel_lesson(conn, child, slot, MONDAY)
+    add_lesson(conn, child, MONDAY, new_subject_id=school["russian"], new_lesson_no=1)
+    with pytest.raises(Conflict, match="2026-09-07"):
+        delete_record(conn, "override", cancelled, NOW)
+    assert conn.execute("SELECT 1 FROM schedule_override WHERE id = ?", (cancelled,)).fetchone()
+    assert len(day_schedule(conn, child, MONDAY, with_cancelled=False)) == 1
+
+
+def test_changing_or_copying_grid_keeps_override_dates_consistent(school):
+    from app.schedule.store import copy_period
+    conn, child = school["conn"], school["child_id"]
+    slot = add_slot(conn, school["period_id"], 1, 2, school["math"])
+    add_lesson(conn, child, MONDAY, new_subject_id=school["russian"], new_lesson_no=1)
+    with pytest.raises(Conflict):
+        update_slot(conn, slot, 1, 1, school["math"])
+    add_lesson(conn, child, "2026-10-05", new_subject_id=school["russian"], new_lesson_no=2)
+    with pytest.raises(Conflict):
+        copy_period(conn, school["period_id"], "Октябрь", "2026-10-01", "2026-10-31")
+    assert len(list(conn.execute("SELECT id FROM schedule_period"))) == 1
+    with pytest.raises(Conflict):
+        update_period(conn, school["period_id"], "Осень", "2026-09-01", "2026-10-31")
+    assert conn.execute("SELECT date_to FROM schedule_period").fetchone()[0] == "2026-09-30"
+
+
 @pytest.fixture
 def school(client, conn_factory):
     """Ребёнок, два предмета и период на сентябрь. Через store, не через формы."""

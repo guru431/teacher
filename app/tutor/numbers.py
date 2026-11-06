@@ -9,7 +9,7 @@
 проверялось вовсе.
 
 Разбор нарочно школьный, а не общематематический: десятичные с запятой и
-точкой, обыкновенные дроби `a/b`, проценты, числительные до ста и «половина —
+точкой, обыкновенные дроби `a/b`, проценты, числительные до 999 999 и «половина —
 треть — четверть — полтора», в том числе с числителем: «две трети».
 
 У числа, кроме значения, есть ещё три свойства, и без них сверка засчитывала
@@ -67,8 +67,12 @@ _UNITS_NUMERALS = {
 _TENS = {
     "двадцать": 20, "тридцать": 30, "сорок": 40, "пятьдесят": 50,
     "шестьдесят": 60, "семьдесят": 70, "восемьдесят": 80, "девяносто": 90,
-    "сто": 100,
 }
+_HUNDREDS = dict(zip(
+    ("сто", "двести", "триста", "четыреста", "пятьсот", "шестьсот",
+     "семьсот", "восемьсот", "девятьсот"), range(100, 1000, 100)
+))
+_THOUSANDS = frozenset(("тысяча", "тысячи", "тысяч"))
 # Доли, которые школьник пишет словом, а не дробью. Второе значение — точная ли
 # это запись: «треть» не записывается конечной дробью, «четверть» записывается.
 _PARTS = {
@@ -77,7 +81,35 @@ _PARTS = {
     "четверть": (0.25, True), "четверти": (0.25, True),
     "треть": (1 / 3, False), "трети": (1 / 3, False),
 }
-NUMERAL_WORDS = frozenset(_UNITS_NUMERALS) | frozenset(_TENS) | frozenset(_PARTS)
+NUMERAL_WORDS = (frozenset(_UNITS_NUMERALS) | frozenset(_TENS) | frozenset(_PARTS)
+                 | frozenset(_HUNDREDS) | _THOUSANDS)
+
+
+def _cardinal(words: list[str]) -> int | None:
+    """Целое числительное целиком; неверный порядок не превращается в сумму."""
+    if not words:
+        return 0
+    scales = [i for i, word in enumerate(words) if word in _THOUSANDS]
+    if scales:
+        if len(scales) != 1:
+            return None
+        at = scales[0]
+        high = _cardinal(words[:at]) if at else 1
+        low = _cardinal(words[at + 1:])
+        if high is None or low is None or not 1 <= high <= 999 or low > 999:
+            return None
+        return high * 1000 + low
+    rest = list(words)
+    total = _HUNDREDS.get(rest[0], 0)
+    if total:
+        rest.pop(0)
+    if rest and rest[0] in _TENS:
+        total += _TENS[rest.pop(0)]
+        if rest and _UNITS_NUMERALS.get(rest[0], 100) < 10:
+            total += _UNITS_NUMERALS[rest.pop(0)]
+    elif rest and rest[0] in _UNITS_NUMERALS:
+        total += _UNITS_NUMERALS[rest.pop(0)]
+    return None if rest else total
 
 # Единицы, которые школьник пишет после числа. Список закрытый и намеренно
 # короткий: обычное существительное («яблок», «груши») единицей не считается —
@@ -176,7 +208,8 @@ def _noun_after(tail: str) -> str | None:
 
 def _label_before(text: str, position: int) -> str | None:
     """Обозначение величины слева от числа: «x = 3» → «x»."""
-    found = _LABEL.search(text[:position])
+    prefix = re.sub(r"\bминус\s*$", "", text[:position], flags=re.IGNORECASE)
+    found = _LABEL.search(prefix)
     return found[1].casefold() if found else None
 
 
@@ -278,8 +311,8 @@ def readings(text: str) -> list[Reading]:
 def _worded(text: str) -> list[Reading]:
     """Числа, написанные словами: «двадцать восемь», «минус пять», «полтора».
 
-    Соседние числительные складываются — до ста этого достаточно: «двадцать
-    восемь» = 20 + 8, «сто» = 100. Любое другое слово закрывает число.
+    Соседние числительные разбираются одной записью до 999 999 с проверкой
+    порядка сотен, десятков и тысяч. Другое слово закрывает число.
 
     Знак и то, что стоит за числом, читаются наравне с цифровой записью.
     Прежде словесная ветка строила голое значение без знака, единицы и предмета,
@@ -288,27 +321,33 @@ def _worded(text: str) -> list[Reading]:
     source = text or ""
     found: list[Reading] = []
     running: float | None = None
+    words: list[str] = []
+    running_start = 0
     running_end = 0
     negative = False
     minus_end = 0
 
-    def place(amount: float, position: int, *, digits: int, exact: bool) -> None:
+    def place(amount: float, position: int, *, start: int, digits: int, exact: bool) -> None:
         unit, noun = _attributes(source, position)
+        if _PERCENT.match(source[position:position + 12]):
+            amount, unit, noun, digits = amount / 100, "%", None, digits + 2
         found.append(
             Reading(
                 values=frozenset({amount}),
                 digits=digits,
                 exact=exact,
                 unit=unit,
+                label=_label_before(source, start),
                 noun=noun,
             )
         )
 
     def flush() -> None:
         nonlocal running, negative
-        if running is not None:
-            place(-running if negative else running, running_end, digits=0, exact=True)
+        if running is not None and _cardinal(words) is not None:
+            place(-running if negative else running, running_end, start=running_start, digits=0, exact=True)
         running = None
+        words.clear()
         negative = False
 
     for match in re.finditer(r"[\w-]+", source, re.UNICODE):
@@ -325,28 +364,37 @@ def _worded(text: str) -> list[Reading]:
             continue
         if word in _PARTS:
             amount, exact = _PARTS[word]
+            start = running_start if running is not None else match.start()
             # «две трети», «три четверти»: числительное перед долей — её
             # числитель, а не отдельное число. Прежде «две» уходило числом 2, и
             # «две трети» сходились с «2 и 1/3», а не с «2/3». У «полтора»
             # числителя не бывает.
-            if running is not None and amount < 1:
+            if running is not None and amount < 1 and _cardinal(words) is not None:
                 amount, running = running * amount, None
             signed = negative
             flush()
-            place(-amount if signed else amount, match.end(), digits=4, exact=exact)
+            place(-amount if signed else amount, match.end(), start=start, digits=4, exact=exact)
             continue
         # «пол-литра», «пол-яблока»: половина того, что за дефисом. Одно «пол»
         # числом не считается — это чаще пол комнаты, чем половина.
         if word.startswith("пол-"):
             signed = negative
             flush()
-            place(-0.5 if signed else 0.5, match.start() + 4, digits=4, exact=True)
+            place(-0.5 if signed else 0.5, match.start() + 4, start=match.start(), digits=4, exact=True)
             continue
-        piece = _UNITS_NUMERALS.get(word, _TENS.get(word))
-        if piece is None:
+        if word not in NUMERAL_WORDS:
             flush()
             continue
-        running = piece if running is None else running + piece
+        if running is not None and source[running_end:match.start()].strip():
+            flush()
+        if running is None:
+            running_start = match.start()
+        words.append(word)
+        running = _cardinal(words)
+        # Невалидная последовательность сохраняется до конца, а не начинает
+        # новый разбор со следующего слова.
+        if running is None:
+            running = 0
         running_end = match.end()
     flush()
     return found
@@ -404,6 +452,8 @@ def same_answer(given: str, expected: str) -> bool | None:
     при эталоне «Волга, Ока» — тот же ответ. Сравниваются наборы с повторами, а
     не множества: лишнее или пропущенное слово по-прежнему расхождение.
     """
+    if not _supported_answer(given) or not _supported_answer(expected):
+        return None
     mine, theirs = readings(given), readings(expected)
     if not theirs:
         return sorted(_words(given)) == sorted(_words(expected))
@@ -431,3 +481,47 @@ def same_answer(given: str, expected: str) -> bool | None:
 def _words(text: str) -> list[str]:
     """Слова ответа без регистра и знаков — «Подлежащее» и «подлежащее» едины."""
     return [word for word in re.split(r"[^\w-]+", (text or "").casefold()) if word]
+
+
+def _supported_answer(text: str) -> bool:
+    """Короткий ответ: скаляры с единицами/именами или список таких скаляров.
+
+    Выражения, отношения, отрицание и частичный разбор не сверяем. Извлечение
+    чисел из произвольной реплики остаётся только у стража.
+    """
+    source = (text or "").casefold().replace("−", "-").strip()
+    if re.search(r"\b(?:не|нет|кроме|миллион\w*|миллиард\w*)\b", source):
+        return False
+    if not readings(source):
+        return not re.search(r"[\d<>=+*/^{}()[\]²³]", source)
+    source = re.sub(r"^ответ\s*:\s*", "", source).rstrip(".!")
+    # Запятая без пробела внутри числа — десятичная. Списки разделяют «и»,
+    # «или», точка с запятой или запятая перед пробелом/обозначением величины.
+    # Сначала разделяем список, затем читаем каждый атом: вложенная регулярка
+    # списка позволяла бы экспоненциальный перебор десятичных запятых.
+    atoms = re.split(r"\s+(?:и|или)\s+|\s*;\s*|,\s+|,(?=[а-яёa-z])", source)
+    return all(_short_scalar(atom.strip()) for atom in atoms)
+
+
+def _short_scalar(source: str) -> bool:
+    source = re.sub(r"^[а-яёa-z]{1,12}\s*=\s*", "", source)
+    source = re.sub(r"^минус\s+", "-", source)
+    numeric = re.fullmatch(
+        r"-?\d+(?:[.,]\d+)?(?:\s*/\s*(\d+(?:[.,]\d+)?))?"
+        r"(?:\s*[%°]|\s+([а-яёa-z]+[²³]?))?", source,
+    )
+    if numeric:
+        return (numeric[1] is None or _as_float(numeric[1]) != 0) and numeric[2] not in NUMERAL_WORDS
+    words = source.removeprefix("-").split()
+    if not words:
+        return False
+    if words[-1] not in NUMERAL_WORDS:
+        if re.fullmatch(r"пол-[а-яё]+", words[-1]) and len(words) == 1:
+            return True
+        if not re.fullmatch(r"[а-яёa-z]+[²³]?|[%°]", words.pop()):
+            return False
+    if not words:
+        return False
+    if words[-1] in _PARTS:
+        return len(words) == 1 or (_PARTS[words[-1]][0] < 1 and _cardinal(words[:-1]) is not None)
+    return _cardinal(words) is not None

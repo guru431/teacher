@@ -24,8 +24,9 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from datetime import date, timedelta
 
-from app.clock import now, today as local_today
+from app.clock import day_starts_at, now, today as local_today
 from app.features import note_role
 
 log = logging.getLogger("teacher.llm")
@@ -105,9 +106,12 @@ class Reply:
 
 
 def spent_today(conn: sqlite3.Connection, today: str) -> float:
+    day = date.fromisoformat(today)
+    bounds = (day_starts_at(day), day_starts_at(day + timedelta(days=1)))
     total = conn.execute(
-        "SELECT COALESCE(SUM(cost_estimate), 0) FROM llm_usage WHERE created_at >= ?",
-        (today,),
+        "SELECT COALESCE(SUM(cost_estimate), 0) FROM llm_usage"
+        " WHERE created_at >= ? AND created_at < ?",
+        bounds,
     ).fetchone()[0]
     return float(total)
 
@@ -129,8 +133,7 @@ def ask(
     """Спросить модель, отвечающую за эту роль, и записать расход.
 
     `messages` — список `{"role": "system"|"user"|"assistant", "content": ...}`.
-    Ответ возвращается целиком: потокового вывода на страницах нет, потому что
-    нет ни строки JavaScript, а форма отдаёт готовый экран.
+    Ответ возвращается целиком: форма отдаёт готовый экран, без потока токенов.
 
     `timeout` — сколько ещё можно ждать ЭТОТ вызов; своего предела он не
     поднимает, только опускает. Нужен там, где у запроса есть общий бюджет на
@@ -147,6 +150,13 @@ def ask(
         raise LLMUnavailable(f"для модели {model} не задана цена — вызов отменён")
 
     today = local_today().isoformat()
+    day = date.fromisoformat(today)
+    uncertain = conn.execute(
+        "SELECT 1 FROM llm_unaccounted WHERE created_at >= ? AND created_at < ? LIMIT 1",
+        (day_starts_at(day), day_starts_at(day + timedelta(days=1))),
+    ).fetchone()
+    if uncertain:
+        raise LLMUnavailable("расход одного из вызовов неизвестен — дневной бюджет закрыт")
     # Предел — потолок с припуском, а не точная граница: расход известен только
     # после ответа, поэтому одновременные вызовы проходят проверку до того, как
     # первый из них запишет стоимость. Перебор ограничен числом одновременных
@@ -186,7 +196,7 @@ def ask(
         with urllib.request.urlopen(request, timeout=waiting) as response:
             body = json.loads(response.read().decode("utf-8"))
     except (
-        urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, UnicodeDecodeError
+        urllib.error.URLError, TimeoutError, OSError, ValueError
     ) as error:
         # В журнал — тип и роль, без текста задачи: он школьный, но всё же детский.
         log.warning("llm: роль %s, модель %s не ответила (%s)", role, model, type(error).__name__)
@@ -196,24 +206,37 @@ def ask(
         note_role(conn, role, ok=False, moment=now())
         raise LLMUnavailable("помощник сейчас не отвечает") from error
 
-    usage = body.get("usage") or {}
-    tokens_in = int(usage.get("prompt_tokens") or 0)
-    tokens_out = int(usage.get("completion_tokens") or 0)
+    try:
+        if not isinstance(body, dict) or not isinstance(body.get("usage"), dict):
+            raise ValueError("usage")
+        usage = body["usage"]
+        tokens_in, tokens_out = usage.get("prompt_tokens"), usage.get("completion_tokens")
+        if any(type(value) is not int or not 0 <= value <= 1_000_000_000 for value in (tokens_in, tokens_out)):
+            raise ValueError("tokens")
+    except ValueError as error:
+        conn.execute(
+            "INSERT INTO llm_unaccounted (role, created_at) VALUES (?, ?)",
+            (role, now().isoformat()),
+        )
+        conn.commit()
+        note_role(conn, role, ok=False, moment=now())
+        log.warning("llm: роль %s вернула непроверяемый расход", role)
+        raise LLMUnavailable("помощник сейчас не отвечает; расход вызова неизвестен") from error
     cost = (tokens_in * price[0] + tokens_out * price[1]) / 1_000_000
-
-    choices = body.get("choices") or [{}]
-    text = ((choices[0].get("message") or {}).get("content") or "").strip()
+    _record(conn, model, tokens_in, tokens_out, cost)
+    choices = body.get("choices")
+    message = choices[0].get("message") if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
+    content = message.get("content") if isinstance(message, dict) else None
+    text = content.strip() if isinstance(content, str) else ""
     if not text:
         # Расход пишется и здесь: модель ответила, токены посчитаны и оплачены —
         # то, что ответ оказался пустым, денег не возвращает. Прежний порядок
         # проверял текст до записи, и «запись КАЖДОГО вызова» была неправдой
         # ровно для тех вызовов, которые чаще всего и повторяют.
-        _record(conn, model, tokens_in, tokens_out, cost)
         log.warning("llm: роль %s вернула пустой ответ", role)
         note_role(conn, role, ok=False, moment=now())
         raise LLMUnavailable("помощник сейчас не отвечает")
 
-    _record(conn, model, tokens_in, tokens_out, cost)
     note_role(conn, role, ok=True, moment=now())
     log.info(
         "llm: роль %s, модель %s, %d+%d токенов, %.1f с",

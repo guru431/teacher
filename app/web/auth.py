@@ -204,6 +204,7 @@ def current_account(request: Request, conn=Depends(get_conn)) -> dict:
         raise SessionInvalid("Входы завершены на всех устройствах — войдите заново.")
     if epoch() - payload.get("at", 0) > session_ttl(row["role"]):
         raise SessionInvalid("Вход больше не действует — войдите заново.")
+    request.state.account_view = dict(row)
     return dict(row)
 
 

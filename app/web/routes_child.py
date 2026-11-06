@@ -22,7 +22,8 @@ from app.schedule.store import (
     week_schedule,
 )
 from app.tutor.homework import list_homework
-from app.tutor.store import due_topics, unread_parent_replies
+from app.tutor.preparation import upcoming_tests
+from app.tutor.store import due_topics, unread_parent_replies, waiting_for_an_adult
 from app.textbooks.store import (
     get_current_chapter,
     list_chapters,
@@ -52,6 +53,7 @@ def home_screen(
         "children.html",
         {
             "children": list_children(conn),
+            "stuck": waiting_for_an_adult(conn),
             "authenticated": True,
             "is_parent": True,
             "active_page": "home",
@@ -568,6 +570,7 @@ def child_card(
                 else None
             ),
             "textbooks": textbooks,
+            "upcoming_tests": upcoming_tests(conn, child_id, today),
             "workbooks": workbooks,
             "tests": tests,
             "current": current,

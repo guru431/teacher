@@ -56,6 +56,20 @@ class Kind:
     """
 
 
+_BOOK_DEPENDANTS = (
+    ("глав", "SELECT COUNT(*) FROM chapter WHERE textbook_id = ?"),
+    ("страниц текста", "SELECT COUNT(*) FROM book_page WHERE textbook_id = ?"),
+    ("тем останется без главы", "SELECT COUNT(*) FROM topic WHERE chapter_id IN (SELECT id FROM chapter WHERE textbook_id = ?)"),
+    ("задач останется без главы", "SELECT COUNT(*) FROM task WHERE chapter_id IN (SELECT id FROM chapter WHERE textbook_id = ?)"),
+    ("задач останется без книги", "SELECT COUNT(*) FROM task WHERE book_id = ?"),
+    ("домашних заданий останется без книги", "SELECT COUNT(*) FROM homework WHERE book_id = ?"),
+    ("тестов останется без главы", "SELECT COUNT(*) FROM quiz WHERE chapter_id IN (SELECT id FROM chapter WHERE textbook_id = ?)"),
+    ("связей тетрадей останется без учебника", "SELECT COUNT(*) FROM textbook WHERE companion_of = ?"),
+    ("глав в подготовке к контрольным", "SELECT COUNT(*) FROM preparation_chapter WHERE chapter_id IN (SELECT id FROM chapter WHERE textbook_id = ?)"),
+)
+_CHAPTER_TREE = "(WITH RECURSIVE tree(id) AS (SELECT id FROM chapter WHERE id = ? UNION SELECT ch.id FROM chapter ch JOIN tree ON ch.parent_id = tree.id) SELECT id FROM tree)"
+
+
 KINDS: dict[str, Kind] = {
     "child": Kind(
         what="ученика",
@@ -85,6 +99,8 @@ KINDS: dict[str, Kind] = {
                 " WHERE t.child_id = ?",
             ),
             ("домашних заданий", "SELECT COUNT(*) FROM homework WHERE child_id = ?"),
+            ("тестов", "SELECT COUNT(*) FROM quiz WHERE child_id = ?"),
+            ("меток расписания", "SELECT COUNT(*) FROM lesson_mark WHERE child_id = ?"),
         ),
         files_sql="SELECT image_path FROM task WHERE child_id = ? AND image_path IS NOT NULL"
         " UNION ALL"
@@ -110,6 +126,8 @@ KINDS: dict[str, Kind] = {
                 "предметов останутся без учителя",
                 "SELECT COUNT(*) FROM subject WHERE teacher_id = ?",
             ),
+            ("уроков останется без своего учителя", "SELECT COUNT(*) FROM schedule_slot WHERE teacher_id = ?"),
+            ("разовых изменений останется без своего учителя", "SELECT COUNT(*) FROM schedule_override WHERE new_teacher_id = ?"),
         ),
     ),
     "subject": Kind(
@@ -124,6 +142,13 @@ KINDS: dict[str, Kind] = {
                 " WHERE b.subject_id = ?",
             ),
             ("уроков в расписании", "SELECT COUNT(*) FROM schedule_slot WHERE subject_id = ?"),
+            ("домашних заданий", "SELECT COUNT(*) FROM homework WHERE subject_id = ?"),
+            ("тем с результатами", "SELECT COUNT(*) FROM topic WHERE subject_id = ?"),
+            ("тестов останется без предмета", "SELECT COUNT(*) FROM quiz WHERE subject_id = ?"),
+            ("задач останется без предмета", "SELECT COUNT(*) FROM task WHERE subject_id = ?"),
+            ("отмен, переносов и разовых уроков", "SELECT COUNT(*) FROM schedule_override WHERE new_subject_id = ?1 OR slot_id IN (SELECT id FROM schedule_slot WHERE subject_id = ?1)"),
+            ("меток уроков", "SELECT COUNT(*) FROM lesson_mark WHERE slot_id IN (SELECT id FROM schedule_slot WHERE subject_id = ?)"),
+            ("подготовок к контрольным", "SELECT COUNT(*) FROM preparation WHERE subject_id = ?"),
         ),
         files_sql="SELECT b.file_path FROM textbook b"
         " WHERE b.subject_id = ? AND b.file_path IS NOT NULL"
@@ -136,6 +161,9 @@ KINDS: dict[str, Kind] = {
         title_sql="SELECT name FROM schedule_period WHERE id = ?",
         dependants=(
             ("уроков в сетке", "SELECT COUNT(*) FROM schedule_slot WHERE period_id = ?"),
+            ("отмен и переносов", "SELECT COUNT(*) FROM schedule_override WHERE slot_id IN (SELECT id FROM schedule_slot WHERE period_id = ?)"),
+            ("меток уроков", "SELECT COUNT(*) FROM lesson_mark WHERE slot_id IN (SELECT id FROM schedule_slot WHERE period_id = ?)"),
+            ("подготовок к контрольным", "SELECT COUNT(*) FROM preparation WHERE mark_id IN (SELECT id FROM lesson_mark WHERE slot_id IN (SELECT id FROM schedule_slot WHERE period_id = ?))"),
         ),
     ),
     # Слот уносит с собой свои замены: отмена урока, которого больше нет в
@@ -147,6 +175,8 @@ KINDS: dict[str, Kind] = {
         " JOIN subject sub ON sub.id = s.subject_id WHERE s.id = ?",
         dependants=(
             ("отмен и переносов", "SELECT COUNT(*) FROM schedule_override WHERE slot_id = ?"),
+            ("меток уроков", "SELECT COUNT(*) FROM lesson_mark WHERE slot_id = ?"),
+            ("подготовок к контрольным", "SELECT COUNT(*) FROM preparation WHERE mark_id IN (SELECT id FROM lesson_mark WHERE slot_id = ?)"),
         ),
     ),
     "override": Kind(
@@ -158,7 +188,7 @@ KINDS: dict[str, Kind] = {
         what="учебник",
         table="textbook",
         title_sql="SELECT title FROM textbook WHERE id = ?",
-        dependants=(("глав", "SELECT COUNT(*) FROM chapter WHERE textbook_id = ?"),),
+        dependants=_BOOK_DEPENDANTS,
         files_sql="SELECT b.file_path FROM textbook b"
         " WHERE b.id = ? AND b.file_path IS NOT NULL"
         # Та же книга, продолженная в следующем году, делит файл с этой
@@ -172,7 +202,7 @@ KINDS: dict[str, Kind] = {
         what="рабочую тетрадь",
         table="textbook",
         title_sql="SELECT title FROM textbook WHERE id = ?",
-        dependants=(("глав", "SELECT COUNT(*) FROM chapter WHERE textbook_id = ?"),),
+        dependants=_BOOK_DEPENDANTS,
         files_sql="SELECT b.file_path FROM textbook b"
         " WHERE b.id = ? AND b.file_path IS NOT NULL"
         # Та же книга, продолженная в следующем году, делит файл с этой
@@ -186,7 +216,7 @@ KINDS: dict[str, Kind] = {
         what="сборник тестов",
         table="textbook",
         title_sql="SELECT title FROM textbook WHERE id = ?",
-        dependants=(("глав", "SELECT COUNT(*) FROM chapter WHERE textbook_id = ?"),),
+        dependants=_BOOK_DEPENDANTS,
         files_sql="SELECT b.file_path FROM textbook b"
         " WHERE b.id = ? AND b.file_path IS NOT NULL"
         " AND NOT EXISTS (SELECT 1 FROM textbook o WHERE o.file_path = b.file_path"
@@ -197,7 +227,12 @@ KINDS: dict[str, Kind] = {
         table="chapter",
         title_sql="SELECT title FROM chapter WHERE id = ?",
         dependants=(
-            ("вложенных глав", "SELECT COUNT(*) FROM chapter WHERE parent_id = ?"),
+            ("вложенных глав", f"SELECT COUNT(*) - 1 FROM chapter WHERE id IN {_CHAPTER_TREE}"),
+            ("тем останется без главы", f"SELECT COUNT(*) FROM topic WHERE chapter_id IN {_CHAPTER_TREE}"),
+            ("задач останется без главы", f"SELECT COUNT(*) FROM task WHERE chapter_id IN {_CHAPTER_TREE}"),
+            ("тестов останется без главы", f"SELECT COUNT(*) FROM quiz WHERE chapter_id IN {_CHAPTER_TREE}"),
+            ("закладок чтения будет сброшено", f"SELECT COUNT(*) FROM textbook WHERE last_chapter_id IN {_CHAPTER_TREE}"),
+            ("глав в подготовке к контрольным", f"SELECT COUNT(*) FROM preparation_chapter WHERE chapter_id IN {_CHAPTER_TREE}"),
         ),
     ),
     "account": Kind(
@@ -311,9 +346,24 @@ def delete_record(
                     "Это единственный родительский вход. Без него в настройки больше"
                     " не попасть — сначала заведите второй."
                 )
+        affected = []
+        if kind == "override":
+            change = conn.execute("SELECT child_id, date, new_date FROM schedule_override WHERE id = ?", (record_id,)).fetchone()
+            if change:
+                affected.append(change)
+        elif kind == "subject":
+            affected = list(conn.execute(
+                "SELECT child_id, date, new_date FROM schedule_override WHERE new_subject_id = ?",
+                (record_id,),
+            ))
         removed = conn.execute(f"DELETE FROM {described.table} WHERE id = ?", (record_id,))
         if removed.rowcount != 1:
             raise NotFound("Такой записи нет.")
+        if affected:
+            from app.schedule.store import refuse_schedule_conflicts
+            for child_id in {row["child_id"] for row in affected}:
+                stamps = {stamp for row in affected if row["child_id"] == child_id for stamp in (row["date"], row["new_date"]) if stamp}
+                refuse_schedule_conflicts(conn, child_id, extra_dates=stamps)
         # Задача, оставшаяся без единого разбора, — это условие, которое больше
         # никто не откроет, вместе со снимком тетради. Она уходит следом, и
         # каскад уносит её вложения и похожие задания.

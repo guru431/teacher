@@ -1,20 +1,26 @@
 :root {
-  --ink: #27324a;
-  --muted: #5d667b;
+  --ink: light-dark(#27324a, #f0edf7);
+  --muted: light-dark(#5d667b, #c5bfd3);
+  --surface: light-dark(#fffdfa, #252331);
+  --page: light-dark(#fff8ef, #191820);
+  --danger: light-dark(#ad352d, #a82f32);
+  --danger-ink: light-dark(#a3493e, #ffb8ae);
+  --success-ink: light-dark(#12503f, #a8ead5);
+  --warning-ink: light-dark(#89560d, #f4d28d);
   --white: #fff;
-  --violet: #624dcc;
-  --violet-dark: #4e3cac;
-  --violet-soft: #eeeaff;
+  --violet: light-dark(#624dcc, #b9a7ff);
+  --violet-dark: light-dark(#4e3cac, #d0c3ff);
+  --violet-soft: light-dark(#eeeaff, #39304f);
   --coral: #e96f61;
-  --coral-soft: #fff0ec;
+  --coral-soft: light-dark(#fff0ec, #452b2b);
   --mint: #2f967e;
-  --mint-soft: #e7f8f1;
+  --mint-soft: light-dark(#e7f8f1, #203f36);
   --blue: #3975c6;
-  --blue-soft: #e9f3ff;
+  --blue-soft: light-dark(#e9f3ff, #253650);
   --yellow: #c98014;
-  --yellow-soft: #fff3c8;
-  --pink-soft: #ffe9f3;
-  --line: #e8e3dc;
+  --yellow-soft: light-dark(#fff3c8, #433a23);
+  --pink-soft: light-dark(#ffe9f3, #432c3d);
+  --line: light-dark(#e8e3dc, #635d71);
   --shadow: 0 14px 38px rgb(55 45 95 / 10%);
   --radius: 22px;
   --radius-lg: 32px;
@@ -26,7 +32,10 @@
    правило с display в классе: без !important на экране висели сразу обе
    кнопки записи. */
 [hidden] { display: none !important; }
-html { min-width: 320px; scroll-behavior: smooth; }
+html { min-width: 320px; scroll-behavior: smooth; color-scheme: light; }
+html.theme-dark { color-scheme: dark; }
+html.theme-system { color-scheme: light dark; }
+html.text-large { font-size: 21px; }
 body {
   min-height: 100vh;
   margin: 0;
@@ -137,7 +146,7 @@ h3 { font-size: 1.15rem; line-height: 1.3; }
   box-shadow: 0 10px 22px rgb(98 77 204 / 24%);
 }
 .button-soft { color: var(--violet-dark); background: var(--violet-soft); }
-.button-danger { color: white; background: var(--coral); box-shadow: 0 10px 22px rgb(233 111 97 / 24%); }
+.button-danger { color: white; background: var(--danger); box-shadow: 0 10px 22px rgb(233 111 97 / 24%); }
 .button-wide { width: 100%; min-height: 56px; }
 /* Мелкие действия в списках: «изменить», «удалить», «отметить». */
 .button-tiny { min-height: 38px; padding: 7px 14px; border-radius: 11px; font-size: .82rem; }
@@ -522,7 +531,7 @@ select { cursor: pointer; }
 /* Первокласснику — крупные подписанные действия и меньше второстепенного:
    он читает медленно, и каждая необязательная строка стоит ему времени. */
 .view-junior .card-note, .view-junior .section-kicker { font-size: .95rem; }
-.view-junior .muted small, .view-junior .session-meta small { display: none; }
+.view-junior .secondary-detail { display: none; }
 .view-junior .button { font-size: 1.02rem; }
 /* Пятикласснику — компактные списки и меньше вводных лозунгов: он видит
    больше за один взгляд, и объяснять ему устройство экрана не нужно. */
@@ -533,15 +542,15 @@ select { cursor: pointer; }
 .text-large .subject-details dd, .text-large .books-list small, .text-large .status-list small { font-size: 1rem; }
 .text-large .current-chapter, .text-large .grade-pill { font-size: .92rem; }
 .contrast-high {
-  --muted: #333a4a;
-  --line: #9aa0ad;
+  --muted: light-dark(#333a4a, #eee8ff);
+  --line: light-dark(#9aa0ad, #c5bdd8);
   --shadow: 0 6px 16px rgb(39 50 74 / 22%);
-  background: #fff;
+  background: var(--surface);
 }
 .contrast-high .dashboard-hero, .contrast-high .parent-hero, .contrast-high .profile-hero,
 .contrast-high .section-block, .contrast-high .setup-section, .contrast-high .family-overview,
 .contrast-high .login-card, .contrast-high .main-nav, .contrast-high .parent-shortcut {
-  background: white; border-color: var(--line); backdrop-filter: none;
+  background: var(--surface); border-color: var(--line); backdrop-filter: none;
 }
 .contrast-high .subject-card, .contrast-high .status-list li, .contrast-high .setup-card { border-width: 2px; }
 .contrast-high .books-list small, .contrast-high .student-info span { color: var(--muted); }
@@ -556,7 +565,7 @@ select { cursor: pointer; }
 }
 .contrast-high .nav-link.is-active { color: #fff; background: #3a2b8f; }
 .contrast-high .badge-ok { color: #12503f; background: #c9f0e2; }
-.contrast-high .muted, .contrast-high .status-list small { color: #333a4a; }
+.contrast-high .muted, .contrast-high .status-list small { color: var(--muted); }
 
 .motion-calm *, .motion-calm *::before, .motion-calm *::after {
   scroll-behavior: auto !important;
@@ -731,10 +740,10 @@ select { cursor: pointer; }
 }
 .way-button:hover { background: #e3ddff; }
 .way input:focus-visible + .way-button { box-shadow: 0 0 0 4px rgb(98 77 204 / 25%); }
-.way-stop { color: white; background: var(--coral); }
+.way-stop { color: white; background: var(--danger); }
 .way-stop:hover { background: #e05f50; }
 .way-status { min-width: 0; flex: 1 1 200px; color: var(--muted); font-size: .84rem; }
-.is-recording .way-status { color: var(--coral); font-weight: 700; }
+.is-recording .way-status { color: var(--danger-ink); font-weight: 700; }
 
 /* Выбор файла и запись голоса */
 /* Системную кнопку `<input type=file>` браузер рисует на своём языке и обрезает
@@ -753,7 +762,7 @@ select { cursor: pointer; }
 .recorder { display: flex; margin-bottom: 12px; align-items: center; flex-wrap: wrap; gap: 11px; }
 .record-status { min-width: 0; flex: 1 1 180px; color: var(--muted); font-size: .84rem; }
 /* Во время записи карточка подсвечена — видно, что микрофон включён */
-.is-recording .record-status { color: var(--coral); font-weight: 700; }
+.is-recording .record-status { color: var(--danger-ink); font-weight: 700; }
 .card-note { margin: 0; padding: 0 19px 19px; color: var(--muted); font-size: .84rem; }
 
 /* Tutor */
@@ -883,6 +892,69 @@ select { cursor: pointer; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; }
 }
+
+/* Общие смысловые поверхности работают и при выборе темы устройства.
+   Классы приходят с сервера: общий планшет не вспоминает тему прошлого входа. */
+body { background: var(--page); }
+.site-header { flex-wrap: wrap; }
+:focus-visible { outline-color: var(--violet); }
+.main-nav, .dashboard-hero, .parent-hero, .profile-hero, .task-banner,
+.section-block, .setup-section, .family-overview, .login-card, .parent-shortcut,
+.subject-card, .student-card, .setup-card, .overview-card, .status-list li,
+.record, .practice-item, .day-card, .session-link, .bubble-helper, .parent-stats,
+.profile-message, .error-card, .confirm-card, .eyebrow,
+.book-reader, .book-frame, .input-tools, input, select, textarea {
+  background: var(--surface); border-color: var(--line);
+}
+.empty-state, .prerequisite-note { background: var(--page); }
+input:focus, select:focus, textarea:focus { background: var(--surface); }
+.button-primary, .brand-mark { background: #5941b8; }
+.subject-icon { background: #624dcc; }
+.warn-inline, .login-error, .confirm-warning, .is-recording .tool-status,
+.tone-1 .student-avatar, .profile-avatar.tone-1, .mini-avatar.tone-1 { color: var(--danger-ink); }
+.badge-ok, .point-mint, .current-chapter, .setup-mint,
+.tone-2 .student-avatar, .profile-avatar.tone-2, .mini-avatar.tone-2,
+.lesson-moved-in .lesson-mark, .lesson-added .lesson-mark,
+.lesson-moved-in .lesson-no, .lesson-added .lesson-no { color: var(--success-ink); }
+.grade-pill, .setup-yellow, .tone-3 .student-avatar,
+.profile-avatar.tone-3, .mini-avatar.tone-3 { color: var(--warning-ink); }
+.setup-coral, .lesson-cancelled .lesson-mark { color: var(--danger-ink); }
+.setup-blue { color: light-dark(#285e9f, #b6d4ff); }
+.setup-pink { color: light-dark(#963e68, #ffc0df); }
+.way-stop:hover { background: var(--danger); }
+.way-button:not(.way-stop):hover, .file-pick:hover .file-button { color: var(--violet-dark); background: var(--violet-soft); }
+.field-check { display: flex; align-items: flex-start; gap: 10px; padding-block: 8px; }
+.field-check input { width: 1.15em; min-height: 1.15em; height: 1.15em; flex: none; margin: .2em 0 0; padding: 0; accent-color: var(--violet); }
+fieldset { min-width: 0; border-color: var(--line); }
+.homework-row { flex-wrap: wrap; }
+.homework-row .session-text { flex: 1 1 100%; white-space: normal; overflow: visible; overflow-wrap: anywhere; }
+.homework-row .session-text small { display: block; white-space: pre-wrap; }
+.homework-row .session-meta { flex: 1 1 100%; flex-wrap: wrap; }
+.session-meta { max-width: 100%; }
+.session-meta small { white-space: normal; }
+.density-compact .page-decoration, .density-compact .hero-doodle { display: none; }
+.density-compact .site-header { padding-block: 12px; }
+.density-compact .section-block, .density-compact .profile-hero,
+.density-compact .dashboard-hero, .density-compact .task-banner { padding: 18px; margin-block: 14px; box-shadow: none; }
+.density-compact .profile-avatar { width: 64px; height: 64px; }
+.density-compact .brand-copy small { display: none; }
+.density-compact .session-link { padding: 10px 12px; }
+@media (max-width: 600px) {
+  .main-nav { flex-wrap: wrap; }
+  html.text-large .main-nav { flex-wrap: wrap; }
+  html.text-large .nav-link { white-space: normal; overflow-wrap: anywhere; }
+  .session-link { flex-wrap: wrap; }
+  .session-text { flex-basis: 100%; }
+}
+
+.study-mode:not(.study-history-open) .talk > li:not(:last-child) { display: none; }
+.study-mode:not(.study-task-open) .task-banner .task-text,
+.study-mode:not(.study-task-open) .task-banner > p.muted { display: none; }
+.study-mode[data-ended="false"]:not(.study-practice-open) .study-practice { display: none; }
+.study-mode .task-banner { padding-block: 12px; }
+.study-mode .talk { margin-bottom: 0; }
+.study-controls { flex-wrap: wrap; }
+.study-controls .button { min-height: 44px; padding: 8px 10px; font-size: .75rem; }
 
 @media print {
   body { background: white; }

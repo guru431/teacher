@@ -98,20 +98,28 @@ def set_child_view(
     text_scale: str,
     high_contrast: bool,
     reduce_motion: bool,
+    theme: str = "light",
+    density: str = "comfortable",
 ) -> None:
     """Как выглядит экран этого ребёнка. Настройка на ребёнка, а не на устройство."""
     if ui_profile not in UI_PROFILES:
         raise Invalid("Неизвестный вид экрана.")
     if text_scale not in TEXT_SCALES:
         raise Invalid("Неизвестный размер текста.")
+    validate_appearance(theme, density)
     updated = conn.execute(
         "UPDATE child SET ui_profile = ?, text_scale = ?, high_contrast = ?,"
-        " reduce_motion = ? WHERE id = ?",
-        (ui_profile, text_scale, int(high_contrast), int(reduce_motion), child_id),
+        " reduce_motion = ?, theme = ?, density = ? WHERE id = ?",
+        (ui_profile, text_scale, int(high_contrast), int(reduce_motion), theme, density, child_id),
     )
     conn.commit()
     if updated.rowcount != 1:
         raise NotFound("Такого ученика нет.")
+
+
+def validate_appearance(theme: str, density: str) -> None:
+    if theme not in ("light", "dark", "system") or density not in ("comfortable", "compact"):
+        raise Invalid("Неизвестная тема или плотность экрана.")
 
 
 def view_classes(child: sqlite3.Row) -> str:

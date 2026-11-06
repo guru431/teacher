@@ -12,6 +12,62 @@
 (function () {
   "use strict";
 
+  var study = document.querySelector("[data-study-session]");
+  if (study) {
+    var studyKey = "teacher-study:" + study.getAttribute("data-study-session");
+    var draftKey = studyKey + ":draft";
+    var revision = study.getAttribute("data-revision");
+    var controls = study.querySelector(".study-controls");
+    var toggle = study.querySelector("[data-study-toggle]");
+    var field = study.querySelector('textarea[name="note"]');
+    function readStudy(key) { try { return window.sessionStorage.getItem(key); } catch (_) { return null; } }
+    function saveStudy(key, value) { try { window.sessionStorage.setItem(key, value); } catch (_) { /* Хранилище может быть запрещено. */ } }
+    function setStudy(on) {
+      study.classList.toggle("study-mode", on);
+      toggle.setAttribute("aria-pressed", String(on));
+      toggle.textContent = on ? "Обычный вид" : "Заниматься";
+      ["task", "history", "practice"].forEach(function (part) {
+        study.querySelector("[data-study-" + part + "]").hidden = !on;
+      });
+      saveStudy(studyKey, on ? "on" : "off");
+      var last = study.querySelector("#latest-message");
+      if (on && last) last.scrollIntoView({ block: "center" });
+    }
+    controls.hidden = false;
+    setStudy(readStudy(studyKey) === "on");
+    toggle.addEventListener("click", function () { setStudy(!study.classList.contains("study-mode")); });
+    ["task", "history", "practice"].forEach(function (part) {
+      var button = study.querySelector("[data-study-" + part + "]");
+      button.addEventListener("click", function () {
+        var open = study.classList.toggle("study-" + part + "-open");
+        button.setAttribute("aria-expanded", String(open));
+      });
+    });
+    if (field) {
+      try {
+        var draft = JSON.parse(readStudy(draftKey) || "null");
+        if (draft && draft.revision === revision && typeof draft.text === "string") field.value = draft.text;
+      } catch (_) { /* Повреждённый черновик не мешает ответить. */ }
+      field.addEventListener("input", function () {
+        saveStudy(draftKey, JSON.stringify({ text: field.value, revision: revision }));
+      });
+      field.autofocus = false;
+    }
+    study.querySelectorAll("form[data-busy]").forEach(function (form) {
+      form.addEventListener("submit", function (event) {
+        window.setTimeout(function () {
+          if (event.defaultPrevented) return;
+          var status = study.querySelector("[data-study-status]");
+          if (status) {
+            status.hidden = false;
+            status.textContent = form.getAttribute("data-busy") + " Можно открыть сохранённый разбор, не отправляя ответ повторно.";
+            study.querySelector("[data-study-recover]").hidden = false;
+          }
+        }, 0);
+      });
+    });
+  }
+
   // --- «вернуться и исправить» -------------------------------------------
   // Отдельная страница ошибки сообщает, что не так, но теряет заполненное:
   // длинное условие задачи и выбранные файлы приходилось набирать заново.

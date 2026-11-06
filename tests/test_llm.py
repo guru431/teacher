@@ -89,3 +89,36 @@ def test_garbled_answer_means_the_model_is_unavailable(conn_factory, monkeypatch
         noted = conn.execute("SELECT name, ok FROM feature_state").fetchall()
 
     assert [(row["name"], row["ok"]) for row in noted] == [("hints", 0)]
+
+
+@pytest.mark.parametrize("body", [[], {"usage": []}, {"usage": {"prompt_tokens": -1, "completion_tokens": 2}},
+    {"usage": {"prompt_tokens": "many", "completion_tokens": 2}},
+    {"usage": {"prompt_tokens": 1, "completion_tokens": 2}, "choices": [None]},
+    {"usage": {"prompt_tokens": 1, "completion_tokens": 2}, "choices": [{"message": {"content": ["text"]}}]},
+])
+def test_gateway_contract_failure_is_recorded_without_a_500(conn_factory, monkeypatch, body):
+    from app import llm
+    monkeypatch.setenv(llm.KEY_ENV, "test-key")
+    monkeypatch.setattr(llm.urllib.request, "urlopen", lambda *a, **k: _Answer(body))
+    with conn_factory() as conn:
+        with pytest.raises(llm.LLMUnavailable):
+            llm.ask(conn, "dialog", [{"role": "user", "content": "Задача"}])
+        assert conn.execute("SELECT ok FROM feature_state WHERE name = 'hints'").fetchone()[0] == 0
+        known = isinstance(body, dict) and isinstance(body.get("usage"), dict) and body["usage"].get("prompt_tokens") == 1
+        assert conn.execute("SELECT COUNT(*) FROM llm_usage").fetchone()[0] == int(known)
+        assert conn.execute("SELECT COUNT(*) FROM llm_unaccounted").fetchone()[0] == int(not known)
+        if not known:
+            with pytest.raises(llm.LLMUnavailable, match="бюджет закрыт"):
+                llm.ask(conn, "dialog", [{"role": "user", "content": "Повтор"}])
+
+
+@pytest.mark.parametrize(("zone", "stamp"), [("Europe/Moscow", "2026-11-05T22:00:00+00:00"), ("America/New_York", "2026-11-07T02:00:00+00:00")])
+def test_spending_uses_both_boundaries_of_the_local_day(conn_factory, monkeypatch, zone, stamp):
+    from app.llm import spent_today
+    monkeypatch.setenv("TEACHER_TZ", zone)
+    with conn_factory() as conn:
+        conn.execute("INSERT INTO llm_usage (provider, model, cost_estimate, created_at) VALUES ('gateway', 'chat', 0.9, ?)", (stamp,))
+        conn.commit()
+        assert spent_today(conn, "2026-11-06") == pytest.approx(0.9)
+        assert spent_today(conn, "2026-11-05") == 0
+        assert spent_today(conn, "2026-11-07") == 0

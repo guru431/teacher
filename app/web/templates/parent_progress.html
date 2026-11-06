@@ -49,7 +49,8 @@
      стояла на странице одного ребёнка как будто про него. #}
   <p class="muted">
     По всей семье: вызовов модели {{ usage['calls'] }}, токенов {{ usage['tokens'] }},
-    израсходовано ${{ '%.4f'|format(usage['cost']) }}.
+    подтверждённый расход ${{ '%.4f'|format(usage['cost']) }}.
+    {% if usage_unknown %}У {{ usage_unknown }} вызовов расход неизвестен; они не включены в сумму. После такого сбоя дневной бюджет закрывается до следующих местных суток.{% endif %}
   </p>
 </section>
 
@@ -72,6 +73,7 @@
           <td>
             {% if row['level'] == 'known' %}<span class="badge-ok">понято</span>
             {% elif row['level'] == 'shaky' %}<span class="badge-soft">шатко</span>
+            {% elif row['day_total'] %}<span class="badge-soft">пока нужна помощь</span>
             {% else %}<span class="badge-soft">не начато</span>{% endif %}
           </td>
           <td>{{ row['due_date'] or '—' }}</td>

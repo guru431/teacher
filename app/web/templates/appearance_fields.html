@@ -1,0 +1,6 @@
+<label class="field"><span class="field-label">Тема</span>
+  <select name="theme">{% for value, title in [('light', 'Светлая'), ('dark', 'Тёмная'), ('system', 'Как на устройстве')] %}<option value="{{ value }}"{% if appearance['theme'] == value %} selected{% endif %}>{{ title }}</option>{% endfor %}</select>
+</label>
+<label class="field"><span class="field-label">Плотность</span>
+  <select name="density">{% for value, title in [('comfortable', 'Просторная'), ('compact', 'Компактная')] %}<option value="{{ value }}"{% if appearance['density'] == value %} selected{% endif %}>{{ title }}</option>{% endfor %}</select>
+</label>

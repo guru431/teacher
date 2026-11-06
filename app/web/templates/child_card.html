@@ -1,6 +1,7 @@
 {% extends "base.html" %}
 {% block title %}{{ child['name'] }} · Карточка{% endblock %}
 {% block content %}
+{% if upcoming_tests %}<section class="section-block"><h2>Ближайшие контрольные</h2><ul class="books-list">{% for mark in upcoming_tests %}<li><a href="{{ base }}/child/{{ child['id'] }}/prepare/{{ mark['id'] }}">{{ mark['text'] or 'Контрольная' }} · {{ mark['effective_date'] }} · подготовиться</a></li>{% endfor %}</ul></section>{% endif %}
 {# Одна книга в списке предмета. Текущее место отмечают и у учебника, и у
    тетради: из главы учебника помощник берёт правило, из места в тетради —
    где ребёнок сейчас упражняется. Тема недели при этом остаётся за
@@ -107,7 +108,7 @@
   {# Контрольная — это подготовка, а не вещь в рюкзак: отдельной строкой. #}
   {% if plan['tests'] %}
   <p class="card-note"><strong>Готовиться:</strong>
-    {% for mark in plan['tests'] %}{{ mark['text'] or mark_title(mark['kind']) }}{% if not loop.last %}, {% endif %}{% endfor %}
+    {% for mark in plan['tests'] %}<a href="{{ base }}/child/{{ child['id'] }}/prepare/{{ mark['id'] }}">{{ mark['text'] or mark_title(mark['kind']) }} — подготовиться</a>{% if not loop.last %}, {% endif %}{% endfor %}
   </p>
   {% endif %}
 </section>

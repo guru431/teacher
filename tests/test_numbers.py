@@ -167,8 +167,8 @@ def test_a_hyphen_right_after_a_digit_is_not_a_sign():
     эталон «15» в реплике «20-15» он не узнавал.
     """
     assert share_a_number("Посчитай 20-15", "15") is True
-    assert same_answer("3-5", "3 и 5") is True
-    assert same_answer("1-1/2", "1 и 1/2") is True
+    assert same_answer("3-5", "3 и 5") is None
+    assert same_answer("1-1/2", "1 и 1/2") is None
     # Настоящий минус остаётся минусом.
     assert same_answer("x=-5", "5") is False
     assert same_answer("-5", "-5") is True
@@ -212,4 +212,44 @@ def test_worded_minus_does_not_jump_over_punctuation(text):
     Цифровая ветка так и читала (`_MINUS_BEFORE` пускает между словом и
     числом только пробелы), а словесная переносила знак через точку и тире.
     """
-    assert same_answer(text, "5") is True
+    assert share_a_number(text, "5") is True
+    assert same_answer(text, "5") is None
+
+
+@pytest.mark.parametrize(("given", "expected"), [
+    ("2^3", "3^2"), ("2 < 3", "2 > 3"), ("не 15", "15"),
+    ("двести один", "1"), ("миллион пять", "5"), ("двести один один", "202"),
+])
+def test_partial_or_unsupported_answer_cannot_be_accepted(given, expected):
+    assert same_answer(given, expected) is not True
+
+
+@pytest.mark.parametrize(("given", "expected"), [
+    ("двести один", "201"), ("две тысячи триста сорок пять", "2345"),
+    ("минус девятьсот", "-900"), ("тысяча", "1000"),
+    ("девятьсот девяносто девять тысяч девятьсот девяносто девять", "999999"),
+])
+def test_school_cardinals_are_shared_by_check_and_guard(given, expected):
+    assert same_answer(given, expected) is True
+    assert share_a_number("Ответ: " + given, expected) is True
+
+
+def test_guard_blocks_a_complete_answer_in_hundreds():
+    from app.tutor.guard import leaks_answer
+    assert leaks_answer("Ответ: двести", "200", stage=2) is True
+
+
+def test_ambiguous_long_numeric_list_is_not_partially_parsed():
+    assert same_answer("1," * 80 + "?", "1") is None
+
+
+def test_worded_percentages_keep_the_same_value_for_check_and_guard():
+    assert same_answer("двести процентов", "2") is True
+    assert same_answer("пять %", "0,05") is True
+    assert share_a_number("Ответ: двести процентов", "2") is True
+
+
+def test_worded_numbers_keep_variable_names_including_negative_values():
+    assert same_answer("x=три, y=два", "x=два, y=три") is False
+    assert same_answer("x=минус три, y=минус два", "x=минус два, y=минус три") is False
+    assert same_answer("x=две трети", "x=2/3") is True

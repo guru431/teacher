@@ -64,21 +64,27 @@ def update_textbook(
     ISBN — тем более: он единственный различает вёрстки одного и того же
     учебника, у которых расходится нумерация задач.
     """
-    updated = conn.execute(
-        "UPDATE textbook SET title = ?, authors = ?, edition = ?, year = ?, isbn = ?"
-        " WHERE id = ?",
-        (
-            clean_text(title, field="Название", max_length=TITLE_MAX),
-            clean_optional_text(authors, field="Авторы", max_length=AUTHORS_MAX),
-            clean_optional_text(edition, field="Редакция", max_length=EDITION_MAX),
-            clean_publish_year(year),
-            clean_isbn(isbn),
-            textbook_id,
-        ),
+    fields = (
+        clean_text(title, field="Название", max_length=TITLE_MAX),
+        clean_optional_text(authors, field="Авторы", max_length=AUTHORS_MAX),
+        clean_optional_text(edition, field="Редакция", max_length=EDITION_MAX),
+        clean_publish_year(year), clean_isbn(isbn),
     )
-    conn.commit()
-    if updated.rowcount != 1:
-        raise NotFound("Такого учебника нет.")
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        previous = conn.execute("SELECT title, authors, edition, year, isbn FROM textbook WHERE id = ?", (textbook_id,)).fetchone()
+        if previous is None:
+            raise NotFound("Такого учебника нет.")
+        conn.execute(
+            "UPDATE textbook SET title = ?, authors = ?, edition = ?, year = ?, isbn = ? WHERE id = ?",
+            (*fields, textbook_id),
+        )
+        if tuple(previous) != fields:
+            conn.execute(
+                "UPDATE textbook SET outline_needs_review = 1 WHERE id = ?"
+                " AND EXISTS (SELECT 1 FROM chapter WHERE textbook_id = ?)",
+                (textbook_id, textbook_id),
+            )
 
 
 # Насколько лист файла может отстоять от печатной страницы. Обложка, титул,
@@ -104,6 +110,11 @@ def identity_of(book: sqlite3.Row) -> str:
         (book[field] or "").strip()
         for field in ("title", "authors", "edition", "isbn", "file_path")
     )
+
+
+def outline_identity_of(book: sqlite3.Row) -> str:
+    """Подтверждение оглавления относится к показанным файлу и описанию книги."""
+    return f"{book['year'] or ''} | {identity_of(book)}"
 
 
 def confirm_companion(
@@ -311,7 +322,8 @@ def get_current_chapter(
     conn: sqlite3.Connection, textbook_id: int
 ) -> sqlite3.Row | None:
     return conn.execute(
-        "SELECT * FROM chapter WHERE textbook_id = ? AND is_current = 1", (textbook_id,)
+        "SELECT ch.* FROM chapter ch JOIN textbook b ON b.id = ch.textbook_id"
+        " WHERE ch.textbook_id = ? AND ch.is_current = 1 AND b.outline_needs_review = 0", (textbook_id,)
     ).fetchone()
 
 
@@ -438,7 +450,7 @@ def attach_file(
             " parse_error = NULL, page_count = ?, pages_read = 0 WHERE id = ?",
             (str(target), pages, textbook_id),
         )
-        _forget_derived_text(conn, textbook_id)
+        _forget_derived_text(conn, textbook_id, needs_review=bool(book["file_path"]))
     # Прежний файл стирается только тогда, когда на него не осталось ссылок:
     # книга, продолженная в следующем году, — это вторая запись с ТЕМ ЖЕ путём,
     # и безусловное удаление оставляло её со ссылкой на несуществующий PDF.
@@ -457,7 +469,7 @@ def attach_file(
     return target
 
 
-def _forget_derived_text(conn: sqlite3.Connection, textbook_id: int) -> None:
+def _forget_derived_text(conn: sqlite3.Connection, textbook_id: int, *, needs_review: bool = True) -> None:
     """Снять с книги всё, что вычислено из прежнего файла.
 
     Текст главы, границы страниц и сами страницы принадлежат конкретному
@@ -472,8 +484,8 @@ def _forget_derived_text(conn: sqlite3.Connection, textbook_id: int) -> None:
     разбор дополнит её текстом, если такая глава есть и в новом издании
     (`_store_pieces` сверяет по паре «номер и название»).
 
-    Введённое руками оглавление не трогается вовсе: номера и названия, которые
-    набрал человек, верны для любого издания — заново вводить их незачем.
+    Ручные главы сохраняются ради истории. Их применимость к новой редакции
+    родитель подтверждает после сверки номеров, названий и текущей отметки.
     """
     conn.execute("DELETE FROM book_page WHERE textbook_id = ?", (textbook_id,))
     conn.execute(
@@ -490,6 +502,12 @@ def _forget_derived_text(conn: sqlite3.Connection, textbook_id: int) -> None:
         " WHERE textbook_id = ?",
         (textbook_id,),
     )
+    if needs_review:
+        conn.execute(
+            "UPDATE textbook SET outline_needs_review = 1 WHERE id = ?"
+            " AND EXISTS (SELECT 1 FROM chapter WHERE textbook_id = ?)",
+            (textbook_id, textbook_id),
+        )
 
 
 def parse_file(

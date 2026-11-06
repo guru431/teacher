@@ -27,7 +27,7 @@ from app.deletion import (
     last_parent_account,
     pending_erasures,
 )
-from app.errors import Invalid, NotFound
+from app.errors import Conflict, Invalid, NotFound
 from app.features import note, states
 from app.health import BACKUP_MAX_AGE_HOURS, backup_state, readiness_problems
 from app.profile.store import (
@@ -72,6 +72,7 @@ from app.textbooks.store import (
     clear_current_chapter,
     continue_book,
     import_outline,
+    outline_identity_of,
     list_chapters,
     list_textbooks,
     offset_needs_recheck,
@@ -293,6 +294,7 @@ def pupil_setup(
             # Действующий год и все, между которыми его можно переключить.
             # Форма показывается только там, где выбирать есть из чего.
             "current_year": current_year,
+            "outline_identity_of": outline_identity_of,
             # Причина неудавшегося разбора называется словами, а не кодом.
             "parse_errors": PARSE_ERRORS,
             "years": subject_years(conn, child_id),
@@ -637,6 +639,8 @@ def change_child_view(
     text_scale: str = Form("normal"),
     high_contrast: bool = Form(False),
     reduce_motion: bool = Form(False),
+    theme: str = Form("light"),
+    density: str = Form("comfortable"),
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
     set_child_view(
@@ -646,8 +650,35 @@ def change_child_view(
         text_scale=text_scale,
         high_contrast=high_contrast,
         reduce_motion=reduce_motion,
+        theme=theme,
+        density=density,
     )
     return _back_to_pupil(child_id)
+
+
+@router.post("/appearance")
+def change_parent_appearance(
+    theme: str = Form("light"), density: str = Form("comfortable"),
+    account: dict = Depends(require_parent), conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    from app.profile.store import validate_appearance
+    validate_appearance(theme, density)
+    with conn:
+        conn.execute("UPDATE account SET theme = ?, density = ? WHERE id = ?", (theme, density, account["id"]))
+    return RedirectResponse(f"{get_settings().base_path}/", status_code=303)
+
+
+@router.post("/textbooks/{textbook_id}/confirm-outline")
+def confirm_book_outline(textbook_id: int, stamp: str = Form(...), conn: sqlite3.Connection = Depends(get_conn)) -> RedirectResponse:
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        book = conn.execute("SELECT b.*, s.child_id FROM textbook b JOIN subject s ON s.id = b.subject_id WHERE b.id = ?", (textbook_id,)).fetchone()
+        if book is None:
+            raise NotFound("Такой книги нет.")
+        if stamp != outline_identity_of(book):
+            raise Conflict("Книга изменилась после открытия страницы. Сверьте новое оглавление ещё раз.")
+        conn.execute("UPDATE textbook SET outline_needs_review = 0 WHERE id = ?", (textbook_id,))
+    return _back_to_pupil(book["child_id"])
 
 
 @router.get("/school-year")
@@ -733,7 +764,7 @@ def progress_screen(
             # и блок «Где буксует» открывался выученными темами.
             "shaky": list(
                 conn.execute(
-                    "SELECT m.level, m.streak, m.due_date, t.name AS topic_name,"
+                    "SELECT m.level, m.streak, m.due_date, m.day_total, t.name AS topic_name,"
                     " s.name AS subject_name"
                     " FROM mastery m JOIN topic t ON t.id = m.topic_id"
                     " JOIN subject s ON s.id = t.subject_id"
@@ -745,6 +776,7 @@ def progress_screen(
                 "SELECT COUNT(*) AS calls, COALESCE(SUM(tokens_in + tokens_out), 0) AS tokens,"
                 " COALESCE(SUM(cost_estimate), 0) AS cost FROM llm_usage"
             ).fetchone(),
+            "usage_unknown": conn.execute("SELECT COUNT(*) FROM llm_unaccounted").fetchone()[0],
             "authenticated": True,
             "is_parent": True,
             "active_page": "parent",

@@ -33,7 +33,7 @@
   <ul class="session-list">
     {% for item in homework %}
     <li>
-      <div class="session-link{% if item['status'] != 'open' %} is-done{% endif %}">
+      <div class="session-link homework-row{% if item['status'] != 'open' %} is-done{% endif %}">
         <span class="session-text">
           <strong>{{ item['subject_name'] }} · до {{ item['due_date'] }}</strong>
           <small>{{ item['text'] }}</small>
@@ -142,7 +142,7 @@
     <li>
       <a class="session-link" href="{{ base }}/quiz/{{ quiz['id'] }}">
         <span class="session-text">{{ quiz['subject_name'] or 'Тест' }} · {{ quiz['created_at'][:10] }}</span>
-        <span class="session-meta"><small>{{ quiz['right_ones'] }} из {{ quiz['total'] }}</small></span>
+        <span class="session-meta"><small>{% if not quiz['answered'] %}Ещё не отвечал{% elif quiz['answered'] < quiz['total'] %}Отвечено {{ quiz['answered'] }} из {{ quiz['total'] }}{% else %}{{ quiz['right_ones'] }} из {{ quiz['total'] }}{% endif %}</small></span>
       </a>
     </li>
     {% endfor %}

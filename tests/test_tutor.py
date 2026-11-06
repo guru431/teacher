@@ -25,6 +25,107 @@ NOW = datetime(2026, 9, 6, 18, 0, tzinfo=UTC)
 TODAY = date(2026, 9, 6)
 
 
+def test_late_hint_cannot_rewind_a_closed_session(lesson, conn_factory, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from app.tutor.store import session_of
+    entered, release = Event(), Event()
+
+    def delayed(conn, role, messages, **kwargs):
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(2)
+            return Reply("Старая подсказка", "m", 1, 1, 0)
+        return Reply("Новая подсказка", "m", 1, 1, 0)
+
+    monkeypatch.setattr("app.tutor.store.ask", delayed)
+    def first():
+        with conn_factory() as conn:
+            return hint(conn, lesson["session"], 1, NOW)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        late = executor.submit(first)
+        try:
+            assert entered.wait(2)
+            hint(lesson["conn"], lesson["session"], 1, NOW, advance=True)
+            assert check_answer(lesson["conn"], lesson["session"], 1, "15", NOW) is True
+        finally:
+            release.set()
+        assert late.result().verdict == "stale"
+    row = session_of(lesson["conn"], lesson["session"], 1)
+    assert (row["stage"], row["outcome"]) == (2, "solved")
+    assert "Старая подсказка" not in [row["content"] for row in history(lesson["conn"], lesson["session"])]
+
+
+def test_missing_reference_recovers_in_the_existing_session(lesson, monkeypatch, conn_factory):
+    from app.web.routes_tutor import _begin
+    conn = lesson["conn"]
+    conn.execute("UPDATE task SET answer = NULL WHERE id = ?", (lesson["task"],))
+    conn.commit()
+    calls = []
+    def flaky(conn, role, messages, **kwargs):
+        calls.append(role)
+        if role == "solver" and calls.count("solver") == 1:
+            raise LLMUnavailable("временно недоступен")
+        if role == "solver":
+            with conn_factory() as other:
+                assert solve(other, lesson["task"], NOW) is None
+            return Reply("15", "m", 1, 1, 0)
+        return Reply("Назови первый шаг", "m", 1, 1, 0)
+    monkeypatch.setattr("app.tutor.store.ask", flaky)
+    _begin(conn, 1, lesson["task"], NOW)
+    assert len(history(conn, lesson["session"])) == 1
+    _begin(conn, 1, lesson["task"], NOW)
+    assert check_answer(conn, lesson["session"], 1, "15", NOW) is True
+    assert calls.count("solver") == 2
+    assert conn.execute("SELECT COUNT(*) FROM session WHERE task_id = ?", (lesson["task"],)).fetchone()[0] == 1
+
+
+def test_unknown_reference_is_not_retried_and_failures_are_bounded(lesson, monkeypatch):
+    conn = lesson["conn"]
+    conn.execute("UPDATE task SET answer = NULL WHERE id = ?", (lesson["task"],))
+    conn.commit()
+    calls = []
+    def unknown(*a, **k):
+        calls.append(1)
+        return Reply("неизвестно", "m", 0, 0, 0)
+    monkeypatch.setattr("app.tutor.store.ask", unknown)
+    assert solve(conn, lesson["task"], NOW) is None
+    assert solve(conn, lesson["task"], NOW) is None
+    assert len(calls) == 1
+    conn.execute("UPDATE task SET solve_state = 'pending', solve_attempts = 0 WHERE id = ?", (lesson["task"],))
+    conn.commit()
+    def offline(*a, **k):
+        calls.append(1)
+        raise LLMUnavailable("offline")
+    monkeypatch.setattr("app.tutor.store.ask", offline)
+    for _ in range(5):
+        assert solve(conn, lesson["task"], NOW) is None
+    assert len(calls) == 4
+    assert solve(conn, lesson["task"], NOW + timedelta(minutes=6)) is None
+    assert len(calls) == 5
+    assert conn.execute("SELECT solve_attempts FROM task WHERE id = ?", (lesson["task"],)).fetchone()[0] == 1
+
+
+@pytest.mark.parametrize(("given", "expected"), [("2^3", "3^2"), ("2 < 3", "2 > 3"), ("не 15", "15"), ("двести один", "1")])
+def test_bad_numeric_answers_do_not_improve_any_consumer(lesson, given, expected):
+    from app.tutor.homework import answer_quiz_item
+    conn = lesson["conn"]
+    conn.execute("UPDATE task SET answer = ? WHERE id = ?", (expected, lesson["task"]))
+    item = conn.execute("INSERT INTO practice_item (task_id, statement, answer, difficulty, created_at) VALUES (?, 'Задача', ?, 1, ?)", (lesson["task"], expected, NOW.isoformat())).lastrowid
+    quiz = conn.execute("INSERT INTO quiz (child_id, created_at) VALUES (1, ?)", (NOW.isoformat(),)).lastrowid
+    question = conn.execute("INSERT INTO quiz_item (quiz_id, statement, answer) VALUES (?, 'Задача', ?)", (quiz, expected)).lastrowid
+    conn.commit()
+    assert check_answer(conn, lesson["session"], 1, given, NOW) is not True
+    for checking, record_id in [(answer_practice, item), (answer_quiz_item, question)]:
+        try:
+            assert checking(conn, record_id, 1, given, TODAY) is not True
+        except Invalid:
+            pass
+    assert conn.execute("SELECT outcome FROM session WHERE id = ?", (lesson["session"],)).fetchone()[0] is None
+    assert conn.execute("SELECT COUNT(*) FROM mastery").fetchone()[0] == 0
+
+
 @pytest.fixture
 def spy(monkeypatch):
     """Подменяет модель: быстрый набор не ходит в сеть.

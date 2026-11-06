@@ -1,14 +1,14 @@
 """Разбор задачи — то, ради чего сервис затевался.
 
 Ребёнок приносит задачу, помощник ведёт его лестницей подсказок и ни на одной
-ступени не называет ответ. Экран без единой строки JavaScript: каждая кнопка —
-обычная форма, ответ — 303 на тот же разбор. Поток ответа по мере генерации
-(SSE) сюда не завозится намеренно: подсказка короткая, а ради неё пришлось бы
-заводить скрипты на странице, которых нет во всём проекте.
+ступени не называет ответ. Каждое действие — обычная форма с 303 на тот же
+разбор; JavaScript добавляет режим занятия и черновик. Подсказка возвращается
+целиком, без потока ответа по мере генерации (SSE).
 """
 
 import sqlite3
 from dataclasses import dataclass
+from datetime import date, datetime
 from pathlib import Path
 from time import monotonic
 
@@ -23,6 +23,7 @@ from app.errors import Invalid
 from app.features import note
 from app.profile.store import list_subjects, view_classes
 from app.tutor import dialog
+from app.tutor import preparation as prep
 from app.tutor.homework import (
     add_homework,
     answer_quiz_item,
@@ -490,11 +491,13 @@ def _begin(
     session_id = start_session(conn, child_id, task_id, moment)
     if claim_new_session(conn, session_id, moment):
         try:
-            solve(conn, task_id)
+            solve(conn, task_id, moment)
             hint(conn, session_id, child_id, moment)
         except Exception:
             release_new_session(conn, session_id)
             raise
+    else:
+        solve(conn, task_id, moment)
     return _back_to_session(session_id)
 
 
@@ -699,6 +702,57 @@ def _read_upload(
     return _Piece(kind, name, text, saved), len(data)
 
 
+@router.post("/session/{session_id}/reference")
+def retry_reference(session_id: int, account: dict = Depends(current_account),
+                    conn: sqlite3.Connection = Depends(get_conn)) -> RedirectResponse:
+    child_id = _session_owner(conn, session_id, account)
+    session = session_of(conn, session_id, child_id)
+    if session["ended_at"]:
+        raise Invalid("Этот разбор уже закончен.")
+    solve(conn, session["task_id"], now())
+    return _back_to_session(session_id)
+
+
+@router.get("/child/{child_id}/prepare/{mark_id}")
+def preparation_screen(request: Request, child_id: int, mark_id: int,
+                       account: dict = Depends(current_account), conn: sqlite3.Connection = Depends(get_conn)):
+    child = _child_or_404(conn, account, child_id)
+    mark = prep.test_mark(conn, child_id, mark_id)
+    plan, chapters = prep.preparation(conn, child_id, mark_id)
+    choices = list(conn.execute(
+        "SELECT ch.id, ch.title, b.title AS book_title, b.subject_id, s.name AS subject_name"
+        " FROM chapter ch JOIN textbook b ON b.id = ch.textbook_id JOIN subject s ON s.id = b.subject_id"
+        " WHERE s.child_id = ? AND b.kind = 'textbook' AND b.outline_needs_review = 0 ORDER BY s.name, b.id, ch.id",
+        (child_id,),
+    ))
+    return templates.TemplateResponse(request, "preparation.html", {
+        "child": child, "mark": mark, "plan": plan, "chapters": chapters,
+        "choices": choices, "selected": [row["id"] for row in chapters],
+        "subjects": list_subjects(conn, child_id, all_years=True),
+        "days_left": (date.fromisoformat(mark["effective_date"]) - local_today()).days,
+        "authenticated": True, "is_parent": account["role"] == "parent",
+        "view_classes": view_classes(child), "active_page": "homework", **template_globals(),
+    })
+
+
+@router.post("/child/{child_id}/prepare/{mark_id}")
+def configure_preparation(child_id: int, mark_id: int, subject_id: int = Form(...),
+                          chapter_ids: list[int] = Form([]), account: dict = Depends(current_account),
+                          conn: sqlite3.Connection = Depends(get_conn)) -> RedirectResponse:
+    _child_or_404(conn, account, child_id)
+    prep.save_preparation(conn, child_id, mark_id, subject_id, chapter_ids, now())
+    return RedirectResponse(f"{get_settings().base_path}/child/{child_id}/prepare/{mark_id}", status_code=303)
+
+
+@router.post("/child/{child_id}/prepare/{mark_id}/review/{chapter_id}")
+def mark_prepared(child_id: int, mark_id: int, chapter_id: int, account: dict = Depends(current_account),
+                  conn: sqlite3.Connection = Depends(get_conn)) -> RedirectResponse:
+    _child_or_404(conn, account, child_id)
+    _not_for_the_parent(account)
+    prep.review_chapter(conn, child_id, mark_id, chapter_id, now())
+    return RedirectResponse(f"{get_settings().base_path}/child/{child_id}/prepare/{mark_id}", status_code=303)
+
+
 @router.get("/session/{session_id}")
 def session_screen(
     request: Request,
@@ -734,6 +788,7 @@ def session_screen(
                 )
             ),
             "practice_attempts_max": PRACTICE_ATTEMPTS_MAX,
+            "reference_retry_ready": not session["solve_retry_after"] or datetime.fromisoformat(session["solve_retry_after"]) <= now(),
             "view_classes": view_classes(child),
             "authenticated": True,
             "is_parent": account["role"] == "parent",

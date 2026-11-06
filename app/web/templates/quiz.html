@@ -1,6 +1,7 @@
 {% extends "base.html" %}
 {% block title %}Тест{% endblock %}
 {% block content %}
+{% if is_parent %}<p class="warn-inline"><strong>Просмотр ученика.</strong> Ответы и результаты доступны для просмотра; отвечает ребёнок под своим входом.</p>{% endif %}
 {# Шапка теста сообщала «Правильных ответов: 0 из 5» ещё до первого ответа,
    не отличая неотвеченное от ошибочного: ноль в неначатом тесте — не
    результат. Предмет и глава здесь же: без них тест не объясняет, что он
@@ -55,6 +56,7 @@
     <li class="practice-item{% if item['correct'] == 1 %} is-right{% elif item['correct'] == 0 %} is-wrong{% endif %}">
       <p>{{ item['statement'] }}</p>
       {% if item['correct'] is none %}
+      {% if is_parent %}<span class="muted">Ещё не отвечал</span>{% else %}
       <form class="compact-form" method="post" action="{{ base }}/quiz/item/{{ item['id'] }}">
         <input type="hidden" name="quiz_id" value="{{ quiz['id'] }}">
         <label class="field field-small">
@@ -63,6 +65,7 @@
         </label>
         <button class="button button-soft button-tiny" type="submit">Ответить</button>
       </form>
+      {% endif %}
       {% elif item['correct'] == 1 %}
       <span class="badge-ok">верно: {{ item['given'] }}</span>
       {% else %}

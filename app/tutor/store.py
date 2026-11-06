@@ -11,7 +11,7 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
-from app.clock import local_date
+from app.clock import local_date, now
 from app.errors import Invalid, NotFound
 from app.llm import LLMUnavailable, ask
 from app.tutor import dialog, excerpt, guard, numbers
@@ -186,7 +186,7 @@ def chapter_for_context(
         ).fetchone()
         if kind is not None and kind["kind"] == "textbook":
             return int(chosen["id"])
-    if book is not None and book["kind"] == "textbook":
+    if book is not None and book["kind"] == "textbook" and not book["outline_needs_review"]:
         own = conn.execute(
             "SELECT id FROM chapter WHERE textbook_id = ? AND is_current = 1",
             (book["id"],),
@@ -199,6 +199,7 @@ def chapter_for_context(
         conn.execute(
             "SELECT ch.id FROM chapter ch JOIN textbook b ON b.id = ch.textbook_id"
             " WHERE ch.is_current = 1 AND b.subject_id = ? AND b.kind = 'textbook'"
+            " AND b.outline_needs_review = 0"
             " ORDER BY ch.id",
             (subject_id,),
         )
@@ -280,16 +281,20 @@ def solve_statement(conn: sqlite3.Connection, statement: str) -> str | None:
     которого своей строки в `task` нет вовсе.
     """
     try:
-        reply = ask(
-            conn,
-            "solver",
-            [{"role": "user", "content": SOLVE + statement}],
-            temperature=0.0,
-            max_tokens=120,
-        )
+        return _solve_statement(conn, statement)
     except LLMUnavailable:
         log.info("solver: эталон не получен, разбор идёт без сверки")
         return None
+
+
+def _solve_statement(conn: sqlite3.Connection, statement: str) -> str | None:
+    reply = ask(
+        conn,
+        "solver",
+        [{"role": "user", "content": SOLVE + statement}],
+        temperature=0.0,
+        max_tokens=120,
+    )
 
     answer = " ".join(reply.text.split())[:ANSWER_MAX]
     if not answer or answer.casefold().rstrip(".!") in _NOT_SOLVED:
@@ -297,13 +302,13 @@ def solve_statement(conn: sqlite3.Connection, statement: str) -> str | None:
     return answer
 
 
-def solve(conn: sqlite3.Connection, task_id: int) -> str | None:
+def solve(conn: sqlite3.Connection, task_id: int, moment: datetime | None = None) -> str | None:
     """Убедиться, что у задачи есть эталон. Возвращает его или None.
 
     Отдельный вызов отдельной ролью, а не часть диалога: эталон нужен, чтобы
     сверять ответ ребёнка и чтобы стражу было с чем сравнивать реплику, — и он
-    не попадает в контекст разбора вовсе. Того, чего в контексте нет, оттуда и
-    не утечёт; это по-прежнему главная защита, а страж — второй замок.
+    не попадает в контекст разбора вовсе. Это главная мера, а страж дополнительно
+    блокирует совпадение с эталоном, если модель сама вычислит результат.
 
     Происхождение эталона — часть контракта, и solver тут не единственный
     источник. У вопроса теста верный ответ известен заранее
@@ -324,7 +329,23 @@ def solve(conn: sqlite3.Connection, task_id: int) -> str | None:
     if task["answer"]:
         return task["answer"]
 
-    answer = solve_statement(conn, task["text"])
+    moment = moment or now()
+    with conn:
+        claimed = conn.execute(
+            "UPDATE task SET solve_attempts = CASE WHEN solve_retry_after <= ?"
+            " THEN 1 ELSE solve_attempts + 1 END, solve_at = ?, solve_retry_after = NULL"
+            " WHERE id = ? AND (answer IS NULL OR answer = '')"
+            " AND solve_state <> 'unknown' AND (solve_attempts < 3 OR solve_retry_after <= ?)"
+            " AND (solve_at IS NULL OR solve_at < ?)",
+            (moment.isoformat(), moment.isoformat(), task_id, moment.isoformat(), (moment - timedelta(minutes=2)).isoformat()),
+        )
+    if claimed.rowcount != 1:
+        return None
+    try:
+        answer = _solve_statement(conn, task["text"])
+        state = "done" if answer else "unknown"
+    except LLMUnavailable:
+        answer, state = None, "unavailable"
     # Веб-вызовы защищены `claim_new_session`, но запоздавший solver тоже не
     # должен подменять уже сохранённый эталон. Модель вызывается ДО транзакции.
     with conn:
@@ -333,6 +354,12 @@ def solve(conn: sqlite3.Connection, task_id: int) -> str | None:
                 "UPDATE task SET answer = ? WHERE id = ? AND (answer IS NULL OR answer = '')",
                 (answer, task_id),
             )
+        conn.execute(
+            "UPDATE task SET solve_state = ?, solve_at = NULL, solve_retry_after ="
+            " CASE WHEN ? = 'unavailable' AND solve_attempts >= 3 THEN ? ELSE NULL END"
+            " WHERE id = ? AND solve_at = ?",
+            (state, state, (moment + timedelta(minutes=5)).isoformat(), task_id, moment.isoformat()),
+        )
         saved = conn.execute("SELECT answer FROM task WHERE id = ?", (task_id,)).fetchone()
     return saved["answer"] if saved else None
 
@@ -481,7 +508,7 @@ def count_drafts(conn: sqlite3.Connection, child_id: int) -> int:
 def session_of(conn: sqlite3.Connection, session_id: int, child_id: int) -> sqlite3.Row:
     row = conn.execute(
         "SELECT s.*, t.text AS task_text, t.answer AS task_answer, t.chapter_id,"
-        " t.subject_id, t.book_id, t.place, b.title AS book_title, c.grade AS grade"
+        " t.subject_id, t.book_id, t.place, t.solve_state, t.solve_attempts, t.solve_retry_after, b.title AS book_title, c.grade AS grade"
         " FROM session s JOIN task t ON t.id = s.task_id"
         " LEFT JOIN textbook b ON b.id = t.book_id"
         " JOIN child c ON c.id = s.child_id"
@@ -512,13 +539,15 @@ def _remember(
     stage: int | None = None,
     model: str | None = None,
     tokens: int = 0,
+    commit: bool = True,
 ) -> None:
     conn.execute(
         "INSERT INTO message (session_id, role, content, guard_verdict, stage, model,"
         " tokens, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         (session_id, role, content, verdict, stage, model, tokens, moment.isoformat()),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
 def hint(
@@ -535,24 +564,24 @@ def hint(
     `advance` — нажата «ещё подсказка»: ступень двигается явно, а не по
     догадке модели о том, что ребёнок понял.
     """
-    session = session_of(conn, session_id, child_id)
-    if session["ended_at"]:
-        raise Invalid("Этот разбор уже закончен.")
-
-    stage = dialog.next_stage(session["stage"]) if advance else session["stage"]
-    # История читается ДО записи новой реплики. Иначе текущее сообщение ребёнка
-    # уходило в запрос дважды: один раз из истории, второй — параметром
-    # `child_note`, который `dialog.build` добавляет отдельно. Лишняя копия и
-    # раздувала контекст, и удваивала вес последнего сообщения.
-    past = [(row["role"], row["content"]) for row in history(conn, session_id)]
     if child_note:
         child_note = clean_multiline_text(
             child_note, field="Сообщение", max_length=NOTE_TO_HELPER_MAX
         )
-        # Ступень реплики — та, на которой ребёнок её написал, а не та, куда
-        # разбор только собирается: модель может промолчать, и тогда ступень
-        # останется прежней, а реплика числилась бы там, где разбор не был.
-        _remember(conn, session_id, "child", child_note, moment, stage=session["stage"])
+    # Состояние, история и новая реплика образуют один снимок. Транзакция
+    # заканчивается до обращения к модели; после него снимок проверяется снова.
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        session = session_of(conn, session_id, child_id)
+        if session["ended_at"]:
+            raise Invalid("Этот разбор уже закончен.")
+        stage = dialog.next_stage(session["stage"]) if advance else session["stage"]
+        past = [(row["role"], row["content"]) for row in history(conn, session_id)]
+        if child_note:
+            _remember(conn, session_id, "child", child_note, moment, stage=session["stage"], commit=False)
+        revision = conn.execute(
+            "SELECT COALESCE(MAX(id), 0) FROM message WHERE session_id = ?", (session_id,)
+        ).fetchone()[0]
 
     chapter_text = None
     if session["chapter_id"]:
@@ -600,29 +629,29 @@ def hint(
         # которую он нажал, не показывалась никогда. Лестницу проматывал сбой
         # сети, а не понимание.
         stage = session["stage"]
-        _remember(
-            conn, session_id, "helper", str(error), moment, verdict="error", stage=stage
-        )
-        return Turn(text=str(error), stage=stage, verdict="error")
+        shown, verdict, reply = str(error), "error", None
+    else:
+        shown, verdict = guard.screen(reply.text, session["task_answer"], stage=stage)
 
     # Эталон в контекст не попадал; здесь — второй замок на случай, если модель
     # угадала ответ сама. Ступень передаётся потому, что на ней держится одно
     # исключение: полный разбор примера на других числах разрешён только там,
     # где его заказывает лестница.
-    shown, verdict = guard.screen(reply.text, session["task_answer"], stage=stage)
-    _remember(
-        conn,
-        session_id,
-        "helper",
-        shown,
-        moment,
-        verdict=verdict,
-        stage=stage,
-        model=reply.model,
-        tokens=reply.tokens_in + reply.tokens_out,
-    )
-    conn.execute("UPDATE session SET stage = ? WHERE id = ?", (stage, session_id))
-    conn.commit()
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        saved = conn.execute(
+            "UPDATE session SET stage = ? WHERE id = ? AND ended_at IS NULL AND stage = ?"
+            " AND NOT EXISTS (SELECT 1 FROM message WHERE session_id = ? AND id > ?)",
+            (stage, session_id, session["stage"], session_id, revision),
+        )
+        if saved.rowcount != 1:
+            current = session_of(conn, session_id, child_id)
+            return Turn(text="Разбор уже изменился. Открой последнюю реплику.", stage=current["stage"], verdict="stale")
+        _remember(
+            conn, session_id, "helper", shown, moment, verdict=verdict, stage=stage,
+            model=reply.model if reply else None,
+            tokens=reply.tokens_in + reply.tokens_out if reply else 0, commit=False,
+        )
     return Turn(text=shown, stage=stage, verdict=verdict)
 
 
