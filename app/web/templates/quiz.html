@@ -34,10 +34,14 @@
       <span class="session-text">{{ item['statement'] }}</span>
       {# Разбор ошибочного вопроса не переписывает результат теста: он уже
          зафиксирован, и повторный ответ на него ничего не меняет. #}
+      {% if is_parent %}
+      <span class="muted">Режим просмотра: разобрать вопрос может ребёнок под своим входом.</span>
+      {% else %}
       <form class="inline-form" method="post" action="{{ base }}/quiz/item/{{ item['id'] }}/discuss">
         <input type="hidden" name="quiz_id" value="{{ quiz['id'] }}">
         <button class="button button-soft button-tiny" type="submit">Разобрать с помощником</button>
       </form>
+      {% endif %}
     </li>
     {% endfor %}
   </ul>

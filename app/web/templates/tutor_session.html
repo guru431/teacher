@@ -171,7 +171,9 @@
       {% if item['correct'] == 0 %}
       <span class="badge-soft">попробуй ещё: было «{{ item['given'] }}»</span>
       {% endif %}
-      {% if not (item['answer'] or '').strip() %}
+      {% if is_parent %}
+      <p class="muted">Режим просмотра: ответить может ребёнок под своим входом.</p>
+      {% elif not (item['answer'] or '').strip() %}
       {# Эталона нет: упражнение взято из тетради, а solver его не решил.
          Сверять нечем, и проверка честно отвечает 400, не тратя попытку, —
          поэтому кнопка «Разобрать» должна быть доступна сразу. Прежде она
@@ -182,8 +184,6 @@
         <input type="hidden" name="session_id" value="{{ session['id'] }}">
         <button class="button button-primary button-tiny" type="submit">Разобрать это задание</button>
       </form>
-      {% elif is_parent %}
-      <p class="muted">Режим просмотра: ответить может ребёнок под своим входом.</p>
       {% elif item['attempts'] < practice_attempts_max %}
       <form class="compact-form" method="post" action="{{ base }}/practice/{{ item['id'] }}">
         <input type="hidden" name="session_id" value="{{ session['id'] }}">

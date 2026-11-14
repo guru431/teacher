@@ -81,6 +81,27 @@ def test_subject_teacher_and_year_are_editable(filled, conn_factory):
     assert dict(subject) == {"name": "Математика", "year": 2027, "teacher_id": 2}
 
 
+def test_a_subject_teacher_can_be_cleared_with_the_empty_form_option(filled, conn_factory):
+    response = filled.post(
+        "/parent/subjects/edit",
+        data={"subject_id": "1", "name": "Математика", "year": "2026", "teacher_id": ""},
+        follow_redirects=False,
+    )
+    assert response.status_code == 303
+    with conn_factory() as conn:
+        assert conn.execute("SELECT teacher_id FROM subject WHERE id = 1").fetchone()[0] is None
+
+
+def test_an_unknown_account_role_is_rejected_before_inserting(filled, conn_factory):
+    response = filled.post(
+        "/parent/accounts",
+        data={"login": "invalid-role", "password": "пароль-родителя", "role": "admin"},
+    )
+    assert response.status_code == 400
+    with conn_factory() as conn:
+        assert conn.execute("SELECT 1 FROM account WHERE login = 'invalid-role'").fetchone() is None
+
+
 def test_textbook_edition_is_editable(filled, conn_factory):
     """Не та редакция — не те номера задач, и это правится чаще названия."""
     filled.post(

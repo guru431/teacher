@@ -768,7 +768,7 @@ def progress_screen(
                     " s.name AS subject_name"
                     " FROM mastery m JOIN topic t ON t.id = m.topic_id"
                     " JOIN subject s ON s.id = t.subject_id"
-                    " WHERE m.child_id = ? ORDER BY m.streak, m.due_date",
+                    " WHERE m.child_id = ? ORDER BY m.streak, m.due_date, t.id LIMIT 20",
                     (child_id,),
                 )
             ),

@@ -132,6 +132,7 @@ def test_parent_dashboard_names_what_it_measures(client, parent_login, child_log
     assert "Страж и модель" in page.text
     assert "подсказок от модели" in page.text
     assert "доля сработавших блокировок, а не доля утечек" in page.text
+    assert dict(page.context["usage"]) == {"calls": 0, "tokens": 0, "cost": 0}
 
 
 def test_dashboard_starts_with_the_topics_that_struggle(client, parent_login, conn_factory):
@@ -165,6 +166,33 @@ def test_dashboard_starts_with_the_topics_that_struggle(client, parent_login, co
     page = client.get("/parent/progress/1").text
 
     assert page.index("Тема трудная") < page.index("Тема выученная")
+
+
+def test_dashboard_limits_topics_and_keeps_the_struggling_one_first(
+    client, parent_login, conn_factory
+):
+    from datetime import date
+
+    from app.profile.store import add_subject
+    from app.tutor.store import record_mastery
+
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Математика", 2026)
+        for number in range(23):
+            topic = conn.execute(
+                "INSERT INTO topic (subject_id, name) VALUES (?, ?)",
+                (subject, f"Тема {number:02d}"),
+            ).lastrowid
+            record_mastery(conn, 1, topic, correct=number < 22, today=date(2026, 9, 3))
+        conn.commit()
+
+    parent_login()
+    response = client.get("/parent/progress/1")
+    assert response.status_code == 200
+    topics = response.context["shaky"]
+    assert len(topics) == 20
+    assert topics[0]["topic_name"] == "Тема 22"
+    assert "Тема 21" not in response.text
 
 
 def test_dashboard_is_closed_to_the_child(client, child_login):

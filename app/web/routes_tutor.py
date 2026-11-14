@@ -1212,6 +1212,7 @@ def discuss_quiz_item(
         account["role"] == "child" and account["child_id"] != row["child_id"]
     ):
         raise HTTPException(status_code=404, detail="Такого теста нет.")
+    _not_for_the_parent(account)
     child_id = int(row["child_id"])
     moment = now()
     task_id = task_for_quiz_item(conn, item_id, child_id, moment)
@@ -1245,6 +1246,7 @@ def discuss_one(
     Повторное нажатие открывает тот же разбор, а не заводит второй.
     """
     child_id = _session_owner(conn, session_id, account)
+    _not_for_the_parent(account)
     moment = now()
     task_id = task_for_practice_item(conn, item_id, child_id, moment)
     started = start_session(conn, child_id, task_id, moment)

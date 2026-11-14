@@ -35,6 +35,67 @@ def test_base_slot_cannot_occupy_a_one_off_lesson(school):
     assert len(day_schedule(conn, child, MONDAY, with_cancelled=False)) == 1
 
 
+def test_copying_a_period_protects_its_source_while_reading(
+    school, conn_factory, monkeypatch
+):
+    import sqlite3
+
+    from app.profile import store as profiles
+    from app.schedule.store import copy_period, list_slots
+
+    conn = school["conn"]
+    slot = add_slot(conn, school["period_id"], 1, 1, school["math"])
+    original = profiles.list_subjects
+
+    def read_subjects(*args, **kwargs):
+        with conn_factory() as competing:
+            competing.execute("PRAGMA busy_timeout = 0")
+            with competing, pytest.raises(sqlite3.OperationalError, match="locked"):
+                competing.execute("DELETE FROM schedule_slot WHERE id = ?", (slot,))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(profiles, "list_subjects", read_subjects)
+    fresh = copy_period(conn, school["period_id"], "Октябрь", "2026-10-01", "2026-10-31")
+    assert [row["subject_id"] for row in list_slots(conn, fresh)] == [school["math"]]
+
+
+def test_adding_a_mark_protects_the_validated_lesson(school, conn_factory, monkeypatch):
+    import sqlite3
+
+    from app.schedule import store
+
+    conn = school["conn"]
+    slot = add_slot(conn, school["period_id"], 1, 1, school["math"])
+    original = store._refuse_impossible
+
+    def validate(*args, **kwargs):
+        original(*args, **kwargs)
+        with conn_factory() as competing:
+            competing.execute("PRAGMA busy_timeout = 0")
+            with competing, pytest.raises(sqlite3.OperationalError, match="locked"):
+                competing.execute("DELETE FROM schedule_slot WHERE id = ?", (slot,))
+
+    monkeypatch.setattr(store, "_refuse_impossible", validate)
+    mark = store.add_mark(conn, school["child_id"], MONDAY, "test", slot_id=slot, moment=NOW)
+    assert conn.execute("SELECT slot_id FROM lesson_mark WHERE id = ?", (mark,)).fetchone()[0] == slot
+
+
+def test_a_failed_mark_insert_rolls_back_the_transaction(school):
+    import sqlite3
+
+    from app.schedule.store import add_mark
+
+    conn = school["conn"]
+    conn.execute(
+        "CREATE TEMP TRIGGER refuse_mark BEFORE INSERT ON lesson_mark"
+        " BEGIN SELECT RAISE(ABORT, 'test insert failure'); END"
+    )
+    with pytest.raises(sqlite3.IntegrityError, match="test insert failure"):
+        add_mark(conn, school["child_id"], MONDAY, "test", moment=NOW)
+    assert not conn.in_transaction
+    assert conn.execute("SELECT COUNT(*) FROM lesson_mark").fetchone()[0] == 0
+
+
 def test_removing_a_cancellation_cannot_restore_an_occupied_lesson(school):
     from app.deletion import delete_record
     conn, child = school["conn"], school["child_id"]

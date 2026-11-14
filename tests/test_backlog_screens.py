@@ -12,18 +12,39 @@ from app.tutor.store import add_task, ensure_topic, finish, record_mastery, star
 NOW = datetime(2026, 9, 6, 12, tzinfo=UTC)
 
 
-def test_parent_has_no_answer_fields_in_quiz_or_practice(client, conn_factory, parent_login):
+@pytest.mark.parametrize("practice_answer", ["15", ""])
+def test_parent_has_no_answer_fields_in_quiz_or_practice(
+    client, conn_factory, parent_login, child_login, practice_answer
+):
     parent_login()
     with conn_factory() as conn:
         task = add_task(conn, 1, "Задача", NOW, answer="15")
         session = start_session(conn, 1, task, NOW)
-        conn.execute("INSERT INTO practice_item (task_id, statement, answer, difficulty, created_at) VALUES (?, 'Практика', '15', 1, ?)", (task, NOW.isoformat()))
+        practice = conn.execute("INSERT INTO practice_item (task_id, statement, answer, difficulty, created_at) VALUES (?, 'Практика', ?, 1, ?)", (task, practice_answer, NOW.isoformat())).lastrowid
         quiz = conn.execute("INSERT INTO quiz (child_id, created_at) VALUES (1, ?)", (NOW.isoformat(),)).lastrowid
         item = conn.execute("INSERT INTO quiz_item (quiz_id, statement, answer) VALUES (?, 'Вопрос', '15')", (quiz,)).lastrowid
+        conn.execute(
+            "UPDATE quiz_item SET given = '0', correct = 0, answered_at = ? WHERE id = ?",
+            (NOW.isoformat(), item),
+        )
         conn.commit()
-    assert 'name="given"' not in client.get(f"/session/{session}").text
-    assert 'name="given"' not in client.get(f"/quiz/{quiz}").text
+    page = client.get(f"/session/{session}").text
+    assert 'name="given"' not in page
+    assert f'action="/practice/{practice}/discuss"' not in page
+    assert client.post(f"/practice/{practice}/discuss", data={"session_id": session}, follow_redirects=False).status_code == 400
+    quiz_page = client.get(f"/quiz/{quiz}").text
+    assert 'name="given"' not in quiz_page
+    assert f'action="/quiz/item/{item}/discuss"' not in quiz_page
     assert client.post(f"/quiz/item/{item}", data={"given": "15", "quiz_id": quiz}, follow_redirects=False).status_code == 400
+    assert client.post(f"/quiz/item/{item}/discuss", data={"quiz_id": quiz}, follow_redirects=False).status_code == 400
+    with conn_factory() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM task").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM session").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM message").fetchone()[0] == 0
+    child_login()
+    assert f'action="/quiz/item/{item}/discuss"' in client.get(f"/quiz/{quiz}").text
+    if not practice_answer:
+        assert f'action="/practice/{practice}/discuss"' in client.get(f"/session/{session}").text
 
 
 def test_family_home_shows_a_real_request_for_help(client, conn_factory, parent_login):

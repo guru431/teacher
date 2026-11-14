@@ -248,31 +248,31 @@ def copy_period(
     Прежде такой слот молча сохранял ссылку на прошлогоднюю запись: новая
     четверть жила на предмете, которого нет ни в одном рабочем списке.
     """
-    source = conn.execute(
-        "SELECT * FROM schedule_period WHERE id = ?", (period_id,)
-    ).fetchone()
-    if source is None:
-        raise NotFound("Такого периода нет.")
-
-    child_id = source["child_id"]
     from app.profile.store import list_subjects
 
-    current = {row["name"]: row["id"] for row in list_subjects(conn, child_id)}
-    slots = list_slots(conn, period_id)
-    missing = sorted({slot["subject_name"] for slot in slots} - current.keys())
-    if missing:
-        raise Conflict(
-            "В текущем учебном году у ученика нет предметов: "
-            + ", ".join(missing)
-            + ". Заведите их в настройках ученика и скопируйте сетку снова —"
-            " иначе новая четверть ссылалась бы на прошлогодние записи."
-        )
-
-    fields = _period_fields(name, date_from, date_to, parity_anchor_date, source["kind"])
-    # Период и сетка — одной транзакцией: упавшая вставка слотов оставляла
-    # пустую четверть, которая выглядит заведённой.
+    # Чтение исходной сетки и запись копии — под одной блокировкой: правка
+    # другого запроса не должна менять источник между этими действиями.
     with conn:
         conn.execute("BEGIN IMMEDIATE")
+        source = conn.execute(
+            "SELECT * FROM schedule_period WHERE id = ?", (period_id,)
+        ).fetchone()
+        if source is None:
+            raise NotFound("Такого периода нет.")
+
+        child_id = source["child_id"]
+        current = {row["name"]: row["id"] for row in list_subjects(conn, child_id)}
+        slots = list_slots(conn, period_id)
+        missing = sorted({slot["subject_name"] for slot in slots} - current.keys())
+        if missing:
+            raise Conflict(
+                "В текущем учебном году у ученика нет предметов: "
+                + ", ".join(missing)
+                + ". Заведите их в настройках ученика и скопируйте сетку снова —"
+                " иначе новая четверть ссылалась бы на прошлогодние записи."
+            )
+
+        fields = _period_fields(name, date_from, date_to, parity_anchor_date, source["kind"])
         fresh = _insert_period(conn, child_id, fields)
         for slot in slots:
             conn.execute(
@@ -796,22 +796,17 @@ def add_mark(
     if kind not in MARK_KINDS:
         raise Invalid("Метка бывает трёх видов: контрольная, принести, заметка.")
     when = clean_date(day, field="Дата")
-    if slot_id is not None:
-        _refuse_impossible(conn, child_id, when, slot_id, None)
+    note = clean_optional_text(text, field="Что именно", max_length=NOTE_MAX)
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if slot_id is not None:
+            _refuse_impossible(conn, child_id, when, slot_id, None)
 
-    cursor = conn.execute(
-        "INSERT INTO lesson_mark (child_id, date, slot_id, kind, text, created_at)"
-        " VALUES (?, ?, ?, ?, ?, ?)",
-        (
-            child_id,
-            when,
-            slot_id,
-            kind,
-            clean_optional_text(text, field="Что именно", max_length=NOTE_MAX),
-            moment.isoformat(),
-        ),
-    )
-    conn.commit()
+        cursor = conn.execute(
+            "INSERT INTO lesson_mark (child_id, date, slot_id, kind, text, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (child_id, when, slot_id, kind, note, moment.isoformat()),
+        )
     return int(cursor.lastrowid)
 
 

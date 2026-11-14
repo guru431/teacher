@@ -122,7 +122,9 @@ def test_parent_adds_period_and_slot_through_forms(client, parent_login, conn_fa
     assert created.status_code == 303
 
     with conn_factory() as conn:
-        period = conn.execute("SELECT id FROM schedule_period").fetchone()["id"]
+        row = conn.execute("SELECT id, parity_anchor_date FROM schedule_period").fetchone()
+        period = row["id"]
+        assert row["parity_anchor_date"] == "2027-01-10"
 
     added = client.post(
         "/parent/schedule/slots",
