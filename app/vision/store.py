@@ -372,12 +372,12 @@ def add_attachment(
     path: str | None,
     moment: datetime,
 ) -> int:
+    """Добавить вложение в транзакцию вызывающего кода, не фиксируя пакет."""
     cursor = conn.execute(
         "INSERT INTO attachment (task_id, kind, filename, path, text, created_at)"
         " VALUES (?, ?, ?, ?, ?, ?)",
         (task_id, kind, filename[:200], path, text, moment.isoformat()),
     )
-    conn.commit()
     return int(cursor.lastrowid)
 
 

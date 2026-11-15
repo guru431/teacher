@@ -121,21 +121,22 @@ def confirm_companion(
     conn: sqlite3.Connection, book_id: int, textbook_id: int, source: str | None
 ) -> None:
     """Записать: эта тетрадь подтверждена родителем к этому учебнику."""
-    parent = conn.execute(
-        "SELECT * FROM textbook WHERE id = ?", (textbook_id,)
-    ).fetchone()
-    if parent is None:
-        raise NotFound("Такого учебника нет.")
-    if parent["id"] == book_id:
-        raise Invalid("Книга не может быть спутником самой себя.")
-    updated = conn.execute(
-        "UPDATE textbook SET companion_of = ?, companion_source = ?,"
-        " companion_stamp = ? WHERE id = ?",
-        (textbook_id, source, identity_of(parent), book_id),
-    )
-    conn.commit()
-    if updated.rowcount != 1:
-        raise NotFound("Такой книги нет.")
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        parent = conn.execute(
+            "SELECT * FROM textbook WHERE id = ?", (textbook_id,)
+        ).fetchone()
+        if parent is None:
+            raise NotFound("Такого учебника нет.")
+        if parent["id"] == book_id:
+            raise Invalid("Книга не может быть спутником самой себя.")
+        updated = conn.execute(
+            "UPDATE textbook SET companion_of = ?, companion_source = ?,"
+            " companion_stamp = ? WHERE id = ?",
+            (textbook_id, source, identity_of(parent), book_id),
+        )
+        if updated.rowcount != 1:
+            raise NotFound("Такой книги нет.")
 
 
 def companion_state(conn: sqlite3.Connection, book: sqlite3.Row) -> dict | None:
@@ -555,14 +556,15 @@ def parse_file(
             f"Файл не разбирается ({type(error).__name__}) — похоже, он повреждён."
         ) from None
 
-    _store_pieces(conn, textbook_id, pieces)
-    _store_pages(conn, textbook_id, pages, moment)
-    conn.execute(
-        "UPDATE textbook SET parse_status = 'done', parse_error = NULL,"
-        " page_count = ?, pages_read = ? WHERE id = ?",
-        (len(pages), len(pages), textbook_id),
-    )
-    conn.commit()
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _store_pieces(conn, textbook_id, pieces)
+        _store_pages(conn, textbook_id, pages, moment)
+        conn.execute(
+            "UPDATE textbook SET parse_status = 'done', parse_error = NULL,"
+            " page_count = ?, pages_read = ? WHERE id = ?",
+            (len(pages), len(pages), textbook_id),
+        )
     return len(pieces)
 
 
@@ -576,15 +578,16 @@ def _store_pages(
     было ни одной. Между тем берётся текст оттуда одинаково, каким бы способом
     книга ни разбиралась, — иначе жизненный цикл у страницы зависит от того,
     был ли у файла текстовый слой.
+
+    Транзакцией владеет вызывающий код: страницы, главы и статус меняются вместе.
     """
     stamp = moment.isoformat()
-    with conn:
-        for number, text in enumerate(pages, start=1):
-            conn.execute(
-                "INSERT OR REPLACE INTO book_page (textbook_id, number, text, read_at)"
-                " VALUES (?, ?, ?, ?)",
-                (textbook_id, number, text, stamp),
-            )
+    for number, text in enumerate(pages, start=1):
+        conn.execute(
+            "INSERT OR REPLACE INTO book_page (textbook_id, number, text, read_at)"
+            " VALUES (?, ?, ?, ?)",
+            (textbook_id, number, text, stamp),
+        )
 
 
 # Почему разбор не удался. Ограниченный список кодов, а не текст ошибки:
@@ -615,40 +618,41 @@ def _store_pieces(conn: sqlite3.Connection, textbook_id: int, pieces: list) -> N
     одному названию «Повторение» после первой главы и после десятой считались
     одной главой: первая оставалась без текста, вторая получала оба фрагмента
     подряд и сохраняла только последний.
+
+    Транзакцией владеет вызывающий код, который записывает и статус разбора.
     """
     have = {
         (row["number"], row["title"]): row["id"]
         for row in list_chapters(conn, textbook_id)
     }
-    with conn:
-        for piece in pieces:
-            title = piece.title[:TITLE_MAX]
-            found = have.get((piece.number, title))
-            if found is not None:
-                # Глава уже заведена руками — дополняем её текстом, а не плодим двойник.
-                conn.execute(
-                    "UPDATE chapter SET text = ?, page_from = ?, page_to = ? WHERE id = ?",
-                    (piece.text, piece.page_from, piece.page_to, found),
-                )
-                continue
-            # `from_file = 1` — эту главу завёл разбор, а не человек. При
-            # замене файла такие главы уходят вместе с его текстом: их номера
-            # и названия принадлежат прежней вёрстке, а не «любому изданию».
-            fresh = conn.execute(
-                "INSERT INTO chapter (textbook_id, number, title, text, page_from,"
-                " page_to, from_file) VALUES (?, ?, ?, ?, ?, ?, 1)",
-                (
-                    textbook_id,
-                    piece.number,
-                    title,
-                    piece.text,
-                    piece.page_from,
-                    piece.page_to,
-                ),
-            ).lastrowid
-            # Совпадающие и номером, и названием куски — это одна глава,
-            # распознанная дважды: второй дополняет первую, а не плодит двойник.
-            have[(piece.number, title)] = fresh
+    for piece in pieces:
+        title = piece.title[:TITLE_MAX]
+        found = have.get((piece.number, title))
+        if found is not None:
+            # Глава уже заведена руками — дополняем её текстом, а не плодим двойник.
+            conn.execute(
+                "UPDATE chapter SET text = ?, page_from = ?, page_to = ? WHERE id = ?",
+                (piece.text, piece.page_from, piece.page_to, found),
+            )
+            continue
+        # `from_file = 1` — эту главу завёл разбор, а не человек. При
+        # замене файла такие главы уходят вместе с его текстом: их номера
+        # и названия принадлежат прежней вёрстке, а не «любому изданию».
+        fresh = conn.execute(
+            "INSERT INTO chapter (textbook_id, number, title, text, page_from,"
+            " page_to, from_file) VALUES (?, ?, ?, ?, ?, ?, 1)",
+            (
+                textbook_id,
+                piece.number,
+                title,
+                piece.text,
+                piece.page_from,
+                piece.page_to,
+            ),
+        ).lastrowid
+        # Совпадающие и номером, и названием куски — это одна глава,
+        # распознанная дважды: второй дополняет первую, а не плодит двойник.
+        have[(piece.number, title)] = fresh
 
 
 def continue_book(

@@ -592,10 +592,11 @@ def test_a_single_session_can_be_deleted_with_its_snapshot(
     kept = store_upload(JPEG, "wrong-page.jpg", settings_env / "files", kind="image")
     with conn_factory() as conn:
         first = add_task(conn, 1, "Не та страница", NOW)
-        add_attachment(
-            conn, first, kind="image", filename="wrong-page.jpg", text="чужая фамилия",
-            path=str(kept), moment=NOW,
-        )
+        with conn:
+            add_attachment(
+                conn, first, kind="image", filename="wrong-page.jpg", text="чужая фамилия",
+                path=str(kept), moment=NOW,
+            )
         doomed = start_session(conn, 1, first, NOW)
         second = add_task(conn, 1, "Обычная задача", NOW)
         start_session(conn, 1, second, NOW)

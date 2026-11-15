@@ -486,11 +486,14 @@ def _opener() -> urllib.request.OpenerDirector:
 
 
 def _same_site(first: str, second: str) -> bool:
-    """Два адреса одного сайта: совпадают две последние метки имени."""
-    def tail(address: str) -> list[str]:
-        return (urllib.parse.urlparse(address).hostname or "").lower().split(".")[-2:]
-
-    return tail(first) == tail(second) and len(tail(first)) == 2
+    """Оба адреса принадлежат одному из известных доменов каталога."""
+    first_host = (urllib.parse.urlparse(first).hostname or "").casefold()
+    second_host = (urllib.parse.urlparse(second).hostname or "").casefold()
+    return any(
+        (first_host == known or first_host.endswith(f".{known}"))
+        and (second_host == known or second_host.endswith(f".{known}"))
+        for known in CATALOGUE_HOSTS
+    )
 
 
 def _page_beside(url: str, page_url: str) -> str:

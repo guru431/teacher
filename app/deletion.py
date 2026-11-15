@@ -13,7 +13,7 @@
 import logging
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from app.errors import Conflict, NotFound
@@ -476,7 +476,7 @@ def erase_pending(
     )
     if not jobs:
         return 0
-    settled = (moment - FILE_MAY_APPEAR).isoformat()
+    settled = (moment if moment.tzinfo else moment.replace(tzinfo=UTC)).astimezone(UTC) - FILE_MAY_APPEAR
 
     def unlink_all() -> list[int]:
         done: list[int] = []
@@ -488,7 +488,15 @@ def erase_pending(
                 done.append(job["id"])
             except FileNotFoundError:
                 # Свежее задание оставляем: файла может ещё не быть.
-                if job["created_at"] < settled:
+                try:
+                    created = datetime.fromisoformat(job["created_at"])
+                except ValueError:
+                    log.warning("неизвестная дата задания на стирание %s, оно останется в очереди", job["id"])
+                    continue
+                # Исторические метки SQLite хранят UTC без смещения.
+                if created.tzinfo is None:
+                    created = created.replace(tzinfo=UTC)
+                if created < settled:
                     done.append(job["id"])
             except OSError:
                 log.warning("файл удалённой записи не стёрся, останется в очереди")

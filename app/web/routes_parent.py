@@ -1052,19 +1052,19 @@ def find_book_file(
         # уже получена, и родитель выберет из неё сам.
         try:
             look = look_at(candidate.url, book["isbn"])
+            if look.file_urls and look.isbn_matches:
+                attach_from_url(
+                    conn,
+                    textbook_id,
+                    look.file_urls[0],
+                    get_settings().files_root,
+                    now(),
+                    page_url=candidate.url,
+                )
+                return _back_to_pupil(child_id)
         except Invalid:
             seen.append({"row": candidate, "files": [], "failed": True})
             continue
-        if look.file_urls and look.isbn_matches:
-            attach_from_url(
-                conn,
-                textbook_id,
-                look.file_urls[0],
-                get_settings().files_root,
-                now(),
-                page_url=candidate.url,
-            )
-            return _back_to_pupil(child_id)
         seen.append({"row": candidate, "files": list(look.file_urls)})
     seen += [{"row": candidate, "files": []} for candidate in candidates[LOOK_AT_CANDIDATES:]]
 

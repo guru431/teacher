@@ -342,9 +342,11 @@ def add_slot(
     with conn:
         conn.execute("BEGIN IMMEDIATE")
         holiday = conn.execute(
-            "SELECT kind FROM schedule_period WHERE id = ?", (period_id,)
+            "SELECT kind, child_id FROM schedule_period WHERE id = ?", (period_id,)
         ).fetchone()
-        if holiday is not None and holiday["kind"] == "holiday":
+        if holiday is None:
+            raise NotFound("Такого периода нет.")
+        if holiday["kind"] == "holiday":
             raise Invalid("Это каникулы — сетки уроков в них не бывает.")
         _refuse_parity_clash(conn, period_id, day, number, parity, skip_id=None)
         cursor = conn.execute(
@@ -353,8 +355,7 @@ def add_slot(
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (period_id, day, number, subject_id, teacher_id, begins, ends, parity, where, remark),
         )
-        owner = conn.execute("SELECT child_id FROM schedule_period WHERE id = ?", (period_id,)).fetchone()
-        refuse_schedule_conflicts(conn, owner["child_id"])
+        refuse_schedule_conflicts(conn, holiday["child_id"])
     return int(cursor.lastrowid)
 
 
@@ -527,6 +528,10 @@ def move_lesson(
     пропавший урок. Другой кабинет или конец урока — тоже изменение: форма
     принимает кабинет, а перенос только с ним отвергался как пустой.
     """
+    new_date = new_date or None
+    new_time_from = new_time_from or None
+    new_time_to = new_time_to or None
+    new_room = (new_room or "").strip() or None
     if (
         new_date is None
         and new_lesson_no is None

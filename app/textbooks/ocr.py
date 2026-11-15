@@ -228,15 +228,16 @@ def recognise(
     # повторить, ничего не распознавая заново.
     pages = [known.get(number, "") for number in range(1, total + 1)]
     pieces = split_into_chapters(pages, require_text_layer=False)
-    _store_pieces(conn, textbook_id, pieces)
     read = len(known)
     # Частичный результат называется частичным: прочитан диапазон, а не книга.
-    conn.execute(
-        "UPDATE textbook SET parse_status = ?, parse_error = NULL, pages_read = ?"
-        " WHERE id = ?",
-        ("done" if read == total else "partial", read, textbook_id),
-    )
-    conn.commit()
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _store_pieces(conn, textbook_id, pieces)
+        conn.execute(
+            "UPDATE textbook SET parse_status = ?, parse_error = NULL, pages_read = ?"
+            " WHERE id = ?",
+            ("done" if read == total else "partial", read, textbook_id),
+        )
     print(f"страниц прочитано: {read} из {total}")
     return len(pieces)
 
