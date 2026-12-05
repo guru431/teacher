@@ -62,12 +62,7 @@ def test_every_role_the_app_calls_is_granted_to_its_key():
 
 
 def test_prices_match_the_gateway():
-    """Дневной предел считается по `PRICES`, бюджет ключа — по цене роли на шлюзе.
-
-    Разойтись им легко: цена правится в model-gateway, а не здесь. 2026-09-20 шлюз
-    поднял `chat` с 0.07/0.22 до 0.15/0.50 за миллион, и предел в доллар
-    пропускал больше двух долларов в день — заметить это было нечем.
-    """
+    """Оценка расхода учитывает самый дорогой тариф, в том числе резервный."""
     key = gateway_key()
     if not key:
         pytest.skip("нет GATEWAY_KEY_TEACHER ни в окружении, ни в vault")
@@ -78,16 +73,15 @@ def test_prices_match_the_gateway():
     )
     with urllib.request.urlopen(request, timeout=15) as response:
         payload = json.load(response)
-    gateway = {
-        item["model_name"]: (
-            item["model_info"]["input_cost_per_token"] * 1_000_000,
-            item["model_info"]["output_cost_per_token"] * 1_000_000,
-        )
-        for item in payload["data"]
-    }
 
-    for role, price in PRICES.items():
-        assert gateway.get(role) == pytest.approx(price), f"цена роли {role} разошлась со шлюзом"
+    for role in sorted(set(ROLES.values())):
+        deployments = [item["model_info"] for item in payload["data"] if item["model_name"] == role]
+        assert deployments, f"шлюз не вернул развёртывания роли {role}"
+        price = (
+            max(info["input_cost_per_token"] for info in deployments) * 1_000_000,
+            max(info["output_cost_per_token"] for info in deployments) * 1_000_000,
+        )
+        assert PRICES.get(role) == pytest.approx(price), f"цена роли {role} разошлась со шлюзом"
 
 
 def test_every_gemini_id_in_the_spec_exists_in_the_gateway():
