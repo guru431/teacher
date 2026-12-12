@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from app.llm import GATEWAY_URL, PRICES, ROLES
+from app.llm import PRICES, ROLES, gateway_base_url
 from tests.conftest import gateway_key
 
 SPEC = (
@@ -47,10 +47,10 @@ def test_every_role_the_app_calls_is_granted_to_its_key():
     """
     key = gateway_key()
     if not key:
-        pytest.skip("нет GATEWAY_KEY_TEACHER ни в окружении, ни в vault")
+        pytest.skip("нет GATEWAY_KEY_TEACHER в окружении")
 
     request = urllib.request.Request(
-        GATEWAY_URL.removesuffix("/chat/completions") + "/models",
+        gateway_base_url() + "/models",
         headers={"Authorization": f"Bearer {key}"},
     )
     with urllib.request.urlopen(request, timeout=15) as response:
@@ -65,10 +65,10 @@ def test_prices_match_the_gateway():
     """Оценка расхода учитывает самый дорогой тариф, в том числе резервный."""
     key = gateway_key()
     if not key:
-        pytest.skip("нет GATEWAY_KEY_TEACHER ни в окружении, ни в vault")
+        pytest.skip("нет GATEWAY_KEY_TEACHER в окружении")
 
     request = urllib.request.Request(
-        GATEWAY_URL.removesuffix("/chat/completions") + "/model/info",
+        gateway_base_url() + "/model/info",
         headers={"Authorization": f"Bearer {key}"},
     )
     with urllib.request.urlopen(request, timeout=15) as response:

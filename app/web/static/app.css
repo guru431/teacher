@@ -567,7 +567,7 @@ select { cursor: pointer; }
 .contrast-high .badge-ok { color: #12503f; background: #c9f0e2; }
 .contrast-high .muted, .contrast-high .status-list small { color: var(--muted); }
 
-.motion-calm *, .motion-calm *::before, .motion-calm *::after {
+.motion-calm, .motion-calm *, .motion-calm *::before, .motion-calm *::after {
   scroll-behavior: auto !important;
   transition-duration: .01ms !important;
   animation-duration: .01ms !important;

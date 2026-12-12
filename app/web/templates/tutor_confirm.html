@@ -17,7 +17,12 @@
     </div>
   </div>
 
+  {% if is_parent %}
+  <p class="task-text">{{ task['text'] }}</p>
+  <p class="muted">Подтвердить условие и начать разбор может ребёнок под своим входом.</p>
+  {% else %}
   <form method="post" action="{{ base }}/task/{{ task['id'] }}/start" class="compact-form">
+    <input type="hidden" name="instance_key" value="{{ task['instance_key'] }}">
     <label class="field field-wide">
       <span class="visually-hidden">Условие задачи</span>
       <textarea name="text" rows="8" maxlength="2000" required>{{ task['text'] }}</textarea>
@@ -28,6 +33,7 @@
   <p class="muted">
     Пока я ничего не решаю и подсказку не готовлю — сначала убедимся, что условие верное.
   </p>
+  {% endif %}
 </section>
 
 {% if attachments %}

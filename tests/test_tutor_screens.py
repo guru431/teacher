@@ -1,6 +1,7 @@
 """Экраны разбора, поиска по учебникам и родительского дашборда."""
 
 from datetime import UTC, datetime
+import re
 
 import pytest
 
@@ -320,7 +321,8 @@ def test_recognised_text_is_confirmed_before_the_model_is_asked(
 
     started = client.post(
         created.headers["location"] + "/start",
-        data={"text": "В корзине 38 яблок"},
+        data={"text": "В корзине 38 яблок",
+              "instance_key": re.search(r'name="instance_key" value="([^"]+)"', draft.text)[1]},
         follow_redirects=False,
     )
     page = client.get(started.headers["location"]).text
@@ -442,8 +444,9 @@ def test_a_recognised_draft_survives_a_closed_tab(client, child_login, conn_fact
     assert "В корзине 24 яблока" in page.text
 
     with conn_factory() as conn:
-        draft = conn.execute("SELECT id FROM task WHERE status = 'draft'").fetchone()["id"]
-    dropped = client.post(f"/task/{draft}/drop", follow_redirects=False)
+        draft = conn.execute("SELECT id, instance_key FROM task WHERE status = 'draft'").fetchone()
+    data = {"instance_key": draft["instance_key"]}
+    dropped = client.post(f"/task/{draft['id']}/drop", data=data, follow_redirects=False)
 
     assert dropped.status_code == 303
     with conn_factory() as conn:
@@ -467,13 +470,66 @@ def test_confirming_the_same_draft_twice_gives_one_session(client, child_login, 
         follow_redirects=False,
     )
     with conn_factory() as conn:
-        draft = conn.execute("SELECT id FROM task WHERE status = 'draft'").fetchone()["id"]
+        draft = conn.execute("SELECT id, instance_key FROM task WHERE status = 'draft'").fetchone()
 
     for _ in range(2):
-        client.post(f"/task/{draft}/start", data={"text": "Условие"}, follow_redirects=False)
+        started = client.post(
+            f"/task/{draft['id']}/start", data={"text": "Условие", "instance_key": draft["instance_key"]},
+            follow_redirects=False,
+        )
+        assert started.status_code == 303
+    stale = client.post(
+        f"/task/{draft['id']}/drop", data={"instance_key": draft["instance_key"]}, follow_redirects=False,
+    )
+    assert stale.status_code == 409
 
     with conn_factory() as conn:
         assert conn.execute("SELECT COUNT(*) FROM session").fetchone()[0] == 1
+
+
+def test_task_is_published_only_with_its_attachment_rows(client, child_login, conn_factory, monkeypatch):
+    from app.tutor.store import drafts_of
+    from app.vision.store import add_attachment
+
+    def observe(*args, **kwargs):
+        with conn_factory() as other:
+            assert drafts_of(other, 1) == []
+        return add_attachment(*args, **kwargs)
+
+    monkeypatch.setattr("app.web.routes_tutor.add_attachment", observe)
+    child_login()
+    result = client.post(
+        "/child/1/ask", files={"files": ("test.txt", b"2+2", "text/plain")}, follow_redirects=False,
+    )
+    assert result.status_code == 303
+    with conn_factory() as conn:
+        assert len(drafts_of(conn, 1)) == conn.execute("SELECT COUNT(*) FROM attachment").fetchone()[0] == 1
+
+
+def test_history_source_survives_year_change_and_must_match_book(client, child_login, conn_factory):
+    from app.profile.store import add_subject, set_active_year
+    from app.textbooks.store import add_chapter, add_textbook
+
+    with conn_factory() as conn:
+        old = add_subject(conn, 1, "Математика", 2025)
+        add_subject(conn, 1, "Математика", 2026)
+        set_active_year(conn, 1, 2026)
+        book = add_textbook(conn, old, "Программа пятого класса")
+        chapter = add_chapter(conn, book, "Дроби")
+        other_book = add_textbook(conn, old, "Другая книга")
+    child_login()
+    page = client.get(f"/child/1/ask?book_id={book}&chapter_id={chapter}").text
+    assert ">Математика · 2025<" in page and "Из главы «Дроби»" in page
+    bad = client.post("/child/1/ask", data={
+        "subject_id": old, "book_id": other_book, "chapter_id": chapter, "text": "Реши задачу",
+    })
+    assert bad.status_code == 400
+    result = client.post("/child/1/ask", data={
+        "subject_id": old, "book_id": book, "chapter_id": chapter, "text": "Реши задачу",
+    }, follow_redirects=False)
+    assert result.status_code == 303
+    with conn_factory() as conn:
+        assert tuple(conn.execute("SELECT subject_id, book_id, chapter_id FROM task").fetchone()) == (old, book, chapter)
 
 
 def test_a_parent_answer_is_marked_new_until_the_child_opens_it(
@@ -575,7 +631,9 @@ def test_last_years_subjects_leave_the_working_lists(client, parent_login, conn_
         set_active_year(conn, 1, 2027)
 
     parent_login()
-    assert client.get("/child/1/ask").text.count(">Математика<") == 1
+    page = client.get("/child/1/ask").text
+    assert page.count(">Математика · 2027<") == 1
+    assert ">Математика · 2026<" not in page
     # В настройках видны обе — там и история, и удаление прошлогодней записи.
     setup = client.get("/parent/child/1").text
     assert "прошлый год" in setup
@@ -599,15 +657,15 @@ def test_a_future_subject_does_not_switch_the_working_year(
 
     parent_login()
     ask = client.get("/child/1/ask").text
-    assert ">Математика<" in ask and ">Русский язык<" in ask
-    assert ">Биология<" not in ask, "будущий предмет не вытесняет действующие"
+    assert ">Математика · 2026<" in ask and ">Русский язык · 2026<" in ask
+    assert ">Биология · 2027<" not in ask, "будущий предмет не вытесняет действующие"
     assert "будущий год" in client.get("/parent/child/1").text
 
     # А явный переход — переключает, и тогда в списках остаётся новый год.
     with conn_factory() as conn:
         set_active_year(conn, 1, 2027)
     ask = client.get("/child/1/ask").text
-    assert ">Биология<" in ask and ">Математика<" not in ask
+    assert ">Биология · 2027<" in ask and ">Математика · 2026<" not in ask
 
 
 def test_switching_to_an_empty_year_is_refused(client, parent_login, conn_factory):

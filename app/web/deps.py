@@ -3,6 +3,7 @@ from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path
 
+from app.clock import local_datetime, local_day
 from app.config import get_settings
 from app.db import connect
 
@@ -62,4 +63,6 @@ def template_globals() -> dict[str, object]:
         "base": get_settings().base_path,
         "static_version": static_version(),
         "plural": plural,
+        "local_date": local_day,
+        "local_datetime": local_datetime,
     }

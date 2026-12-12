@@ -13,23 +13,27 @@ from app.accounts import create_account, end_all_sessions, set_login, set_passwo
 from app.backup import DEFAULT_KEEP_DAYS
 from app.books.search import (
     COMPANION_WORDS,
+    attach_companion_parts,
     attach_from_url,
     find,
     find_companion,
     is_public_url,
     look_at,
 )
-from app.clock import now, today as local_today
+from app.clock import local_date, now, today as local_today
 from app.config import get_settings
 from app.deletion import (
+    DeletionChanged,
     delete_record,
-    describe_deletion,
+    deletion_preview,
     last_parent_account,
     pending_erasures,
+    record_identity,
 )
 from app.errors import Conflict, Invalid, NotFound
 from app.features import note, states
 from app.health import BACKUP_MAX_AGE_HOURS, backup_state, readiness_problems
+from app.llm import budget_status
 from app.profile.store import (
     active_year,
     add_child,
@@ -48,6 +52,8 @@ from app.profile.store import (
     update_teacher,
 )
 from app.schedule.store import (
+    MARK_KINDS,
+    PARITY_NAMES,
     WEEKDAY_NAMES,
     add_lesson,
     add_mark,
@@ -55,10 +61,12 @@ from app.schedule.store import (
     add_slot,
     cancel_lesson,
     copy_period,
+    list_marks,
     list_overrides,
     list_periods,
     list_slots,
     move_lesson,
+    update_mark,
     update_period,
     update_slot,
 )
@@ -66,15 +74,16 @@ from app.textbooks.store import (
     PARSE_ERRORS,
     add_chapter,
     companion_state,
-    confirm_companion,
+    compare_outlines,
+    confirm_outline,
     add_textbook,
     attach_file,
     clear_current_chapter,
     continue_book,
     import_outline,
-    outline_identity_of,
     list_chapters,
     list_textbooks,
+    map_outline_chapter,
     offset_needs_recheck,
     parse_file,
     set_current_chapter,
@@ -88,6 +97,7 @@ from app.vision.store import (
     export_child_data,
     forget_child_media,
     media_count,
+    media_deletion_preview,
     retention_of,
     set_retention,
     stored_media,
@@ -294,7 +304,6 @@ def pupil_setup(
             # Действующий год и все, между которыми его можно переключить.
             # Форма показывается только там, где выбирать есть из чего.
             "current_year": current_year,
-            "outline_identity_of": outline_identity_of,
             # Причина неудавшегося разбора называется словами, а не кодом.
             "parse_errors": PARSE_ERRORS,
             "years": subject_years(conn, child_id),
@@ -519,7 +528,14 @@ def confirm_deletion(
 ):
     """Отдельный экран, а не подтверждение в браузере: JavaScript'а на страницах
     нет вовсе, а перечислить, что уйдёт вместе с записью, всё равно нужно."""
-    described, title, losses = describe_deletion(conn, kind, record_id)
+    return _deletion_screen(request, kind, record_id, conn)
+
+
+def _deletion_screen(request, kind, record_id, conn, *, error: str | None = None):
+    with conn:
+        conn.execute("BEGIN")
+        described, title, losses, stamp = deletion_preview(conn, kind, record_id)
+        last_parent = kind == "account" and last_parent_account(conn, record_id)
     return templates.TemplateResponse(
         request,
         "parent_delete.html",
@@ -529,24 +545,34 @@ def confirm_deletion(
             "what": described.what,
             "title": title,
             "losses": losses,
-            "last_parent": kind == "account" and last_parent_account(conn, record_id),
+            "last_parent": last_parent,
+            "stamp": stamp,
+            "error": error,
             "authenticated": True,
             "is_parent": True,
             "active_page": "parent",
             **template_globals(),
         },
+        status_code=409 if error else 200,
     )
 
 
 @router.post("/delete/{kind}/{record_id}")
 def delete_entity(
+    request: Request,
     kind: str,
     record_id: int,
+    stamp: str = Form(""),
     conn: sqlite3.Connection = Depends(get_conn),
-) -> RedirectResponse:
+):
     # Запрет на удаление последнего родительского входа держит сам store, в одной
     # транзакции с удалением; экран подтверждения только предупреждает заранее.
-    delete_record(conn, kind, record_id, now())
+    try:
+        delete_record(conn, kind, record_id, now(), stamp=stamp)
+    except DeletionChanged as error:
+        return _deletion_screen(request, kind, record_id, conn, error=str(error))
+    if kind in {"period", "slot", "override", "mark"}:
+        return _back_to_schedule()
     return _back_to_parent_page()
 
 
@@ -668,17 +694,57 @@ def change_parent_appearance(
     return RedirectResponse(f"{get_settings().base_path}/", status_code=303)
 
 
-@router.post("/textbooks/{textbook_id}/confirm-outline")
-def confirm_book_outline(textbook_id: int, stamp: str = Form(...), conn: sqlite3.Connection = Depends(get_conn)) -> RedirectResponse:
+def _book_for_outline(conn: sqlite3.Connection, textbook_id: int) -> sqlite3.Row:
+    book = conn.execute(
+        "SELECT b.*, s.child_id FROM textbook b JOIN subject s ON s.id = b.subject_id"
+        " WHERE b.id = ?", (textbook_id,),
+    ).fetchone()
+    if book is None:
+        raise NotFound("Такой книги нет.")
+    return book
+
+
+@router.get("/textbooks/{textbook_id}/outline-review")
+def review_book_outline(
+    request: Request, textbook_id: int, conn: sqlite3.Connection = Depends(get_conn),
+):
+    with conn:
+        conn.execute("BEGIN")
+        book = _book_for_outline(conn, textbook_id)
+        if not book["outline_needs_review"]:
+            return _back_to_pupil(book["child_id"], book["subject_id"])
+        review = compare_outlines(conn, book)
+    return templates.TemplateResponse(
+        request, "parent_outline_review.html",
+        {"book": book, "review": review, "authenticated": True, "is_parent": True,
+         "active_page": "parent", **template_globals()},
+    )
+
+
+@router.post("/textbooks/{textbook_id}/outline-review/map")
+def match_book_chapter(
+    textbook_id: int, snapshot_id: int = Form(...), chapter_id: int = Form(...),
+    stamp: str = Form(...), conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
     with conn:
         conn.execute("BEGIN IMMEDIATE")
-        book = conn.execute("SELECT b.*, s.child_id FROM textbook b JOIN subject s ON s.id = b.subject_id WHERE b.id = ?", (textbook_id,)).fetchone()
-        if book is None:
-            raise NotFound("Такой книги нет.")
-        if stamp != outline_identity_of(book):
-            raise Conflict("Книга изменилась после открытия страницы. Сверьте новое оглавление ещё раз.")
-        conn.execute("UPDATE textbook SET outline_needs_review = 0 WHERE id = ?", (textbook_id,))
-    return _back_to_pupil(book["child_id"])
+        book = _book_for_outline(conn, textbook_id)
+        map_outline_chapter(conn, book, snapshot_id, chapter_id, stamp)
+    return RedirectResponse(
+        f"{get_settings().base_path}/parent/textbooks/{textbook_id}/outline-review",
+        status_code=303,
+    )
+
+
+@router.post("/textbooks/{textbook_id}/confirm-outline")
+def confirm_book_outline(
+    textbook_id: int, stamp: str = Form(...), conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        book = _book_for_outline(conn, textbook_id)
+        confirm_outline(conn, book, stamp)
+    return _back_to_pupil(book["child_id"], book["subject_id"])
 
 
 @router.get("/school-year")
@@ -688,26 +754,44 @@ def school_year_screen(request: Request, conn: sqlite3.Connection = Depends(get_
     Операция необратимая (класс каждого ребёнка +1), поэтому у неё свой экран со
     списком, а не кнопка среди форм добавления.
     """
-    plan = school_year_plan(conn, school_year_of(now()))
+    return _render_school_year(request, conn)
+
+
+def _render_school_year(
+    request: Request, conn: sqlite3.Connection, error: str | None = None
+):
+    with conn:
+        conn.execute("BEGIN")
+        plan = school_year_plan(conn, school_year_of(now()))
     return templates.TemplateResponse(
         request,
         "parent_school_year.html",
         {
             "plan": plan,
+            "error": error,
             "authenticated": True,
             "is_parent": True,
             "active_page": "parent",
             **template_globals(),
         },
+        status_code=409 if error else 200,
     )
 
 
 @router.post("/school-year")
 def begin_school_year(
+    request: Request,
+    year: int | None = Form(None),
+    stamp: str = Form(""),
     copy_subjects: bool = Form(False),
     conn: sqlite3.Connection = Depends(get_conn),
-) -> RedirectResponse:
-    start_school_year(conn, school_year_of(now()), now(), copy_subjects=copy_subjects)
+):
+    if year is None or not stamp:
+        return _render_school_year(request, conn, "Проверьте актуальный план и подтвердите переход.")
+    try:
+        start_school_year(conn, year, now(), copy_subjects=copy_subjects, stamp=stamp)
+    except Conflict as exc:
+        return _render_school_year(request, conn, str(exc))
     return _back_to_parent_page()
 
 
@@ -828,9 +912,12 @@ def stored_data_screen(
 @router.get("/data/{child_id}/export")
 def export_data(child_id: int, conn: sqlite3.Connection = Depends(get_conn)):
     """Выгрузить всё одним файлом. Отдаётся как загрузка, а не как страница."""
-    if not conn.execute("SELECT 1 FROM child WHERE id = ?", (child_id,)).fetchone():
-        raise NotFound("Такого ученика нет.")
-    payload = json.dumps(export_child_data(conn, child_id), ensure_ascii=False, indent=2)
+    with conn:
+        conn.execute("BEGIN")
+        if not conn.execute("SELECT 1 FROM child WHERE id = ?", (child_id,)).fetchone():
+            raise NotFound("Такого ученика нет.")
+        data = export_child_data(conn, child_id)
+    payload = json.dumps(data, ensure_ascii=False, indent=2)
     return Response(
         content=payload,
         media_type="application/json; charset=utf-8",
@@ -851,42 +938,44 @@ def confirm_forget_media(
     соседняя спокойная выгрузка и не называла числа файлов — а снимки и PDF в
     копию базы не входят, и вернуть их обычным восстановлением нельзя.
     """
-    child = conn.execute("SELECT * FROM child WHERE id = ?", (child_id,)).fetchone()
-    if child is None:
-        raise NotFound("Такого ученика нет.")
-    by_kind = [
-        (row["kind"], row["count"])
-        for row in conn.execute(
-            "SELECT a.kind AS kind, COUNT(*) AS count FROM attachment a"
-            " JOIN task t ON t.id = a.task_id"
-            " WHERE t.child_id = ? AND a.path IS NOT NULL GROUP BY a.kind"
-            " UNION ALL"
-            " SELECT 'снимки старого образца', COUNT(*) FROM task"
-            " WHERE child_id = ? AND image_path IS NOT NULL HAVING COUNT(*) > 0",
-            (child_id, child_id),
-        )
-    ]
+    return _forget_media_screen(request, child_id, conn)
+
+
+def _forget_media_screen(request, child_id, conn, *, error: str | None = None):
+    with conn:
+        conn.execute("BEGIN")
+        child = conn.execute("SELECT * FROM child WHERE id = ?", (child_id,)).fetchone()
+        if child is None:
+            raise NotFound("Такого ученика нет.")
+        by_kind, stamp = media_deletion_preview(conn, child_id)
     return templates.TemplateResponse(
         request,
         "parent_forget_media.html",
         {
             "child": child,
-            "by_kind": by_kind,
-            "total": sum(count for _, count in by_kind),
+            "by_kind": by_kind.items(),
+            "total": sum(by_kind.values()),
+            "stamp": stamp,
+            "error": error,
             "authenticated": True,
             "is_parent": True,
             "active_page": "parent",
             **template_globals(),
         },
+        status_code=409 if error else 200,
     )
 
 
 @router.post("/data/{child_id}/forget-media")
 def forget_media(
-    child_id: int, conn: sqlite3.Connection = Depends(get_conn)
-) -> RedirectResponse:
+    request: Request, child_id: int, stamp: str = Form(""),
+    conn: sqlite3.Connection = Depends(get_conn),
+):
     """Удалить все снимки ребёнка сейчас — с дожатием WAL и VACUUM."""
-    forget_child_media(conn, child_id, now())
+    try:
+        forget_child_media(conn, child_id, now(), stamp=stamp)
+    except DeletionChanged as error:
+        return _forget_media_screen(request, child_id, conn, error=str(error))
     return RedirectResponse(
         f"{get_settings().base_path}/parent/data/{child_id}", status_code=303
     )
@@ -918,7 +1007,9 @@ def system_screen(request: Request, conn: sqlite3.Connection = Depends(get_conn)
     # Каталог копий — на CIFS: читается пробой с ограниченным ожиданием, а не
     # голым glob'ом. Зависшая шара сделала бы неоткрываемым весь экран. Читается
     # ровно один раз: и контур `backup`, и счётчик на экране считаются отсюда.
-    state = backup_state(settings.backup_dir, now())
+    moment = now()
+    day = local_date(moment)
+    state = backup_state(settings.backup_dir, moment)
     backup_count, backup_age = state if state is not None else (0, None)
     problems = readiness_problems(
         settings.db_path,
@@ -937,6 +1028,7 @@ def system_screen(request: Request, conn: sqlite3.Connection = Depends(get_conn)
             "problems": problems,
             "migrations": applied,
             "backup_count": backup_count,
+            "backup_unavailable": state is None,
             "backup_age_hours": backup_age,
             # Порог один и тот же для экрана и для /ready: иначе «Система»
             # показывала бы зелёное там, где монитор уже отдаёт 503.
@@ -944,7 +1036,9 @@ def system_screen(request: Request, conn: sqlite3.Connection = Depends(get_conn)
             # Файлы, которые не удалось стереть вместе с записью. Показывать
             # безусловный успех удаления, когда файл остался на шаре, — значит
             # обещать родителю то, чего не произошло.
-            "pending_erasures": pending_erasures(conn),
+            "pending_erasures": pending_erasures(conn, moment),
+            "budget": budget_status(conn, day),
+            "budget_reset_day": (day + timedelta(days=1)).isoformat(),
             # Состояние учебных функций по итогам настоящих операций. База,
             # схема и копии бывают в порядке при неработающем главном действии:
             # экран выглядел исправным, а подсказка не приходила.
@@ -983,6 +1077,7 @@ def upload_textbook_file(
         raise Invalid("Нужен файл PDF.")
 
     settings = get_settings()
+    identity = record_identity(conn, "textbook", textbook_id)
     staged = tempfile.NamedTemporaryFile(
         suffix=".pdf", dir=settings.db_path.parent, delete=False
     )
@@ -994,8 +1089,13 @@ def upload_textbook_file(
             while chunk := file.file.read(1 << 20):
                 staged.write(chunk)
         moment = now()
-        attach_file(conn, textbook_id, staged_path, settings.files_root, moment)
-        parse_file(conn, textbook_id, moment, source=staged_path)
+        target = attach_file(
+            conn, textbook_id, staged_path, settings.files_root, moment, expected_identity=identity,
+        )
+        parse_file(
+            conn, textbook_id, moment, source=staged_path, expected_path=target,
+            expected_identity=identity,
+        )
     finally:
         staged_path.unlink(missing_ok=True)
     return _back_to_child(child_id)
@@ -1052,7 +1152,11 @@ def find_book_file(
         # уже получена, и родитель выберет из неё сам.
         try:
             look = look_at(candidate.url, book["isbn"])
-            if look.file_urls and look.isbn_matches:
+        except Invalid:
+            seen.append({"row": candidate, "files": [], "failed": True})
+            continue
+        if look.file_urls and look.isbn_matches:
+            try:
                 attach_from_url(
                     conn,
                     textbook_id,
@@ -1061,12 +1165,21 @@ def find_book_file(
                     now(),
                     page_url=candidate.url,
                 )
-                return _back_to_pupil(child_id)
-        except Invalid:
-            seen.append({"row": candidate, "files": [], "failed": True})
-            continue
+            except Invalid:
+                seen.append({"row": candidate, "files": list(look.file_urls), "attach_failed": True})
+                continue
+            return _back_to_pupil(child_id)
         seen.append({"row": candidate, "files": list(look.file_urls)})
     seen += [{"row": candidate, "files": []} for candidate in candidates[LOOK_AT_CANDIDATES:]]
+    why = None
+    if candidates:
+        if not book["isbn"]:
+            why = "У книги не указан ISBN. Проверьте издание по странице каталога."
+        elif any(item.get("attach_failed") for item in seen):
+            why = "ISBN совпал, но файл не удалось приложить автоматически."
+        else:
+            why = ("Ни у одного найденного не совпал ISBN — издание может быть"
+                   " другим, с другой нумерацией задач.")
 
     return templates.TemplateResponse(
         request,
@@ -1081,15 +1194,7 @@ def find_book_file(
             "new_book_for": None,
             # Почему не приложили сами — родителю это надо объяснить, иначе
             # список выглядит отказом поиска, а не просьбой подтвердить издание.
-            "why": (
-                "У книги не указан ISBN, и какая это вёрстка — по названию не"
-                " видно. Выберите нужную сами."
-                if not book["isbn"]
-                else "Ни у одного найденного не совпал ISBN — издание может быть"
-                " другим, с другой нумерацией задач."
-            )
-            if candidates
-            else None,
+            "why": why,
             "authenticated": True,
             "is_parent": True,
             "active_page": "parent",
@@ -1134,17 +1239,14 @@ def add_companion_from_catalogue(
     # Суффикс не влезет в название длиной ровно в предел, поэтому режем заранее:
     # `clean_text` иначе отвечает 400 на верное действие родителя.
     stem = title.strip()[: TITLE_MAX - 12]
-    for number, file_url in enumerate(files, start=1):
-        name = stem if len(files) == 1 else f"{stem}. Часть {number}"
-        book_id = add_textbook(conn, subject_id, name, kind=kind)
-        # К какому учебнику родитель это подтвердил — и по какой странице.
-        # Прежде связь нигде не сохранялась: тетрадь ложилась в предмет, а
-        # помнить УМК и редакцию приходилось человеку.
-        if companion_of is not None:
-            confirm_companion(conn, book_id, companion_of, page_url)
-        attach_from_url(
-            conn, book_id, file_url, get_settings().files_root, now(), page_url=page_url
-        )
+    parts = [
+        (stem if len(files) == 1 else f"{stem}. Часть {number}", file_url)
+        for number, file_url in enumerate(files, start=1)
+    ]
+    attach_companion_parts(
+        conn, subject_id, parts, get_settings().files_root, now(),
+        kind=kind, page_url=page_url, companion_of=companion_of,
+    )
     return _back_to_pupil(child_id, subject_id)
 
 
@@ -1306,7 +1408,12 @@ def _back_to_schedule() -> RedirectResponse:
 
 
 @router.get("/schedule")
-def schedule_screen(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
+def schedule_screen(
+    request: Request,
+    lesson: int | None = None,
+    mark: int | None = None,
+    conn: sqlite3.Connection = Depends(get_conn),
+):
     """Сетка расписания и разовые изменения — по ребёнку и периоду.
 
     Отдельный экран, а не блок на «Что уже настроено»: там формы заводят
@@ -1330,6 +1437,7 @@ def schedule_screen(request: Request, conn: sqlite3.Connection = Depends(get_con
                 "row": child,
                 "periods": periods,
                 "subjects": list_subjects(conn, child["id"]),
+                "marks": list_marks(conn, child["id"]),
                 # Изменения показываются от сегодняшнего дня и на год вперёд:
                 # прошлогодние отмены родителю не нужны, а список рос бы вечно.
                 # Год отсчитывается в сутках, а не `replace(year=…)`: 29 февраля
@@ -1348,6 +1456,10 @@ def schedule_screen(request: Request, conn: sqlite3.Connection = Depends(get_con
                 conn.execute("SELECT id, full_name FROM teacher ORDER BY full_name")
             ),
             "weekdays": list(enumerate(WEEKDAY_NAMES, start=1)),
+            "parity_names": PARITY_NAMES,
+            "mark_names": MARK_KINDS,
+            "edit_lesson_id": lesson,
+            "edit_mark_id": mark,
             "today": today.isoformat(),
             "authenticated": True,
             "is_parent": True,
@@ -1438,6 +1550,7 @@ def edit_slot(
     time_to: str | None = Form(None),
     week_parity: str = Form("every"),
     room: str | None = Form(None),
+    note: str | None = Form(None),
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
     update_slot(
@@ -1451,6 +1564,7 @@ def edit_slot(
         time_to=time_to,
         week_parity=week_parity,
         room=room,
+        note=note,
     )
     return _back_to_schedule()
 
@@ -1478,6 +1592,19 @@ def mark_one_lesson(
 ) -> RedirectResponse:
     """Разовая метка: «контрольная», «принести альбом». Ничего не отменяет."""
     add_mark(conn, child_id, day, kind, slot_id=slot_id, text=text, moment=now())
+    return _back_to_schedule()
+
+
+@router.post("/schedule/mark/edit")
+def edit_lesson_mark(
+    mark_id: int = Form(...),
+    day: str = Form(...),
+    kind: str = Form(...),
+    slot_id: int | None = Form(None),
+    text: str | None = Form(None),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    update_mark(conn, mark_id, day, kind, slot_id=slot_id, text=text)
     return _back_to_schedule()
 
 

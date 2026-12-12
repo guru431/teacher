@@ -48,6 +48,8 @@ def save_preparation(conn: sqlite3.Connection, child_id: int, mark_id: int,
                 raise Invalid("Все главы должны быть из учебников выбранного предмета.")
             if book["outline_needs_review"]:
                 raise Invalid("Сначала родителю нужно сверить оглавление нового издания.")
+            if chapter["outline_retired"]:
+                raise Invalid("Выберите действующую главу из нового оглавления.")
         conn.execute(
             "INSERT INTO preparation (mark_id, subject_id, created_at) VALUES (?, ?, ?)"
             " ON CONFLICT(mark_id) DO UPDATE SET subject_id = excluded.subject_id",
@@ -67,25 +69,55 @@ def preparation(conn: sqlite3.Connection, child_id: int, mark_id: int) -> tuple:
     if plan is None:
         return None, []
     chapters = list(conn.execute(
-        "SELECT ch.id, ch.title, b.title AS book_title, pc.reviewed_at, m.level, m.due_date,"
-        " (SELECT COUNT(*) FROM quiz q WHERE q.child_id = ? AND q.chapter_id = ch.id"
-        "  AND q.created_at >= ? AND EXISTS (SELECT 1 FROM quiz_item WHERE quiz_id = q.id)"
-        "  AND NOT EXISTS (SELECT 1 FROM quiz_item WHERE quiz_id = q.id AND correct IS NULL)) AS tests_done"
+        "WITH results AS ("
+        " SELECT q.id, q.chapter_id, COUNT(*) AS questions,"
+        " SUM(qi.answered_at IS NOT NULL OR qi.correct IS NOT NULL) AS answered"
+        " FROM quiz q JOIN quiz_item qi ON qi.quiz_id = q.id"
+        " WHERE q.child_id = ? AND q.created_at >= ? GROUP BY q.id"
+        "), resumable AS ("
+        " SELECT *, row_number() OVER (PARTITION BY chapter_id ORDER BY id DESC) AS position"
+        " FROM results WHERE answered < questions"
+        ")"
+        " SELECT ch.id, ch.title, b.title AS book_title, pc.reviewed_at, m.level, m.due_date,"
+        " b.outline_needs_review OR ch.outline_retired AS outline_blocked,"
+        " r.id AS resume_quiz, r.answered AS resume_answered, r.questions AS resume_questions,"
+        " (SELECT COUNT(*) FROM results WHERE chapter_id = ch.id AND answered = questions) AS tests_done"
         " FROM preparation_chapter pc JOIN chapter ch ON ch.id = pc.chapter_id"
         " JOIN textbook b ON b.id = ch.textbook_id LEFT JOIN topic t ON t.chapter_id = ch.id"
         " LEFT JOIN mastery m ON m.topic_id = t.id AND m.child_id = ?"
+        " LEFT JOIN resumable r ON r.chapter_id = ch.id AND r.position = 1"
         " WHERE pc.preparation_id = ? ORDER BY ch.id",
         (child_id, plan["created_at"], child_id, plan["id"]),
     ))
     return plan, chapters
 
 
+def preparable_chapter(conn: sqlite3.Connection, child_id: int, mark_id: int,
+                       chapter_id: int | None, *, subject_id: int | None = None) -> None:
+    mark = test_mark(conn, child_id, mark_id)
+    if mark["cancelled"]:
+        raise Invalid("Урок отменён — подготовка приостановлена.")
+    planned = conn.execute(
+        "SELECT p.subject_id, b.outline_needs_review, ch.outline_retired"
+        " FROM preparation p JOIN preparation_chapter c ON c.preparation_id = p.id"
+        " JOIN chapter ch ON ch.id = c.chapter_id JOIN textbook b ON b.id = ch.textbook_id"
+        " WHERE p.mark_id = ? AND c.chapter_id = ?",
+        (mark_id, chapter_id),
+    ).fetchone()
+    if planned is None:
+        raise NotFound("Такой главы в подготовке нет.")
+    if any(candidate is not None and candidate != planned["subject_id"]
+           for candidate in (mark["subject_id"], subject_id)):
+        raise Invalid("У контрольной новый предмет. Сначала обновите план подготовки.")
+    if planned["outline_needs_review"] or planned["outline_retired"]:
+        raise Invalid("Сначала родителю нужно сверить оглавление нового издания.")
+
+
 def review_chapter(conn: sqlite3.Connection, child_id: int, mark_id: int,
                    chapter_id: int, moment: datetime) -> None:
     with conn:
         conn.execute("BEGIN IMMEDIATE")
-        if test_mark(conn, child_id, mark_id)["cancelled"]:
-            raise Invalid("Урок отменён — подготовка приостановлена.")
+        preparable_chapter(conn, child_id, mark_id, chapter_id)
         updated = conn.execute(
             "UPDATE preparation_chapter SET reviewed_at = ? WHERE chapter_id = ?"
             " AND preparation_id = (SELECT id FROM preparation WHERE mark_id = ?)",

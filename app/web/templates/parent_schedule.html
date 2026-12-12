@@ -1,5 +1,121 @@
 {% extends "base.html" %}
 {% block title %}Расписание{% endblock %}
+{% macro slot_options(periods, selected=none) %}
+  {% for period in periods %}
+  {% set row = period['row'] %}
+  {% if period['slots'] %}
+  <optgroup label="{{ row['name'] }} · {{ row['date_from'] }} — {{ row['date_to'] }}">
+    {% for slot in period['slots'] %}
+    <option value="{{ slot['id'] }}"{% if selected == slot['id'] %} selected{% endif %}>{{ weekdays[slot['weekday'] - 1][1] }}, №{{ slot['lesson_no'] }} · {{ slot['subject_name'] }} · {{ parity_names[slot['week_parity']] }}</option>
+    {% endfor %}
+  </optgroup>
+  {% endif %}
+  {% endfor %}
+{% endmacro %}
+{% macro slot_form(entry, period, slot=none) %}
+  <form class="compact-form" method="post" action="{{ base }}/parent/schedule/slots{% if slot %}/edit{% endif %}">
+    {% if slot %}
+    <input type="hidden" name="slot_id" value="{{ slot['id'] }}">
+    {% else %}
+    <input type="hidden" name="period_id" value="{{ period['id'] }}">
+    {% endif %}
+    <label class="field field-small">
+      <span class="field-label">День</span>
+      <select name="weekday" required>
+        {% for number, name in weekdays %}
+        <option value="{{ number }}"{% if slot and slot['weekday'] == number %} selected{% endif %}>{{ name }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label class="field field-small">
+      <span class="field-label">Урок №</span>
+      <input name="lesson_no" type="number" min="0" max="12" value="{{ slot['lesson_no'] if slot else 1 }}" required>
+    </label>
+    <label class="field">
+      <span class="field-label">Предмет</span>
+      <select name="subject_id" required>
+        {% if not slot %}<option value="" selected disabled>Выберите предмет</option>{% endif %}
+        {% for subject in entry['subjects'] %}
+        <option value="{{ subject['id'] }}"{% if slot and slot['subject_id'] == subject['id'] %} selected{% endif %}>{{ subject['name'] }}</option>
+        {% endfor %}
+        {% if slot and slot['subject_id'] not in entry['subjects']|map(attribute='id')|list %}
+        <option value="{{ slot['subject_id'] }}" selected>{{ slot['subject_name'] }} ({{ slot['subject_year'] }}/{{ slot['subject_year'] + 1 }})</option>
+        {% endif %}
+      </select>
+    </label>
+    <label class="field">
+      <span class="field-label">Учитель <small>необязательно</small></span>
+      <select name="teacher_id">
+        <option value="">Как у предмета</option>
+        {% for teacher in teachers %}
+        <option value="{{ teacher['id'] }}"{% if slot and slot['teacher_id'] == teacher['id'] %} selected{% endif %}>{{ teacher['full_name'] }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label class="field field-small">
+      <span class="field-label">Начало <small>необязательно</small></span>
+      <input name="time_from" type="time" value="{{ slot['time_from'] or '' if slot else '' }}">
+    </label>
+    <label class="field field-small">
+      <span class="field-label">Конец <small>необязательно</small></span>
+      <input name="time_to" type="time" value="{{ slot['time_to'] or '' if slot else '' }}">
+    </label>
+    <label class="field field-small">
+      <span class="field-label">Кабинет <small>необязательно</small></span>
+      <input name="room" maxlength="30" value="{{ slot['room'] or '' if slot else '' }}">
+    </label>
+    <label class="field field-small">
+      <span class="field-label">Недели</span>
+      <select name="week_parity">
+        {% for parity, name in parity_names.items() %}
+        <option value="{{ parity }}"{% if slot and slot['week_parity'] == parity %} selected{% endif %}>{{ name }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    {% if slot %}
+    <label class="field">
+      <span class="field-label">Заметка <small>необязательно</small></span>
+      <input name="note" maxlength="200" value="{{ slot['note'] or '' }}">
+    </label>
+    {% endif %}
+    <button class="button button-primary" type="submit">{{ 'Сохранить урок' if slot else 'Добавить урок' }}</button>
+    {% if slot %}<a class="button button-soft" href="{{ base }}/parent/schedule">Отмена</a>{% endif %}
+  </form>
+{% endmacro %}
+{% macro mark_form(entry, mark=none) %}
+  <form class="compact-form" method="post" action="{{ base }}/parent/schedule/mark{% if mark %}/edit{% endif %}">
+    {% if mark %}
+    <input type="hidden" name="mark_id" value="{{ mark['id'] }}">
+    {% else %}
+    <input type="hidden" name="child_id" value="{{ entry['row']['id'] }}">
+    {% endif %}
+    <label class="field">
+      <span class="field-label">К чему относится метка</span>
+      <select name="slot_id">
+        <option value="">Весь день</option>
+        {{ slot_options(entry['periods'], mark['slot_id'] if mark else none) }}
+      </select>
+    </label>
+    <label class="field field-small">
+      <span class="field-label">В какой день</span>
+      <input name="day" type="date" value="{{ mark['date'] if mark else today }}" required>
+    </label>
+    <label class="field field-small">
+      <span class="field-label">Что</span>
+      <select name="kind">
+        {% for kind, name in mark_names.items() %}
+        <option value="{{ kind }}"{% if mark and mark['kind'] == kind %} selected{% endif %}>{{ name|capitalize }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label class="field">
+      <span class="field-label">Подробности <small>необязательно</small></span>
+      <input name="text" maxlength="200" value="{{ mark['text'] or '' if mark else '' }}" placeholder="альбом и краски">
+    </label>
+    <button class="button button-soft" type="submit">{{ 'Сохранить метку' if mark else 'Поставить метку' }}</button>
+    {% if mark %}<a class="button button-soft" href="{{ base }}/parent/schedule">Отмена</a>{% endif %}
+  </form>
+{% endmacro %}
 {% block content %}
 <section class="parent-hero">
   <div>
@@ -96,7 +212,10 @@
             <td>{{ slot['teacher_name'] or '—' }}</td>
             <td>{{ slot['room'] or '—' }}</td>
             <td>{% if slot['week_parity'] == 'odd' %}нечётные{% elif slot['week_parity'] == 'even' %}чётные{% else %}каждую{% endif %}</td>
-            <td><a class="link-quiet" href="{{ base }}/parent/delete/slot/{{ slot['id'] }}">Убрать</a></td>
+            <td>
+              <a class="link-quiet" href="{{ base }}/parent/schedule?lesson={{ slot['id'] }}#lesson-edit">Изменить</a>
+              <a class="link-quiet" href="{{ base }}/parent/delete/slot/{{ slot['id'] }}">Убрать</a>
+            </td>
           </tr>
         {% endfor %}
         </tbody>
@@ -104,61 +223,23 @@
     </div>
     {% endif %}
 
+    {% for slot in period['slots'] if slot['id'] == edit_lesson_id %}
+    <section class="setup-card" id="lesson-edit" aria-labelledby="lesson-edit-heading">
+      <h4 id="lesson-edit-heading">Изменить урок · {{ slot['subject_name'] }}</h4>
+      {{ slot_form(entry, row, slot) }}
+    </section>
+    {% endfor %}
+
+    {% if row['kind'] == 'study' %}
     <details class="setup-card">
       <summary>
         <span class="setup-number setup-mint">+</span>
         <span><strong>Урок в сетку</strong><small>День недели и номер урока</small></span>
         <span class="summary-arrow" aria-hidden="true">⌄</span>
       </summary>
-      <form class="compact-form" method="post" action="{{ base }}/parent/schedule/slots">
-        <input type="hidden" name="period_id" value="{{ row['id'] }}">
-        <label class="field field-small">
-          <span class="field-label">День</span>
-          <select name="weekday" required>
-            {% for number, name in weekdays %}<option value="{{ number }}">{{ name }}</option>{% endfor %}
-          </select>
-        </label>
-        <label class="field field-small">
-          <span class="field-label">Урок №</span>
-          <input name="lesson_no" type="number" min="0" max="12" value="1" required>
-        </label>
-        <label class="field">
-          <span class="field-label">Предмет</span>
-          <select name="subject_id" required>
-            <option value="" selected disabled>Выберите предмет</option>
-            {% for subject in entry['subjects'] %}<option value="{{ subject['id'] }}">{{ subject['name'] }}</option>{% endfor %}
-          </select>
-        </label>
-        <label class="field">
-          <span class="field-label">Учитель <small>необязательно</small></span>
-          <select name="teacher_id">
-            <option value="">Как у предмета</option>
-            {% for teacher in teachers %}<option value="{{ teacher['id'] }}">{{ teacher['full_name'] }}</option>{% endfor %}
-          </select>
-        </label>
-        <label class="field field-small">
-          <span class="field-label">Начало <small>необязательно</small></span>
-          <input name="time_from" type="time" placeholder="08:30">
-        </label>
-        <label class="field field-small">
-          <span class="field-label">Конец <small>необязательно</small></span>
-          <input name="time_to" type="time">
-        </label>
-        <label class="field field-small">
-          <span class="field-label">Кабинет <small>необязательно</small></span>
-          <input name="room" maxlength="30">
-        </label>
-        <label class="field field-small">
-          <span class="field-label">Недели</span>
-          <select name="week_parity">
-            <option value="every">каждую</option>
-            <option value="odd">нечётные</option>
-            <option value="even">чётные</option>
-          </select>
-        </label>
-        <button class="button button-primary" type="submit">Добавить урок</button>
-      </form>
+      {{ slot_form(entry, row) }}
     </details>
+    {% endif %}
 
     <details class="setup-card">
       <summary>
@@ -243,9 +324,7 @@
         <span class="field-label">Отменить урок</span>
         <select name="slot_id" required>
           <option value="" selected disabled>Выберите урок сетки</option>
-          {% for period in entry['periods'] %}{% for slot in period['slots'] %}
-          <option value="{{ slot['id'] }}">{{ weekdays[slot['weekday'] - 1][1] }}, №{{ slot['lesson_no'] }} · {{ slot['subject_name'] }}</option>
-          {% endfor %}{% endfor %}
+          {{ slot_options(entry['periods']) }}
         </select>
       </label>
       <label class="field field-small">
@@ -259,48 +338,13 @@
       <button class="button button-soft" type="submit">Отменить урок</button>
     </form>
 
-    {# Разовая метка: «в этот день контрольная», «принести альбом». Заметка
-       слота висела бы на всех неделях, а замена что-нибудь отменяла бы или
-       переносила — раньше такую метку класть было некуда. #}
-    <form class="compact-form" method="post" action="{{ base }}/parent/schedule/mark">
-      <input type="hidden" name="child_id" value="{{ child['id'] }}">
-      <label class="field">
-        <span class="field-label">Пометить урок</span>
-        <select name="slot_id">
-          <option value="">Весь день</option>
-          {% for period in entry['periods'] %}{% for slot in period['slots'] %}
-          <option value="{{ slot['id'] }}">{{ weekdays[slot['weekday'] - 1][1] }}, №{{ slot['lesson_no'] }} · {{ slot['subject_name'] }}</option>
-          {% endfor %}{% endfor %}
-        </select>
-      </label>
-      <label class="field field-small">
-        <span class="field-label">В какой день</span>
-        <input name="day" type="date" value="{{ today }}" required>
-      </label>
-      <label class="field field-small">
-        <span class="field-label">Что</span>
-        <select name="kind">
-          <option value="test">Контрольная</option>
-          <option value="bring">Принести</option>
-          <option value="note">Заметка</option>
-        </select>
-      </label>
-      <label class="field">
-        <span class="field-label">Подробности <small>необязательно</small></span>
-        <input name="text" maxlength="200" placeholder="альбом и краски">
-      </label>
-      <button class="button button-soft" type="submit">Поставить метку</button>
-    </form>
-
     <form class="compact-form" method="post" action="{{ base }}/parent/schedule/move">
       <input type="hidden" name="child_id" value="{{ child['id'] }}">
       <label class="field">
         <span class="field-label">Перенести урок</span>
         <select name="slot_id" required>
           <option value="" selected disabled>Выберите урок сетки</option>
-          {% for period in entry['periods'] %}{% for slot in period['slots'] %}
-          <option value="{{ slot['id'] }}">{{ weekdays[slot['weekday'] - 1][1] }}, №{{ slot['lesson_no'] }} · {{ slot['subject_name'] }}</option>
-          {% endfor %}{% endfor %}
+          {{ slot_options(entry['periods']) }}
         </select>
       </label>
       <label class="field field-small">
@@ -316,8 +360,12 @@
         <input name="new_lesson_no" type="number" min="0" max="12">
       </label>
       <label class="field field-small">
-        <span class="field-label">Новое время <small>необязательно</small></span>
+        <span class="field-label">Новое начало <small>необязательно</small></span>
         <input name="new_time_from" type="time">
+      </label>
+      <label class="field field-small">
+        <span class="field-label">Новое окончание <small>необязательно</small></span>
+        <input name="new_time_to" type="time">
       </label>
       <label class="field field-small">
         <span class="field-label">Кабинет <small>необязательно</small></span>
@@ -355,20 +403,89 @@
     </form>
   </details>
   {% endif %}
+  {% endif %}
+
+  <details class="setup-card"{% if edit_mark_id in entry['marks']|map(attribute='id')|list %} open{% endif %}>
+    <summary>
+      <strong>Метки расписания</strong>
+      <span class="summary-arrow" aria-hidden="true">⌄</span>
+    </summary>
+    {{ mark_form(entry) }}
+    {% if entry['marks'] %}
+    <div class="table-scroll">
+      <table class="grid-table">
+        <caption class="visually-hidden">Метки расписания</caption>
+        <thead>
+          <tr><th scope="col">День</th><th scope="col">Урок</th><th scope="col">Метка</th><th scope="col"><span class="visually-hidden">Действия</span></th></tr>
+        </thead>
+        <tbody>
+        {% for mark in entry['marks'] %}
+          <tr>
+            <td>{{ mark['date'] }}{% if mark['new_date'] and mark['new_date'] != mark['date'] %} → {{ mark['new_date'] }}{% endif %}</td>
+            <td>
+              {% if mark['slot_id'] is not none %}
+              №{{ mark['lesson_no'] }} · {{ mark['subject_name'] }}<br>
+              <small>{{ mark['period_name'] }} · {{ mark['period_from'] }} — {{ mark['period_to'] }} · {{ parity_names[mark['week_parity']] }}</small>
+              {% else %}Весь день{% endif %}
+            </td>
+            <td>
+              {{ mark_names[mark['kind']]|capitalize }}{% if mark['text'] %} · {{ mark['text'] }}{% endif %}
+              {% if mark['plan_subject_id'] is not none %}
+              <br><a href="{{ base }}/child/{{ child['id'] }}/prepare/{{ mark['id'] }}">План подготовки · {{ mark['plan_subject_name'] }}</a>
+              {% if mark['action'] == 'cancelled' %}
+              <small>Приостановлен: урок отменён.</small>
+              {% elif mark['effective_subject_id'] is not none and mark['plan_subject_id'] != mark['effective_subject_id'] %}
+              <small>Приостановлен: изменился предмет урока.</small>
+              {% endif %}
+              {% endif %}
+            </td>
+            <td>
+              <a class="link-quiet" href="{{ base }}/parent/schedule?mark={{ mark['id'] }}#mark-edit">Изменить</a>
+              <a class="link-quiet" href="{{ base }}/parent/delete/mark/{{ mark['id'] }}">Снять</a>
+            </td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+    {% for mark in entry['marks'] if mark['id'] == edit_mark_id %}
+    <section id="mark-edit" aria-labelledby="mark-edit-heading">
+      <h3 id="mark-edit-heading">Изменить метку · {{ mark_names[mark['kind']] }} {{ mark['date'] }}</h3>
+      {{ mark_form(entry, mark) }}
+    </section>
+    {% endfor %}
+  </details>
 
   {% if entry['overrides'] %}
   <div class="table-scroll">
     <table class="grid-table">
       <caption class="visually-hidden">Изменения в расписании</caption>
       <thead>
-        <tr><th scope="col">День</th><th scope="col">Что</th><th scope="col">Куда</th><th scope="col">Заметка</th><th scope="col"><span class="visually-hidden">Действия</span></th></tr>
+        <tr><th scope="col">День</th><th scope="col">Урок</th><th scope="col">Изменение</th><th scope="col">Заметка</th><th scope="col"><span class="visually-hidden">Действия</span></th></tr>
       </thead>
       <tbody>
       {% for change in entry['overrides'] %}
         <tr>
           <td>{{ change['date'] }}</td>
-          <td>{% if change['action'] == 'cancelled' %}отменён{% elif change['action'] == 'moved' %}перенесён{% else %}добавлен {{ change['new_subject_name'] }}{% endif %}</td>
-          <td>{% if change['new_date'] %}{{ change['new_date'] }}{% endif %}{% if change['new_lesson_no'] is not none %} №{{ change['new_lesson_no'] }}{% endif %}{% if not change['new_date'] and change['new_lesson_no'] is none %}—{% endif %}</td>
+          <td>
+            {% if change['slot_id'] is not none %}
+            №{{ change['slot_no'] }} · {{ change['slot_subject_name'] }}
+            {% if change['slot_time_from'] %} · {{ change['slot_time_from'] }}{% if change['slot_time_to'] %}–{{ change['slot_time_to'] }}{% endif %}{% endif %}
+            {% if change['slot_room'] %} · каб. {{ change['slot_room'] }}{% endif %}<br>
+            <small>{{ change['period_name'] }} · {{ change['period_from'] }} — {{ change['period_to'] }} · {{ parity_names[change['slot_parity']] }}</small>
+            {% else %}
+            №{{ change['new_lesson_no'] }} · {{ change['new_subject_name'] }}
+            {% endif %}
+          </td>
+          <td>
+            {% if change['action'] == 'cancelled' %}Отменён{% elif change['action'] == 'moved' %}Перенесён{% else %}Добавлен{% endif %}
+            {% if change['new_date'] %} · {{ change['new_date'] }}{% endif %}
+            {% if change['action'] == 'moved' and change['new_lesson_no'] is not none %} · №{{ change['new_lesson_no'] }}{% endif %}
+            {% if change['new_time_from'] %} · начало {{ change['new_time_from'] }}{% endif %}
+            {% if change['new_time_to'] %} · окончание {{ change['new_time_to'] }}{% endif %}
+            {% if change['new_room'] %} · каб. {{ change['new_room'] }}{% endif %}
+          </td>
           <td>{{ change['note'] or '—' }}</td>
           <td><a class="link-quiet" href="{{ base }}/parent/delete/override/{{ change['id'] }}">Убрать</a></td>
         </tr>
@@ -376,7 +493,6 @@
       </tbody>
     </table>
   </div>
-  {% endif %}
   {% endif %}
 </section>
 {% endfor %}

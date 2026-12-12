@@ -552,6 +552,34 @@ def test_holidays_are_a_period_not_an_absence_of_one(school):
         add_slot(conn, holidays, 1, 1, school["math"])
 
 
+def test_a_grid_with_marked_lessons_cannot_be_turned_into_holidays(school):
+    from app.schedule.store import add_mark
+
+    conn, child, period = school["conn"], school["child_id"], school["period_id"]
+    slot = add_slot(conn, period, 1, 1, school["math"])
+    add_mark(conn, child, MONDAY, "test", slot_id=slot, moment=NOW)
+    move_lesson(conn, child, slot, MONDAY, new_date=TUESDAY)
+
+    with pytest.raises(Conflict, match="сетке"):
+        update_period(conn, period, "Осенние", "2026-09-01", "2026-09-30", kind="holiday")
+
+    assert period_on(conn, child, MONDAY)["kind"] == "study"
+    [lesson] = day_schedule(conn, child, TUESDAY)
+    assert lesson.slot_id == slot
+    assert conn.execute("SELECT COUNT(*) FROM lesson_mark").fetchone()[0] == 1
+
+
+def test_a_moved_start_preserves_duration_and_rejects_an_explicit_earlier_end(school):
+    conn, child = school["conn"], school["child_id"]
+    slot = add_slot(conn, school["period_id"], 1, 1, school["math"], time_from="08:30", time_to="09:15")
+    with pytest.raises(Invalid, match="позже начала"):
+        move_lesson(conn, child, slot, MONDAY, new_time_from="11:00", new_time_to="10:45")
+
+    move_lesson(conn, child, slot, MONDAY, new_time_from="11:00")
+    [lesson] = day_schedule(conn, child, MONDAY)
+    assert (lesson.time_from, lesson.time_to) == ("11:00", "11:45")
+
+
 def test_a_period_can_be_copied_into_the_next_one(school):
     """Новая четверть отличается парой уроков, а вбивать приходилось всю сетку."""
     from app.schedule.store import copy_period, list_slots

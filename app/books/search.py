@@ -25,15 +25,19 @@ import ipaddress
 import logging
 import re
 import socket
+import sqlite3
 import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Iterator
 
-from app.errors import Invalid
+from app.deletion import record_identity
+from app.errors import Conflict, Invalid, NotFound
 
 log = logging.getLogger("teacher.books")
 
@@ -587,15 +591,80 @@ def attach_from_url(
     """
     from app.textbooks.store import attach_file, parse_file
 
-    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as staged:
-        staged_path = Path(staged.name)
-    try:
-        fetch_pdf_to(url, staged_path, page_url=page_url)
-        attach_file(conn, textbook_id, staged_path, files_root, moment)
+    identity = record_identity(conn, "textbook", textbook_id)
+    with _staged_pdf(conn, url, page_url) as staged:
+        target = attach_file(
+            conn, textbook_id, staged, files_root, moment, expected_identity=identity,
+        )
         try:
-            parse_file(conn, textbook_id, moment, source=staged_path)
+            parse_file(
+                conn, textbook_id, moment, source=staged, expected_path=target,
+                expected_identity=identity,
+            )
         except Invalid:
             # Скан: `parse_file` уже записал `parse_status = 'failed'`.
             log.info("книга %s приложена без текстового слоя", textbook_id)
-    finally:
-        staged_path.unlink(missing_ok=True)
+
+
+@contextmanager
+def _staged_pdf(conn: sqlite3.Connection, url: str, page_url: str | None) -> Iterator[Path]:
+    database = Path(conn.execute("PRAGMA database_list").fetchone()["file"])
+    with tempfile.TemporaryDirectory(prefix="book-download-", dir=database.parent) as temp:
+        staged = Path(temp) / "download.pdf"
+        fetch_pdf_to(url, staged, page_url=page_url)
+        yield staged
+
+
+def attach_companion_parts(
+    conn: sqlite3.Connection, subject_id: int, parts: list[tuple[str, str]],
+    files_root: Path, moment: datetime,
+    *, kind: str, page_url: str, companion_of: int | None,
+) -> None:
+    """Опубликовать все части только после проверки, разбора и копирования PDF."""
+    from app.textbooks.store import add_textbook, copy_pdf, discard_files, identity_of, read_pdf, save_pdf_text
+
+    subject_identity = record_identity(conn, "subject", subject_id)
+    companion_identity = None
+    companion_version = None
+    if companion_of is not None:
+        companion_identity = record_identity(conn, "textbook", companion_of)
+        parent = conn.execute(
+            "SELECT * FROM textbook WHERE id = ? AND subject_id = ?", (companion_of, subject_id),
+        ).fetchone()
+        if parent is None:
+            raise NotFound("Такого учебника в этом предмете нет.")
+        companion_version = identity_of(parent)
+
+    prepared = []
+    copied = []
+    try:
+        for title, url in parts:
+            with _staged_pdf(conn, url, page_url) as staged:
+                target, pages = copy_pdf(conn, staged, files_root, moment, prefix="companion")
+                copied.append(target)
+                prepared.append((title, target, pages, read_pdf(staged)))
+
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if subject_identity != record_identity(conn, "subject", subject_id):
+                raise Conflict("Предмет изменился. Откройте настройки ученика заново.")
+            if companion_of is not None:
+                current = conn.execute("SELECT * FROM textbook WHERE id = ?", (companion_of,)).fetchone()
+                if (
+                    current is None or current["subject_id"] != subject_id
+                    or companion_identity != record_identity(conn, "textbook", companion_of)
+                    or companion_version != identity_of(current)
+                ):
+                    raise Conflict("Учебник изменился. Подберите тетрадь для нового издания.")
+            for title, target, pages, parsed in prepared:
+                book_id = add_textbook(conn, subject_id, title, kind=kind, commit=False)
+                conn.execute(
+                    "UPDATE textbook SET file_path = ?, page_count = ?, companion_of = ?,"
+                    " companion_source = ?, companion_stamp = ? WHERE id = ?",
+                    (str(target), pages, companion_of, page_url if companion_of else None,
+                     companion_version, book_id),
+                )
+                save_pdf_text(conn, book_id, parsed, moment)
+    except BaseException:
+        discard_files(conn, copied, moment)
+        raise

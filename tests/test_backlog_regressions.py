@@ -2,6 +2,7 @@
 
 import sqlite3
 from datetime import UTC, date, datetime
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -93,7 +94,7 @@ def test_pdf_parse_rolls_back_chapters_pages_and_status(school, monkeypatch, tmp
         " BEGIN SELECT RAISE(ABORT, 'parse write failed'); END"
     )
     with pytest.raises(sqlite3.IntegrityError, match="parse write failed"):
-        store.parse_file(conn, book, NOW, source=tmp_path / "mocked.pdf")
+        store.parse_file(conn, book, NOW, source=tmp_path / "mocked.pdf", expected_path=Path("book.pdf"))
     assert not conn.in_transaction
     assert conn.execute("SELECT text FROM chapter WHERE id = ?", (chapter,)).fetchone()[0] == "Прежний текст"
     assert conn.execute("SELECT text FROM book_page WHERE textbook_id = ?", (book,)).fetchone()[0] == "Прежняя страница"
@@ -126,6 +127,12 @@ def test_ocr_finalization_rolls_back_chapters_when_status_write_fails(school, mo
     assert not conn.in_transaction
     assert conn.execute("SELECT text FROM chapter WHERE id = ?", (chapter,)).fetchone()[0] == "Прежний текст"
     assert conn.execute("SELECT COUNT(*) FROM book_page WHERE textbook_id = ?", (book,)).fetchone()[0] == 1
+    assert tuple(conn.execute(
+        "SELECT parse_status, parse_error, pages_read FROM textbook WHERE id = ?", (book,)
+    ).fetchone()) == ("failed", "interrupted", 1)
+    conn.execute("DROP TRIGGER refuse_ocr_status")
+    assert recognise(conn, book) == 1
+    assert conn.execute("SELECT parse_status FROM textbook WHERE id = ?", (book,)).fetchone()[0] == "done"
 
 
 def test_deleting_a_subject_removes_its_slot_and_cancellation_together(school):

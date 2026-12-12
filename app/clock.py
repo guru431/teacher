@@ -42,9 +42,13 @@ def today() -> date:
 
 def local_date(moment: datetime) -> date:
     """Местный день этого момента. Момент приходит аргументом — часы не читаются."""
+    return _local_moment(moment).date()
+
+
+def _local_moment(moment: datetime) -> datetime:
     if moment.tzinfo is None:  # pragma: no cover — все метки пишутся с зоной
         moment = moment.replace(tzinfo=UTC)
-    return moment.astimezone(local_tz()).date()
+    return moment.astimezone(local_tz())
 
 
 def local_day(stamp: str) -> str:
@@ -55,6 +59,10 @@ def local_day(stamp: str) -> str:
     недельной целью.
     """
     return local_date(datetime.fromisoformat(stamp)).isoformat()
+
+
+def local_datetime(stamp: str) -> str:
+    return _local_moment(datetime.fromisoformat(stamp)).strftime("%Y-%m-%d %H:%M")
 
 
 def day_starts_at(day: date) -> str:

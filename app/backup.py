@@ -104,14 +104,18 @@ def _prune(dest_dir: Path, keep_days: int, now: datetime) -> list[Path]:
     ночному таймеру и `sync.sh`, который из-за этого бросал выкладку. Файл
     уберёт следующая уборка.
     """
-    copies = sorted(dest_dir.glob(f"{PREFIX}*{SUFFIX}"))
-    if not keep_days or len(copies) < 2:
+    if keep_days < 0:
+        raise ValueError("keep_days must be non-negative")
+    if keep_days == 0:
         return []
+    copies = sorted(
+        (made, path) for path in dest_dir.glob(f"{PREFIX}*{SUFFIX}")
+        if (made := stamp_of(path)) is not None and path.is_file()
+    )
     edge = now - timedelta(days=keep_days)
     removed = []
-    for path in copies[:-1]:
-        made = stamp_of(path)
-        if made is None or made >= edge:
+    for made, path in copies[:-1]:
+        if made >= edge:
             continue
         try:
             path.unlink()
@@ -138,6 +142,8 @@ def backup_database(
     и не попадали ни под один глоб: они хранили удалённые имена и реплики
     бессрочно, хотя экран обещает родителю две недели.
     """
+    if keep_days < 0:
+        raise ValueError("keep_days must be non-negative")
     dest_dir.mkdir(parents=True, exist_ok=True)
     tail = f"-{label}" if label else ""
     target = dest_dir / f"{PREFIX}{stamp.strftime(STAMP_FORMAT)}{tail}{SUFFIX}"
@@ -190,8 +196,13 @@ def _main() -> None:
 
     parser = argparse.ArgumentParser(prog="python -m app.backup", description="копия базы")
     parser.add_argument("--dest", type=Path, metavar="КАТАЛОГ")
-    parser.add_argument("--keep-days", type=int, default=DEFAULT_KEEP_DAYS, metavar="N")
+    parser.add_argument(
+        "--keep-days", type=int, default=DEFAULT_KEEP_DAYS, metavar="N",
+        help="сколько суток хранить копии (0 — без удаления по сроку)",
+    )
     args = parser.parse_args()
+    if args.keep_days < 0:
+        parser.error("--keep-days должен быть неотрицательным")
 
     # Настройки читаются после разбора: `--help` не должен требовать .env.
     settings = get_settings()

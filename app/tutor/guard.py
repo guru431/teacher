@@ -28,11 +28,14 @@ _GIVEAWAY = re.compile(
     r"(?:[-−]?\d|пол-|(?:" + "|".join(sorted(NUMERAL_WORDS, key=len, reverse=True)) + r")\b)",
     re.IGNORECASE,
 )
+_SHORT_ANSWER_MARKER = re.compile(
+    r"\b(?:ответ|итог|результат|(?:правильное\s+)?слово|получается|будет)"
+    r"\s*(?:[:=—-]\s*)?[«„“\"]?\s*$", re.IGNORECASE,
+)
 
 REPLACEMENT = (
     "Подсказка получилась слишком похожей на готовый ответ, и я её убрал. "
-    "Попробуй сделать следующий шаг сам — или нажми «ещё подсказка», "
-    "я объясню правило с другой стороны."
+    "Попробуй сделать шаг сам или ещё раз попроси подсказку."
 )
 
 # Единственная ступень, которая ТРЕБУЕТ доведённого до конца примера — на
@@ -71,6 +74,13 @@ def leaks_answer(reply: str, answer: str | None, *, stage: int | None = None) ->
         words = {word for word in re.split(r"[^\w-]+", answer.casefold()) if len(word) > 2}
         if words and words <= set(re.split(r"[^\w-]+", reply.casefold())):
             return True
+        short = answer.casefold().strip().strip(".!?«»\"")
+        if re.fullmatch(r"[а-яёa-z]{1,2}", short):
+            if reply.casefold().strip().strip(".!?«»\"") == short:
+                return True
+            for found in re.finditer(r"\b" + re.escape(short) + r"\b", reply.casefold()):
+                if _SHORT_ANSWER_MARKER.search(reply[:found.start()]):
+                    return True
 
     return stage != WORKED_EXAMPLE_STAGE and bool(_GIVEAWAY.search(reply))
 

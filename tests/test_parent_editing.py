@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 
 import pytest
 
+from tests.conftest import confirmation_form
 NOW = datetime(2026, 9, 7, 10, 0, tzinfo=UTC)
 
 
@@ -154,7 +155,8 @@ def test_confirmation_lists_what_goes_with_the_record(filled):
 
 
 def test_deleting_a_child_takes_the_whole_contour(filled, conn_factory):
-    filled.post("/parent/delete/child/1")
+    path = "/parent/delete/child/1"
+    filled.post(path, data=confirmation_form(filled.get(path)))
 
     with conn_factory() as conn:
         left = {
@@ -168,7 +170,7 @@ def test_deleting_a_child_takes_the_whole_contour(filled, conn_factory):
 def test_deleting_a_teacher_leaves_subjects_without_one(filled, conn_factory):
     """`ON DELETE SET NULL`: предмет остаётся, учитель у него исчезает."""
     page = filled.get("/parent/delete/teacher/1")
-    filled.post("/parent/delete/teacher/1")
+    filled.post("/parent/delete/teacher/1", data=confirmation_form(page))
 
     with conn_factory() as conn:
         subject = conn.execute("SELECT teacher_id FROM subject WHERE id = 1").fetchone()
@@ -193,7 +195,25 @@ def test_a_second_parent_login_can_be_deleted(filled):
         data={"login": "papa", "password": "пароль-папы", "role": "parent"},
     )
 
-    assert filled.post("/parent/delete/account/3").status_code == 200
+    path = "/parent/delete/account/3"
+    assert filled.post(path, data=confirmation_form(filled.get(path))).status_code == 200
+
+
+def test_stale_delete_confirmation_cannot_remove_a_replacement(filled, conn_factory):
+    from app.textbooks.store import add_textbook
+
+    path = "/parent/delete/textbook/1"
+    confirmation = confirmation_form(filled.get(path))
+    with conn_factory() as conn:
+        conn.execute("DELETE FROM textbook WHERE id = 1")
+        replacement = add_textbook(conn, 1, "Другое издание")
+    assert replacement == 1
+
+    stale = filled.post(path, data=confirmation, follow_redirects=False)
+    assert stale.status_code == 409
+    assert "Другое издание" in stale.text
+    with conn_factory() as conn:
+        assert conn.execute("SELECT title FROM textbook WHERE id = 1").fetchone()[0] == "Другое издание"
 
 
 def test_unknown_kind_or_record_is_not_found(filled):

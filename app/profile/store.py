@@ -1,7 +1,10 @@
+import hashlib
+import json
 import sqlite3
 from datetime import datetime
 
 from app.accounts import insert_account
+from app.clock import local_date
 from app.errors import Conflict, Invalid, NotFound
 from app.validation import (
     FULL_NAME_MAX,
@@ -32,7 +35,8 @@ def school_year_of(moment: datetime) -> int:
     мая двусмысленна (2026/27 или 2025/26?), а зашитая в шаблон — ещё и неверна
     с января. Момент передаётся аргументом: часы читает только `app.clock`.
     """
-    return moment.year if moment.month >= SCHOOL_YEAR_START_MONTH else moment.year - 1
+    day = local_date(moment)
+    return day.year if day.month >= SCHOOL_YEAR_START_MONTH else day.year - 1
 
 
 def add_child(
@@ -183,34 +187,45 @@ _CARRIED_OVER = (
 )
 
 
+def _carried_subjects(conn: sqlite3.Connection, year: int) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT s.id, s.child_id, s.name, s.teacher_id, i.token FROM subject s"
+        " LEFT JOIN deletion_identity i ON i.table_name = 'subject' AND i.record_id = s.id"
+        f" WHERE {_CARRIED_OVER} ORDER BY s.id",
+        (year - 1, year),
+    ).fetchall()
+
+
 def school_year_plan(conn: sqlite3.Connection, year: int) -> dict:
     """Что произойдёт при переходе на учебный год `year`. Ничего не меняет.
 
     Отдельно от самого перехода: он необратим, и родитель должен видеть список
     заранее — кого в какой класс и сколько предметов перенесётся.
     """
-    children = [
-        {
-            "name": row["name"],
-            "grade": row["grade"],
-            "next_grade": min(row["grade"] + 1, GRADE_MAX),
-        }
-        for row in conn.execute("SELECT name, grade FROM child ORDER BY id")
-    ]
+    children = conn.execute(
+        "SELECT c.id, c.name, c.grade, c.active_year, i.token FROM child c"
+        " LEFT JOIN deletion_identity i ON i.table_name = 'child' AND i.record_id = c.id ORDER BY c.id"
+    ).fetchall()
+    subjects = _carried_subjects(conn, year)
+    started = conn.execute("SELECT 1 FROM school_year WHERE year = ?", (year,)).fetchone() is not None
+    snapshot = json.dumps(
+        [year, started, [tuple(row) for row in children], [tuple(row) for row in subjects]]
+    )
     return {
         "year": year,
-        "children": children,
-        "subjects": conn.execute(
-            f"SELECT COUNT(*) FROM subject s WHERE {_CARRIED_OVER}", (year - 1, year)
-        ).fetchone()[0],
-        "started": bool(
-            conn.execute("SELECT 1 FROM school_year WHERE year = ?", (year,)).fetchone()
-        ),
+        "children": [
+            {"name": row["name"], "grade": row["grade"], "next_grade": min(row["grade"] + 1, GRADE_MAX)}
+            for row in children
+        ],
+        "subjects": len(subjects),
+        "started": started,
+        "stamp": hashlib.sha256(snapshot.encode()).hexdigest(),
     }
 
 
 def start_school_year(
-    conn: sqlite3.Connection, year: int, moment: datetime, *, copy_subjects: bool
+    conn: sqlite3.Connection, year: int, moment: datetime, *, copy_subjects: bool,
+    stamp: str | None = None,
 ) -> dict[str, int]:
     """Перевести детей в следующий класс и, если нужно, перенести предметы.
 
@@ -232,6 +247,11 @@ def start_school_year(
     """
     moved: dict[str, int] = {"children": 0, "subjects": 0}
     with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if stamp is not None and (
+            year != school_year_of(moment) or stamp != school_year_plan(conn, year)["stamp"]
+        ):
+            raise Conflict("План перехода изменился. Проверьте его и подтвердите ещё раз.")
         started = conn.execute(
             "INSERT OR IGNORE INTO school_year (year, started_at) VALUES (?, ?)",
             (year, moment.isoformat()),
@@ -251,10 +271,7 @@ def start_school_year(
         if not copy_subjects:
             return moved
 
-        for subject in conn.execute(
-            f"SELECT id, child_id, name, teacher_id FROM subject s WHERE {_CARRIED_OVER}",
-            (year - 1, year),
-        ).fetchall():
+        for subject in _carried_subjects(conn, year):
             conn.execute(
                 "INSERT INTO subject (child_id, name, year, teacher_id) VALUES (?, ?, ?, ?)",
                 (subject["child_id"], subject["name"], year, subject["teacher_id"]),

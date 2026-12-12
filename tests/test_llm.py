@@ -6,6 +6,7 @@
 """
 
 import json
+from http.client import IncompleteRead
 
 import pytest
 
@@ -43,6 +44,7 @@ def gateway(monkeypatch):
         )
 
     monkeypatch.setenv(llm.KEY_ENV, "ключ-для-теста")
+    monkeypatch.setenv("LLM_GATEWAY_URL", "http://teacher-gateway.invalid/v1")
     monkeypatch.setattr(llm.urllib.request, "urlopen", fake_urlopen)
     return sent
 
@@ -70,6 +72,21 @@ def test_spending_is_recorded_against_the_provider_that_counted_it(conn_factory,
     assert row["cost_estimate"] > 0, "цена роли известна — расход не нулевой"
 
 
+def test_incomplete_stream_becomes_a_clear_failure_without_retrying(conn_factory, gateway, monkeypatch):
+    from app import llm
+
+    def incomplete():
+        raise IncompleteRead(b'{"choices":', 50)
+
+    reply = _Answer({})
+    monkeypatch.setattr(reply, "read", incomplete)
+    monkeypatch.setattr(llm.urllib.request, "urlopen", lambda *args, **kwargs: reply)
+    with conn_factory() as conn:
+        with pytest.raises(llm.LLMUnavailable, match="помощник сейчас не отвечает"):
+            llm.ask(conn, "dialog", [])
+        assert conn.execute("SELECT ok FROM feature_state WHERE name = 'hints'").fetchone()[0] == 0
+
+
 def test_garbled_answer_means_the_model_is_unavailable(conn_factory, monkeypatch):
     """Ответ шлюза не в UTF-8 давал 500 вместо «помощник сейчас не отвечает».
 
@@ -81,6 +98,7 @@ def test_garbled_answer_means_the_model_is_unavailable(conn_factory, monkeypatch
     garbled = _Answer({})
     garbled._body = b'{"choices": "\xff\xfe"}'
     monkeypatch.setenv(llm.KEY_ENV, "ключ-для-теста")
+    monkeypatch.setenv("LLM_GATEWAY_URL", "http://teacher-gateway.invalid/v1")
     monkeypatch.setattr(llm.urllib.request, "urlopen", lambda request, timeout=None: garbled)
 
     with conn_factory() as conn:
@@ -99,6 +117,7 @@ def test_garbled_answer_means_the_model_is_unavailable(conn_factory, monkeypatch
 def test_gateway_contract_failure_is_recorded_without_a_500(conn_factory, monkeypatch, body):
     from app import llm
     monkeypatch.setenv(llm.KEY_ENV, "test-key")
+    monkeypatch.setenv("LLM_GATEWAY_URL", "http://teacher-gateway.invalid/v1")
     monkeypatch.setattr(llm.urllib.request, "urlopen", lambda *a, **k: _Answer(body))
     with conn_factory() as conn:
         with pytest.raises(llm.LLMUnavailable):

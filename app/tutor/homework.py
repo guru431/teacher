@@ -13,10 +13,14 @@ from app.llm import LLMUnavailable, ask
 from app.tutor import excerpt, numbers
 from app.tutor.store import (
     UNREADABLE,
+    _ensure_topic,
     _parse_items,
-    ensure_topic,
+    add_task,
+    can_check,
+    chapter_for_context,
     own_subject,
     record_mastery,
+    topic_of,
 )
 from app.validation import TITLE_MAX, clean_date, clean_multiline_text
 
@@ -76,26 +80,22 @@ def update_homework(
     задании, а показывала другое. Правка одного срока связь не рвёт — условие
     то же самое.
     """
-    row = conn.execute(
-        "SELECT text FROM homework WHERE id = ? AND child_id = ?",
-        (homework_id, child_id),
-    ).fetchone()
-    if row is None:
-        raise NotFound("Такого задания нет.")
     fresh = clean_multiline_text(text, field="Задание", max_length=HOMEWORK_TEXT_MAX)
-    conn.execute(
+    changed = conn.execute(
         "UPDATE homework SET due_date = ?, text = ?,"
-        " task_id = CASE WHEN ? THEN task_id ELSE NULL END"
+        " task_id = CASE WHEN text = ? THEN task_id ELSE NULL END"
         " WHERE id = ? AND child_id = ?",
         (
             clean_date(due_date, field="Срок"),
             fresh,
-            int(fresh == row["text"]),
+            fresh,
             homework_id,
             child_id,
         ),
     )
     conn.commit()
+    if changed.rowcount != 1:
+        raise NotFound("Такого задания нет.")
 
 
 def list_homework(
@@ -131,16 +131,37 @@ def set_homework_status(
 
 
 def link_homework_to_task(
-    conn: sqlite3.Connection, homework_id: int, child_id: int, task_id: int
+    conn: sqlite3.Connection, homework_id: int, child_id: int, task_id: int, *, commit: bool = True,
 ) -> None:
     """Разбор, открытый из домашки, остаётся связан с ней — для дашборда."""
     updated = conn.execute(
         "UPDATE homework SET task_id = ? WHERE id = ? AND child_id = ?",
         (task_id, homework_id, child_id),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
     if updated.rowcount != 1:
         raise NotFound("Такого задания нет.")
+
+
+def task_for_homework(conn: sqlite3.Connection, homework_id: int, child_id: int, moment: datetime) -> int:
+    """Читает условие и связывает задачу одним изменением, до вызова модели."""
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT text, subject_id, task_id FROM homework WHERE id = ? AND child_id = ?",
+            (homework_id, child_id),
+        ).fetchone()
+        if row is None:
+            raise NotFound("Такого задания нет.")
+        if row["task_id"] is not None:
+            return int(row["task_id"])
+        task_id = add_task(
+            conn, child_id, row["text"], moment, subject_id=row["subject_id"],
+            chapter_id=chapter_for_context(conn, row["subject_id"], None), commit=False,
+        )
+        link_homework_to_task(conn, homework_id, child_id, task_id, commit=False)
+        return task_id
 
 
 def current_chapters(conn: sqlite3.Connection, subject_id: int) -> list[sqlite3.Row]:
@@ -156,7 +177,7 @@ def current_chapters(conn: sqlite3.Connection, subject_id: int) -> list[sqlite3.
             "SELECT ch.id, ch.title, ch.text, b.title AS book_title"
             " FROM chapter ch JOIN textbook b ON b.id = ch.textbook_id"
             " WHERE b.subject_id = ? AND b.kind = 'textbook' AND ch.is_current = 1"
-            " AND b.outline_needs_review = 0"
+            " AND b.outline_needs_review = 0 AND ch.outline_retired = 0"
             " ORDER BY ch.id",
             (subject_id,),
         )
@@ -172,6 +193,8 @@ def make_quiz(
     chapter_id: int | None = None,
     pick_current: bool = True,
     count: int = 5,
+    topic_id: int | None = None,
+    preparation_mark_id: int | None = None,
 ) -> int:
     """Тест по ОДНОЙ главе, а не по строке из склеенных названий.
 
@@ -186,12 +209,17 @@ def make_quiz(
     первой, и «Где буксует» показывала не ту тему.
     """
     subject = own_subject(conn, child_id, subject_id)
+    if preparation_mark_id is not None:
+        from app.tutor.preparation import preparable_chapter
+
+        preparable_chapter(conn, child_id, preparation_mark_id, chapter_id, subject_id=subject_id)
     chapters = current_chapters(conn, subject_id)
     if chapter_id is not None:
         chosen = conn.execute(
             "SELECT ch.id, ch.title, ch.text FROM chapter ch"
             " JOIN textbook b ON b.id = ch.textbook_id"
-            " WHERE ch.id = ? AND b.subject_id = ?",
+            " WHERE ch.id = ? AND b.subject_id = ? AND b.kind = 'textbook'"
+            " AND b.outline_needs_review = 0 AND ch.outline_retired = 0",
             (chapter_id, subject_id),
         ).fetchone()
         if chosen is None:
@@ -234,21 +262,30 @@ def make_quiz(
     except LLMUnavailable as error:
         raise Invalid("Помощник сейчас не отвечает — тест не составлен.") from error
 
-    items = _parse_items(reply.text, max_statement=HOMEWORK_TEXT_MAX)[:count]
+    items = _parse_items(reply.text, max_statement=HOMEWORK_TEXT_MAX, max_answer=TITLE_MAX)[:count]
     if not items:
         raise Invalid("Не получилось составить тест. Попробуйте ещё раз.")
 
     # Тема вопросов — та самая глава, по тексту которой они составлены: иначе
     # результат теста некуда записать, и «Где буксует» оставалась пустой.
-    topic_id = ensure_topic(conn, subject_id, chosen["id"] if chosen is not None else None)
     with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        selected_chapter = chosen["id"] if chosen is not None else None
+        if preparation_mark_id is not None:
+            preparable_chapter(conn, child_id, preparation_mark_id, chapter_id, subject_id=subject_id)
+        if topic_id is None:
+            topic_id = _ensure_topic(conn, subject_id, selected_chapter)
+        else:
+            selected = topic_of(conn, child_id, topic_id)
+            if selected["subject_id"] != subject_id or selected["chapter_id"] != selected_chapter:
+                raise Invalid("Тема изменилась. Открой список повторения заново.")
         quiz_id = conn.execute(
             "INSERT INTO quiz (child_id, subject_id, chapter_id, created_at)"
             " VALUES (?, ?, ?, ?)",
             (
                 child_id,
                 subject_id,
-                chosen["id"] if chosen is not None else None,
+                selected_chapter,
                 moment.isoformat(),
             ),
         ).lastrowid
@@ -256,7 +293,7 @@ def make_quiz(
             conn.execute(
                 "INSERT INTO quiz_item (quiz_id, topic_id, statement, answer)"
                 " VALUES (?, ?, ?, ?)",
-                (quiz_id, topic_id, item["statement"], item["answer"][:TITLE_MAX]),
+                (quiz_id, topic_id, item["statement"], item["answer"]),
             )
     return int(quiz_id)
 
@@ -292,8 +329,10 @@ def answer_quiz_item(
     ).fetchone()
     if item is None or item["child_id"] != child_id:
         raise NotFound("Такого вопроса нет.")
-    if item["answered_at"] is not None:
+    if item["answered_at"] is not None or item["correct"] is not None:
         return bool(item["correct"])
+    if not can_check(item["answer"]):
+        raise Invalid("Этот вопрос можно разобрать с помощником или пропустить без штрафа.")
 
     given = clean_multiline_text(given, field="Ответ", max_length=TITLE_MAX)
     correct = numbers.same_answer(given, item["answer"])
@@ -303,7 +342,7 @@ def answer_quiz_item(
         conn.execute("BEGIN IMMEDIATE")
         recorded = conn.execute(
             "UPDATE quiz_item SET given = ?, correct = ?, answered_at = ?"
-            " WHERE id = ? AND answered_at IS NULL",
+            " WHERE id = ? AND answered_at IS NULL AND correct IS NULL",
             (given, int(correct), today.isoformat(), item_id),
         )
         if recorded.rowcount == 1 and item["topic_id"] is not None:
@@ -317,6 +356,24 @@ def answer_quiz_item(
             ).fetchone()["correct"]
         )
     return correct
+
+
+def skip_uncheckable_item(
+    conn: sqlite3.Connection, quiz_id: int, item_id: int, child_id: int, today: date,
+) -> None:
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        item = conn.execute(
+            "SELECT qi.answer, qi.answered_at, qi.correct FROM quiz_item qi JOIN quiz q ON q.id = qi.quiz_id"
+            " WHERE qi.id = ? AND q.id = ? AND q.child_id = ?",
+            (item_id, quiz_id, child_id),
+        ).fetchone()
+        if item is None:
+            raise NotFound("Такого вопроса нет.")
+        if not item["answered_at"] and item["correct"] is None:
+            if can_check(item["answer"]):
+                raise Invalid("На этот вопрос можно ответить.")
+            conn.execute("UPDATE quiz_item SET answered_at = ? WHERE id = ?", (today.isoformat(), item_id))
 
 
 def task_for_quiz_item(
@@ -355,7 +412,7 @@ def task_for_quiz_item(
         moment,
         subject_id=item["subject_id"],
         chapter_id=item["chapter_id"],
-        answer=item["answer"],
+        answer=item["answer"] if can_check(item["answer"]) else None,
     )
     with conn:
         linked = conn.execute(
@@ -387,8 +444,10 @@ def list_quizzes(
         conn.execute(
             "SELECT q.*, s.name AS subject_name,"
             " (SELECT COUNT(*) FROM quiz_item WHERE quiz_id = q.id) AS total,"
-            " (SELECT COALESCE(SUM(correct), 0) FROM quiz_item WHERE quiz_id = q.id)"
-            " AS right_ones, (SELECT COUNT(*) FROM quiz_item WHERE quiz_id = q.id AND given IS NOT NULL) AS answered"
+            " (SELECT COALESCE(SUM(correct), 0) FROM quiz_item WHERE quiz_id = q.id) AS right_ones,"
+            " (SELECT COUNT(*) FROM quiz_item WHERE quiz_id = q.id"
+            "  AND (answered_at IS NOT NULL OR correct IS NOT NULL)) AS answered,"
+            " (SELECT COUNT(*) FROM quiz_item WHERE quiz_id = q.id AND correct IS NOT NULL) AS graded"
             " FROM quiz q LEFT JOIN subject s ON s.id = q.subject_id"
             " WHERE q.child_id = ? ORDER BY q.id DESC LIMIT ? OFFSET ?",
             (child_id, limit, offset),

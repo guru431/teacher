@@ -2,7 +2,7 @@
 
 `docs/data-lifecycle.md` запрещает мультимодальный ввод, пока не выполнены
 пункты «до первой фотографии **в облако**». Здесь облака нет вовсе: снимок
-читает роль `local-vision` шлюза, запись — Whisper; и веса, и шлюз стоят на `model-host`,
+читает роль `local-vision` шлюза, запись — служба диктовки; сервисы стоят на `model-host`,
 все машины в домашней сети. Поэтому применимы не все
 пункты чек-листа, а те, что применимы, выполнены: оригинал удаляется сразу
 после распознавания, срок хранения — настройка родителя, распознанный текст
@@ -21,17 +21,19 @@ import mimetypes
 import os
 import shutil
 import sqlite3
-import urllib.error
 import urllib.request
 import uuid
 from base64 import b64encode
+from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from http.client import HTTPException
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from app.deletion import DeletionChanged, confirmation_stamp, record_identity
 from app.errors import Invalid
-from app.llm import GATEWAY_URL, KEY_ENV, LLMUnavailable, ask
+from app.llm import KEY_ENV, GatewayConfigurationError, LLMUnavailable, ask, gateway_base_url
 
 log = logging.getLogger("teacher.vision")
 
@@ -44,7 +46,6 @@ log = logging.getLogger("teacher.vision")
 # Хост — тот же, что у ролей (`LLM_GATEWAY_URL`), а не свой литерал: шлюз один,
 # и при его переезде адрес из окружения менял бы модели, а голос оставался бы
 # на прежней машине.
-WHISPER_URL = urlsplit(GATEWAY_URL)._replace(path="/speech/lite/transcriptions").geturl()
 WHISPER_TIMEOUT = 180
 # Контракт OpenAI-совместимый: поле `model` шлём, служба диктовки его принимает и не читает.
 WHISPER_MODEL = "whisper-1"
@@ -66,6 +67,9 @@ DOCUMENT_SUFFIXES = {".pdf", ".txt", ".md", ".csv"}
 DOCUMENT_TEXT_MAX = 4000
 # Куда что кладётся — и во временном каталоге рядом с базой, и на шаре.
 _FOLDERS = {"image": "photos", "audio": "voice", "document": "docs"}
+# Запрос ограничен бюджетом значительно меньше часа. Если его процесс исчез,
+# ночная уборка подберёт зарегистрированный путь после этого срока.
+_STAGING_LEASE = timedelta(hours=1)
 
 READ_TASK = (
     "На фотографии — школьное задание. Перепиши текст задачи дословно, как он"
@@ -116,7 +120,8 @@ def _checked_suffix(filename: str, allowed: set[str], what: str) -> str:
 
 
 def store_upload(
-    data: bytes, filename: str, files_root: Path, *, kind: str
+    data: bytes, filename: str, files_root: Path, *, kind: str,
+    conn: sqlite3.Connection | None = None, moment: datetime | None = None,
 ) -> Path:
     """Положить присланный файл в свой каталог под собственным именем.
 
@@ -142,8 +147,30 @@ def store_upload(
     target_dir = files_root / _FOLDERS[kind]
     target_dir.mkdir(parents=True, exist_ok=True)
     target = target_dir / f"{uuid.uuid4().hex}{suffix}"
-    target.write_bytes(data)
+    if conn is not None and moment is not None:
+        _register_original(conn, target, moment)
+    try:
+        target.write_bytes(data)
+    except OSError:
+        drop_original(target, conn=conn, moment=moment)
+        raise
     return target
+
+
+def _register_original(conn: sqlite3.Connection, path: Path, moment: datetime) -> None:
+    with conn:
+        conn.execute(
+            "INSERT INTO pending_file_delete (path, created_at, available_at) VALUES (?, ?, ?)",
+            (str(path), moment.isoformat(), (moment + _STAGING_LEASE).isoformat()),
+        )
+
+
+def publish_original(conn: sqlite3.Connection, path: str | Path) -> None:
+    """Снять временную регистрацию в транзакции, которая прикрепляет файл."""
+    conn.execute(
+        "DELETE FROM pending_file_delete WHERE path = ? AND available_at IS NOT NULL",
+        (str(path),),
+    )
 
 
 def keep_original(
@@ -177,6 +204,7 @@ def keep_original(
 
     target_dir = files_root / _FOLDERS[kind]
     target = target_dir / staged.name
+    _register_original(conn, target, moment)
 
     def move() -> str:
         target_dir.mkdir(parents=True, exist_ok=True)
@@ -189,6 +217,9 @@ def keep_original(
         with conn:
             _remember_to_erase(conn, [str(target), str(staged)], moment)
         erase_pending(conn, moment)
+    else:
+        with conn:
+            publish_original(conn, staged)
     return kept
 
 
@@ -237,6 +268,16 @@ def transcribe(path: Path, *, timeout: float | None = None) -> str:
     опускает. Две записи по 179 секунд укладывались в проверку «осталось ли
     время» и давали 358 — больше, чем держит Apache.
     """
+    key = os.environ.get(KEY_ENV, "").strip()
+    if not key:
+        log.error("служба диктовки: %s не задан", KEY_ENV)
+        raise Invalid("Служба диктовки не настроена. Пока напечатайте задачу текстом.")
+    try:
+        gateway = urlsplit(gateway_base_url())
+    except GatewayConfigurationError as error:
+        log.error("служба диктовки: %s", error)
+        raise Invalid("Служба диктовки не настроена. Пока напечатайте задачу текстом.") from error
+    url = gateway._replace(path="/speech/lite/transcriptions").geturl()
     boundary = uuid.uuid4().hex
     mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
     parts = [
@@ -257,11 +298,11 @@ def transcribe(path: Path, *, timeout: float | None = None) -> str:
     parts.append(f"--{boundary}--\r\n".encode())
     body = b"".join(parts)
     request = urllib.request.Request(
-        WHISPER_URL,
+        url,
         data=body,
         headers={
             "Content-Type": f"multipart/form-data; boundary={boundary}",
-            "Authorization": f"Bearer {os.environ.get(KEY_ENV, '').strip()}",
+            "Authorization": f"Bearer {key}",
         },
     )
     waiting = WHISPER_TIMEOUT if timeout is None else min(WHISPER_TIMEOUT, timeout)
@@ -272,8 +313,8 @@ def transcribe(path: Path, *, timeout: float | None = None) -> str:
     try:
         with urllib.request.urlopen(request, timeout=waiting) as response:
             payload = json.loads(response.read().decode("utf-8"))
-    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as error:
-        log.warning("whisper не ответил (%s)", type(error).__name__)
+    except (OSError, HTTPException, ValueError) as error:
+        log.warning("служба диктовки не ответила (%s)", type(error).__name__)
         raise Invalid(unreadable) from error
 
     # Валидный JSON — ещё не ответ службы: заглушка прокси или сменившийся
@@ -293,7 +334,7 @@ def kind_of(filename: str) -> str:
     """К какому виду отнести присланный файл — по расширению.
 
     Вид определяет, чем распознавать: снимок читает модель, запись —
-    Whisper, документ разбирается без модели вовсе.
+    службы диктовки, документ разбирается без модели.
     """
     suffix = Path(filename or "").suffix.lower()
     if suffix in IMAGE_SUFFIXES:
@@ -349,9 +390,23 @@ def read_document(path: Path) -> str:
     return text[:DOCUMENT_TEXT_MAX]
 
 
-def drop_original(path: Path) -> None:
+def drop_original(
+    path: Path, *, conn: sqlite3.Connection | None = None, moment: datetime | None = None
+) -> None:
     """Оригинал удаляется сразу после распознавания — так обещано родителю."""
-    path.unlink(missing_ok=True)
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        if conn is None or moment is None:
+            raise
+        from app.deletion import _remember_to_erase
+        with conn:
+            _remember_to_erase(conn, [str(path)], moment)
+        log.warning("временный оригинал поставлен в очередь на стирание")
+    else:
+        if conn is not None:
+            with conn:
+                publish_original(conn, path)
 
 
 def attachments_of(conn: sqlite3.Connection, task_id: int) -> list[sqlite3.Row]:
@@ -492,8 +547,28 @@ def compact(conn: sqlite3.Connection) -> None:
     conn.execute("VACUUM")
 
 
+def _child_media_paths(conn: sqlite3.Connection, child_id: int) -> list[sqlite3.Row]:
+    return list(conn.execute(
+        "SELECT id, 'снимки старого образца' AS kind, image_path AS path FROM task"
+        " WHERE child_id = ? AND image_path IS NOT NULL"
+        " UNION ALL"
+        " SELECT a.id, a.kind, a.path FROM attachment a JOIN task t ON t.id = a.task_id"
+        " WHERE t.child_id = ? AND a.path IS NOT NULL ORDER BY kind, id",
+        (child_id, child_id),
+    ))
+
+
+def _media_stamp(conn: sqlite3.Connection, child_id: int, rows: list[sqlite3.Row]) -> str:
+    return confirmation_stamp(record_identity(conn, "child", child_id), [list(row) for row in rows])
+
+
+def media_deletion_preview(conn: sqlite3.Connection, child_id: int) -> tuple[dict[str, int], str]:
+    rows = _child_media_paths(conn, child_id)
+    return dict(Counter(row["kind"] for row in rows)), _media_stamp(conn, child_id, rows)
+
+
 def forget_child_media(
-    conn: sqlite3.Connection, child_id: int, moment: datetime
+    conn: sqlite3.Connection, child_id: int, moment: datetime, *, stamp: str | None = None
 ) -> int:
     """Удалить все снимки ребёнка сейчас, не дожидаясь срока.
 
@@ -505,16 +580,9 @@ def forget_child_media(
 
     with conn:
         conn.execute("BEGIN IMMEDIATE")
-        rows = list(
-            conn.execute(
-                "SELECT id, image_path AS path FROM task"
-                " WHERE child_id = ? AND image_path IS NOT NULL"
-                " UNION ALL"
-                " SELECT a.id, a.path FROM attachment a JOIN task t ON t.id = a.task_id"
-                " WHERE t.child_id = ? AND a.path IS NOT NULL",
-                (child_id, child_id),
-            )
-        )
+        rows = _child_media_paths(conn, child_id)
+        if stamp is not None and stamp != _media_stamp(conn, child_id, rows):
+            raise DeletionChanged("Список файлов изменился. Проверьте его перед удалением.")
         conn.execute(
             "UPDATE task SET image_path = NULL, original_kept = 0 WHERE child_id = ?",
             (child_id,),
@@ -545,8 +613,8 @@ def export_child_data(conn: sqlite3.Connection, child_id: int) -> dict:
     предмета, — и «выгрузить всё» на деле означало «выгрузить то, что лежит в
     таблицах с колонкой child_id».
     """
-    def rows(query: str, *extra: int) -> list[dict]:
-        return [dict(row) for row in conn.execute(query, (child_id, *extra))]
+    def rows(query: str) -> list[dict]:
+        return [dict(row) for row in conn.execute(query, (child_id,))]
 
     child = conn.execute("SELECT * FROM child WHERE id = ?", (child_id,)).fetchone()
     return {
@@ -557,8 +625,8 @@ def export_child_data(conn: sqlite3.Connection, child_id: int) -> dict:
             " LEFT JOIN subject s ON s.teacher_id = t.id"
             " LEFT JOIN schedule_slot sl ON sl.teacher_id = t.id"
             " LEFT JOIN schedule_period p ON p.id = sl.period_id"
-            " WHERE s.child_id = ? OR p.child_id = ?",
-            child_id,
+            " LEFT JOIN schedule_override o ON o.new_teacher_id = t.id"
+            " WHERE s.child_id = ?1 OR p.child_id = ?1 OR o.child_id = ?1",
         ),
         "учебники": rows(
             "SELECT b.* FROM textbook b JOIN subject s ON s.id = b.subject_id"
@@ -600,6 +668,10 @@ def export_child_data(conn: sqlite3.Connection, child_id: int) -> dict:
             "SELECT p.* FROM practice_item p JOIN task t ON t.id = p.task_id"
             " WHERE t.child_id = ?"
         ),
+        "дни_практики": rows(
+            "SELECT d.* FROM practice_active_day d JOIN practice_item p ON p.id = d.item_id"
+            " JOIN task t ON t.id = p.task_id WHERE t.child_id = ?"
+        ),
         "ответы_на_тесты": rows(
             "SELECT qi.* FROM quiz_item qi JOIN quiz q ON q.id = qi.quiz_id"
             " WHERE q.child_id = ?"
@@ -612,6 +684,14 @@ def export_child_data(conn: sqlite3.Connection, child_id: int) -> dict:
         ),
         "замены_в_расписании": rows("SELECT * FROM schedule_override WHERE child_id = ?"),
         "метки_на_уроках": rows("SELECT * FROM lesson_mark WHERE child_id = ?"),
+        "подготовка_к_контрольным": rows(
+            "SELECT p.* FROM preparation p JOIN lesson_mark m ON m.id = p.mark_id"
+            " WHERE m.child_id = ?"
+        ),
+        "главы_в_подготовке": rows(
+            "SELECT c.* FROM preparation_chapter c JOIN preparation p ON p.id = c.preparation_id"
+            " JOIN lesson_mark m ON m.id = p.mark_id WHERE m.child_id = ?"
+        ),
         "события": rows("SELECT * FROM event WHERE child_id = ?"),
         # Пароль в выгрузку не идёт: это не данные о ребёнке, а ключ от них.
         "вход": rows("SELECT id, login, role, created_at FROM account WHERE child_id = ?"),

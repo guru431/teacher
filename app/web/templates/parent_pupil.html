@@ -87,10 +87,7 @@
     <div class="book-block">
       {% if textbook['outline_needs_review'] %}
       <p class="warn-inline">Издание или файл изменились. Сверьте все сохранённые главы и текущую отметку с новой книгой; история сохранена.</p>
-      <form method="post" action="{{ base }}/parent/textbooks/{{ textbook['id'] }}/confirm-outline">
-        <input type="hidden" name="stamp" value="{{ outline_identity_of(textbook) }}">
-        <button class="button button-soft button-tiny" type="submit">Оглавление и текущая глава проверены</button>
-      </form>
+      <a class="button button-soft button-tiny" href="{{ base }}/parent/textbooks/{{ textbook['id'] }}/outline-review">Сверить оглавления</a>
       {% endif %}
       <div class="book-head">
         <div>

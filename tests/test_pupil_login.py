@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime
 
+from tests.conftest import confirmation_form
 NOW = datetime(2026, 8, 19, 12, 0, tzinfo=UTC)
 
 
@@ -65,7 +66,8 @@ def test_child_login_cannot_be_deleted_on_its_own(client, parent_login, conn_fac
 def test_deleting_the_pupil_takes_the_login_with_it(client, parent_login, conn_factory):
     parent_login()
 
-    client.post("/parent/delete/child/1", follow_redirects=False)
+    path = "/parent/delete/child/1"
+    client.post(path, data=confirmation_form(client.get(path)), follow_redirects=False)
 
     with conn_factory() as conn:
         assert conn.execute("SELECT COUNT(*) FROM account WHERE child_id = 1").fetchone()[0] == 0
@@ -82,7 +84,8 @@ def test_parent_login_is_still_deletable(client, parent_login, conn_factory):
     with conn_factory() as conn:
         papa = conn.execute("SELECT id FROM account WHERE login = 'papa'").fetchone()["id"]
 
-    removed = client.post(f"/parent/delete/account/{papa}", follow_redirects=False)
+    path = f"/parent/delete/account/{papa}"
+    removed = client.post(path, data=confirmation_form(client.get(path)), follow_redirects=False)
 
     assert removed.status_code == 303
     with conn_factory() as conn:

@@ -1,7 +1,7 @@
 """Эксплуатация: кэш страниц, готовность и резервные копии."""
 
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urljoin
 
@@ -204,6 +204,41 @@ def test_ready_notices_missing_migrations(client, settings_env, tmp_path, fresh_
     problems = _problems(settings_env, fresh, backup_dir=fresh_backup.backup_dir)
 
     assert "migrations" in problems
+
+
+def test_readiness_rejects_an_empty_migration_set_and_a_newer_db(client, tmp_path):
+    from app.health import _database_problem
+    from app.config import get_settings
+    from app.db import connect
+
+    db_path = get_settings().db_path
+    empty = tmp_path / "empty-migrations"
+    empty.mkdir()
+    assert _database_problem(db_path, empty) == "migrations"
+    assert _database_problem(db_path, empty / "missing") == "migrations"
+    conn = connect(db_path)
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)",
+                ("999_newer.sql", STAMP.isoformat()),
+            )
+        assert _database_problem(db_path, MIGRATIONS) == "migrations"
+    finally:
+        conn.close()
+
+
+def test_pruning_preserves_latest_dated_copy_even_with_unrelated_matches(tmp_path):
+    from app.backup import _prune
+
+    newest = tmp_path / "teacher-20260801-120000-before-027.db"
+    old = tmp_path / "teacher-20260701-120000.db"
+    unrelated = tmp_path / "teacher-other.db"
+    for path in (old, newest, unrelated):
+        path.touch()
+    assert _prune(tmp_path, 0, STAMP + timedelta(days=60)) == []
+    assert _prune(tmp_path, 14, STAMP + timedelta(days=60)) == [old]
+    assert newest.exists() and unrelated.exists()
 
 
 def test_ready_notices_a_missing_backup(client):

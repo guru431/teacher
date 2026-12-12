@@ -4,6 +4,8 @@
 «Виленкин математика 5 класс» он первой строкой отдаёт нужную рабочую тетрадь.
 """
 
+from pathlib import Path
+
 import pytest
 
 from app.books.search import (
@@ -13,6 +15,11 @@ from app.books.search import (
     parse_catalogue,
 )
 from app.errors import Invalid
+from tests.conftest import PDF_BYTES
+
+
+def _download_test_pdf(url, target, *, page_url=None):
+    return target.write_bytes(PDF_BYTES)
 
 SEARCH_PAGE = """
 <div class="searchitem">
@@ -291,6 +298,15 @@ def test_file_is_attached_only_when_the_edition_is_confirmed(
     assert answer.status_code == 303
     assert attached == {"url": "https://example.org/1.pdf", "book": book}
 
+    def failed_attach(*args, **kwargs):
+        raise Invalid("Файл по этой ссылке не скачался.")
+
+    monkeypatch.setattr("app.web.routes_parent.attach_from_url", failed_attach)
+    page = client.post(f"/parent/books/{book}/find", data={"child_id": "1"})
+    assert page.status_code == 200
+    assert "ISBN совпал, но файл не удалось приложить автоматически" in page.text
+    assert "https://example.org/1.pdf" in page.text
+
 
 def test_isbn_on_the_page_is_matched_whatever_the_hyphens(client):
     """ISBN на странице каталога расставлен дефисами как попало."""
@@ -528,12 +544,12 @@ def test_a_workbook_is_created_from_the_catalogue(client, parent_login, conn_fac
         lambda url, isbn: Look(file_urls=("https://example.org/t.pdf",), isbn_matches=False),
     )
     attached = []
-    monkeypatch.setattr(
-        "app.web.routes_parent.attach_from_url",
-        lambda conn, book_id, url, root, moment, page_url=None: attached.append(
-            (book_id, url, page_url)
-        ),
-    )
+
+    def fake_fetch(url, target, *, page_url=None):
+        attached.append((url, page_url))
+        return _download_test_pdf(url, target)
+
+    monkeypatch.setattr("app.books.search.fetch_pdf_to", fake_fetch)
     parent_login()
 
     answer = client.post(
@@ -553,8 +569,9 @@ def test_a_workbook_is_created_from_the_catalogue(client, parent_login, conn_fac
     assert len(books) == 1
     assert books[0]["kind"] == "workbook"
     assert books[0]["title"] == "Математика. 5 класс. Рабочая тетрадь - Ткачева М.В."
+    assert Path(books[0]["file_path"]).read_bytes() == PDF_BYTES
     assert attached == [
-        (books[0]["id"], "https://example.org/t.pdf", "https://example.org/20483.html")
+        ("https://example.org/t.pdf", "https://example.org/20483.html")
     ]
 
 
@@ -573,10 +590,7 @@ def test_two_parts_become_two_records(client, parent_login, conn_factory, monkey
             isbn_matches=False,
         ),
     )
-    monkeypatch.setattr(
-        "app.web.routes_parent.attach_from_url",
-        lambda conn, book_id, url, root, moment, page_url=None: None,
-    )
+    monkeypatch.setattr("app.books.search.fetch_pdf_to", _download_test_pdf)
     parent_login()
 
     client.post(
@@ -593,6 +607,39 @@ def test_two_parts_become_two_records(client, parent_login, conn_factory, monkey
             )
         ]
     assert titles == ["Тетрадь. Часть 1", "Тетрадь. Часть 2"]
+
+
+def test_failed_second_part_leaves_no_companion_and_can_be_retried(
+    client, parent_login, conn_factory, monkeypatch, settings_env,
+):
+    from app.books.search import Look
+    from app.config import get_settings
+    from app.profile.store import add_subject
+
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Математика", year=2026)
+    files = ("https://example.org/p1.pdf", "https://example.org/p2.pdf")
+    monkeypatch.setattr("app.web.routes_parent.look_at", lambda *args: Look(files, False))
+
+    def download_with_failure(url, target, *, page_url=None):
+        with conn_factory() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM textbook").fetchone()[0] == 0
+        if url == files[1]:
+            raise Invalid("Вторая часть не скачалась.")
+        return _download_test_pdf(url, target)
+
+    monkeypatch.setattr("app.books.search.fetch_pdf_to", download_with_failure)
+    parent_login()
+    route = f"/parent/subjects/{subject}/companion"
+    form = {"page_url": "https://example.org/book.html", "title": "Тетрадь"}
+    assert client.post(route, data=form).status_code == 400
+    assert not list((get_settings().files_root / "textbooks").glob("*.pdf"))
+    monkeypatch.setattr("app.books.search.fetch_pdf_to", _download_test_pdf)
+    assert client.post(route, data=form, follow_redirects=False).status_code == 303
+    with conn_factory() as conn:
+        books = conn.execute("SELECT file_path, parse_status FROM textbook ORDER BY id").fetchall()
+    assert [row["parse_status"] for row in books] == ["failed", "failed"]
+    assert all(Path(row["file_path"]).is_file() for row in books)
 
 
 def test_a_page_without_files_says_so(client, parent_login, conn_factory, monkeypatch):
@@ -827,10 +874,7 @@ def test_a_test_book_is_looked_for_and_created(client, parent_login, conn_factor
         "app.web.routes_parent.look_at",
         lambda url, isbn: Look(file_urls=("https://example.org/t.pdf",), isbn_matches=False),
     )
-    monkeypatch.setattr(
-        "app.web.routes_parent.attach_from_url",
-        lambda conn, book_id, url, root, moment, page_url=None: None,
-    )
+    monkeypatch.setattr("app.books.search.fetch_pdf_to", _download_test_pdf)
     parent_login()
 
     page = client.post(f"/parent/books/{book}/companion", data={"child_id": "1", "kind": "tests"})

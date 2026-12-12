@@ -1,6 +1,6 @@
 <!doctype html>
 {% set appearance = child if child and not is_parent else request.state.account_view|default({}) %}
-<html lang="ru" class="theme-{{ appearance['theme']|default('light') }} density-{{ appearance['density']|default('comfortable') }}{% if 'text-large' in view_classes|default('') %} text-large{% endif %}">
+<html lang="ru" class="theme-{{ appearance['theme']|default('light') }} density-{{ appearance['density']|default('comfortable') }}{% if 'text-large' in view_classes|default('') %} text-large{% endif %}{% if 'motion-calm' in view_classes|default('') %} motion-calm{% endif %}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">

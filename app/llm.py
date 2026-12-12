@@ -21,10 +21,11 @@ import logging
 import os
 import sqlite3
 import time
-import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from datetime import date, timedelta
+from http.client import HTTPException
+from urllib.parse import urlsplit
 
 from app.clock import day_starts_at, now, today as local_today
 from app.features import note_role
@@ -38,8 +39,6 @@ log = logging.getLogger("teacher.llm")
 #
 # Потребитель знает адрес, свой ключ и ИМЯ РОЛИ. Какая модель стоит за ролью,
 # решает the gateway configuration.
-GATEWAY_URL = (os.environ.get("LLM_GATEWAY_URL")
-               or "http://gateway.example.com:4000/v1").rstrip("/") + "/chat/completions"
 KEY_ENV = "GATEWAY_KEY_TEACHER"
 # Кто считает токены — рядом с адресом, чтобы менялось вместе с ним. Пока
 # модуль ходил в Ollama напрямую, в `llm_usage.provider` писалось «ollama», и
@@ -112,6 +111,35 @@ def spent_today(conn: sqlite3.Connection, today: str) -> float:
     return float(total)
 
 
+class GatewayConfigurationError(RuntimeError):
+    """Адрес шлюза отсутствует или некорректен."""
+
+
+def gateway_base_url() -> str:
+    url = os.environ.get("LLM_GATEWAY_URL", "").strip().rstrip("/")
+    try:
+        parts = urlsplit(url)
+        if (parts.scheme in ("http", "https") and parts.hostname and not parts.username
+                and parts.password is None and not parts.query and not parts.fragment):
+            parts.port  # Проверка формата порта без запроса к шлюзу.
+            return url
+    except ValueError:
+        pass
+    raise GatewayConfigurationError("Задайте LLM_GATEWAY_URL — адрес шлюза с путём /v1.")
+
+
+def budget_status(conn: sqlite3.Connection, day: date, *, chargeable: bool = True) -> str | None:
+    uncertain = conn.execute(
+        "SELECT 1 FROM llm_unaccounted WHERE created_at >= ? AND created_at < ? LIMIT 1",
+        (day_starts_at(day), day_starts_at(day + timedelta(days=1))),
+    ).fetchone()
+    if uncertain:
+        return "дневной бюджет закрыт: расход одного из вызовов неизвестен"
+    if chargeable and spent_today(conn, day.isoformat()) >= DAILY_LIMIT_USD:
+        return "дневной лимит расхода исчерпан"
+    return None
+
+
 def _price(model: str) -> tuple[float, float] | None:
     return PRICES.get(model)
 
@@ -145,29 +173,29 @@ def ask(
         # Fail-closed: неизвестная цена — это не «бесплатно», а «неизвестно».
         raise LLMUnavailable(f"для модели {model} не задана цена — вызов отменён")
 
-    today = local_today().isoformat()
-    day = date.fromisoformat(today)
-    uncertain = conn.execute(
-        "SELECT 1 FROM llm_unaccounted WHERE created_at >= ? AND created_at < ? LIMIT 1",
-        (day_starts_at(day), day_starts_at(day + timedelta(days=1))),
-    ).fetchone()
-    if uncertain:
-        raise LLMUnavailable("расход одного из вызовов неизвестен — дневной бюджет закрыт")
     # Предел — потолок с припуском, а не точная граница: расход известен только
     # после ответа, поэтому одновременные вызовы проходят проверку до того, как
     # первый из них запишет стоимость. Перебор ограничен числом одновременных
     # вызовов (в семье это единицы) на цену одного — центы при пределе в доллар.
     # Резервировать оценку до вызова значило бы завести отдельные строки-брони,
     # их исправление после ответа и уборку тех, на которые ответ не пришёл.
-    if price != (0.0, 0.0) and spent_today(conn, today) >= DAILY_LIMIT_USD:
-        raise LLMUnavailable("дневной лимит расхода исчерпан")
+    budget = budget_status(conn, local_today(), chargeable=price != (0.0, 0.0))
+    if budget:
+        raise LLMUnavailable(budget)
 
     key = os.environ.get(KEY_ENV, "").strip()
     if not key:
         # Без ключа шлюз ответит 401 после сетевого похода; отказ на месте
         # честнее и не заставляет ребёнка ждать таймаут.
         log.warning("llm: %s не задан — вызов роли %s отменён", KEY_ENV, role)
+        note_role(conn, role, ok=False, moment=now())
         raise LLMUnavailable("помощник сейчас не отвечает")
+    try:
+        url = gateway_base_url() + "/chat/completions"
+    except GatewayConfigurationError as error:
+        log.error("llm: %s", error)
+        note_role(conn, role, ok=False, moment=now())
+        raise LLMUnavailable("помощник сейчас не настроен") from error
 
     payload = {
         "model": model,
@@ -183,7 +211,7 @@ def ask(
     started = time.monotonic()
     try:
         request = urllib.request.Request(
-            GATEWAY_URL,
+            url,
             data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json",
                      "Authorization": f"Bearer {key}"},
@@ -191,9 +219,7 @@ def ask(
         waiting = TIMEOUT_SECONDS if timeout is None else min(TIMEOUT_SECONDS, timeout)
         with urllib.request.urlopen(request, timeout=waiting) as response:
             body = json.loads(response.read().decode("utf-8"))
-    except (
-        urllib.error.URLError, TimeoutError, OSError, ValueError
-    ) as error:
+    except (HTTPException, OSError, ValueError) as error:
         # В журнал — тип и роль, без текста задачи: он школьный, но всё же детский.
         log.warning("llm: роль %s, модель %s не ответила (%s)", role, model, type(error).__name__)
         # Исход настоящей операции — то, из чего экран «Система» узнаёт,

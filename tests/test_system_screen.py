@@ -1,6 +1,6 @@
 """Панель «Система»: владелец должен заметить протухшую копию до того, как она понадобится."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 NOW = datetime(2026, 9, 16, 10, 0, tzinfo=UTC)
 
@@ -42,6 +42,40 @@ def test_system_screen_does_not_leak_paths_or_keys(client, parent_login):
 
     assert "TEACHER_" not in page.text
     assert "/opt/other-apps" not in page.text
+
+
+def test_backup_staleness_matches_readiness_at_the_exact_boundary(
+    client, parent_login, monkeypatch,
+):
+    from app.backup import backup_database
+    from app.config import get_settings
+    import app.main
+    from app.web import routes_parent
+
+    parent_login()
+    settings = get_settings()
+    backup_database(settings.db_path, settings.backup_dir, NOW)
+    moment = NOW + timedelta(hours=48)
+    monkeypatch.setattr(app.main, "now", lambda: moment)
+    monkeypatch.setattr(routes_parent, "now", lambda: moment)
+    assert client.get("/ready").status_code == 200
+    assert "копия сделана 48 ч назад" in client.get("/parent/system").text
+
+    moment += timedelta(seconds=1)
+    assert client.get("/ready").status_code == 503
+    assert "копия старше 48 ч" in client.get("/parent/system").text
+
+
+def test_system_screen_distinguishes_unavailable_backup_storage(
+    client, parent_login, monkeypatch,
+):
+    from app.web import routes_parent
+
+    parent_login()
+    monkeypatch.setattr(routes_parent, "backup_state", lambda *args: None)
+    page = client.get("/parent/system")
+    assert "Не удалось проверить число и свежесть копий" in page.text
+    assert "Ни одной копии ещё нет" not in page.text
 
 
 def test_system_screen_separates_features_from_infrastructure(

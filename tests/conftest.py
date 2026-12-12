@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 import sqlite3
 from pathlib import Path
@@ -45,29 +46,16 @@ PDF_BYTES = _minimal_pdf()
 
 
 def gateway_key() -> str | None:
-    """Ключ шлюза для живого прогона: из окружения, иначе из vault.
-
-    Приложение берёт его только из окружения (`app.llm.KEY_ENV`), и на машине,
-    где гоняется свип, окружения нет — сервис живёт на другом хосте. Пока тест
-    полагался на голый `os.environ`, он падал с «модель не ответила», то есть
-    сообщал о поломке сервиса вместо отсутствия ключа: так `teacher` краснел в
-    ClaudeTestSweepFull 19.09.2026 при полностью живом шлюзе. Vault — то самое
-    место, откуда ключи и разъезжаются по проектам; нет и его (чужая машина) —
-    честный skip, а не красный тест.
-    """
+    """Ключ шлюза, переданный в окружение интеграционного прогона."""
     from app.llm import KEY_ENV
 
-    key = os.environ.get(KEY_ENV, "").strip()
-    if key:
-        return key
-    vault = Path(".env")
-    if not vault.is_file():
-        return None
-    for line in vault.read_text(encoding="utf-8", errors="replace").splitlines():
-        name, _, value = line.partition("=")
-        if name.strip() == KEY_ENV:
-            return value.strip() or None
-    return None
+    return os.environ.get(KEY_ENV, "").strip() or None
+
+
+def confirmation_form(response) -> dict[str, str]:
+    match = re.search(r'name="stamp" value="([^"]+)"', response.text)
+    assert match, "форма подтверждения не содержит метку"
+    return {"stamp": match[1]}
 
 
 @pytest.fixture(scope="session")

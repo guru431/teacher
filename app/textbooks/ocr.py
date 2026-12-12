@@ -18,22 +18,35 @@ Apache обрывает запрос по `timeout=300`. Родитель зап
 
 import argparse
 import base64
+import logging
+import sqlite3
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-from app.errors import Invalid, NotFound
+from app.deletion import record_identity
+from app.errors import Conflict, Invalid, NotFound
 from app.llm import LLMUnavailable, ask
+from app.textbooks.store import (
+    _mark_failed,
+    _mark_failed_in_transaction,
+    _store_pieces,
+    require_file_version,
+)
+
+log = logging.getLogger("teacher.textbooks.ocr")
 
 # Ширина страницы в пикселях. Меньше — модель теряет мелкие цифры в заданиях,
 # больше — растёт время без выигрыша в качестве.
 RENDER_WIDTH = 1600
 RENDER_DPI = 150
+BLANK_PAGE = "[[ПУСТАЯ_СТРАНИЦА]]"
 READ_PAGE = (
     "Перепиши весь текст с этой страницы учебника дословно, сохраняя номера"
     " параграфов и заданий. Формулы записывай словами или как есть. Только"
     " текст страницы, без пояснений и без своих комментариев."
+    f" Если на странице совсем нет текста, выведи только {BLANK_PAGE}."
 )
 
 
@@ -82,7 +95,8 @@ def read_page(conn, image: Path) -> str | None:
         # Одна не прочитанная страница не должна ронять весь учебник: текст
         # соседних глав всё равно полезен.
         return None
-    return reply.text.strip()
+    text = reply.text.strip()
+    return "" if text == BLANK_PAGE else text or None
 
 
 def total_pages(pdf: Path) -> int:
@@ -92,19 +106,28 @@ def total_pages(pdf: Path) -> int:
     return len(PdfReader(str(pdf)).pages)
 
 
-def _store_page(conn, textbook_id: int, number: int, text: str, moment: str) -> None:
+def _store_page(
+    conn, textbook_id: int, number: int, text: str, moment: str, version: str, identity: str,
+) -> None:
     """Страница ложится в базу сразу — своим коммитом.
 
     Ради этого и заведена `book_page`: прежде страницы копились в памяти и
     сохранялись в самом конце, поэтому ctrl-c, обрыв сети или перезагрузка
     теряли всю работу целиком.
     """
-    conn.execute(
-        "INSERT OR REPLACE INTO book_page (textbook_id, number, text, read_at)"
-        " VALUES (?, ?, ?, ?)",
-        (textbook_id, number, text, moment),
-    )
-    conn.commit()
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        require_file_version(conn, textbook_id, version, identity)
+        conn.execute(
+            "INSERT OR REPLACE INTO book_page (textbook_id, number, text, read_at)"
+            " VALUES (?, ?, ?, ?)",
+            (textbook_id, number, text, moment),
+        )
+        conn.execute(
+            "UPDATE textbook SET pages_read ="
+            " (SELECT COUNT(*) FROM book_page WHERE textbook_id = ?) WHERE id = ?",
+            (textbook_id, textbook_id),
+        )
 
 
 def _read_pages(conn, textbook_id: int) -> dict[int, str]:
@@ -122,14 +145,12 @@ def recognise(
 ) -> int:
     """Распознать книгу и разложить по главам. Возвращает число глав.
 
-    `first=None` — продолжить с первой непрочитанной страницы: прерванный
-    прогон больше не начинается сначала. Явный `--from-page` перекрывает это,
-    когда кусок надо перечитать заново.
+    `first=None` — пропускать все прочитанные страницы, включая пустые листы.
+    Явный `--from-page` перечитывает запрошенный диапазон.
     """
     from app.clock import now
     from app.textbooks.pdf import split_into_chapters
-    from app.textbooks.store import _store_pieces
-
+    identity = record_identity(conn, "textbook", textbook_id)
     book = conn.execute(
         "SELECT title, file_path FROM textbook WHERE id = ?", (textbook_id,)
     ).fetchone()
@@ -138,7 +159,8 @@ def recognise(
     if not book["file_path"]:
         raise Invalid("К учебнику не приложен файл.")
 
-    pdf = Path(book["file_path"])
+    version = book["file_path"]
+    pdf = Path(version)
     # Файл лежит на шаре и с момента загрузки мог пропасть или испортиться:
     # разборщик ронял своё исключение, и команда отвечала трассировкой вместо
     # причины. Перевод тот же, что в `verify_pdf`.
@@ -154,21 +176,20 @@ def recognise(
     # `pdftoppm` номером несуществующей страницы.
     if last < 1 or (first is not None and not 1 <= first <= last):
         raise Invalid(f"Страницы — от 1 до {total}, и первая не позже последней.")
-    known = _read_pages(conn, textbook_id)
-    start = (
-        first
-        if first is not None
-        else next(
-            (number for number in range(1, last + 1) if number not in known), last + 1
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        require_file_version(conn, textbook_id, version, identity)
+        known = _read_pages(conn, textbook_id)
+        conn.execute(
+            "UPDATE textbook SET parse_status = 'pending', parse_error = NULL, page_count = ?"
+            " WHERE id = ?",
+            (total, textbook_id),
         )
+    numbers = (
+        list(range(first, last + 1)) if first is not None
+        else [number for number in range(1, last + 1) if number not in known]
     )
-    print(f"«{book['title']}»: страниц {total}, читаю с {start} по {last}")
-
-    conn.execute(
-        "UPDATE textbook SET parse_status = 'pending', page_count = ? WHERE id = ?",
-        (total, textbook_id),
-    )
-    conn.commit()
+    print(f"«{book['title']}»: страниц {total}, в очереди {len(numbers)}")
 
     # Распознавание идёт сорок минут, и оборвать его может что угодно — сеть,
     # ctrl-c, перезагрузка. Прежде статус так и оставался `pending` навсегда, и
@@ -181,8 +202,10 @@ def recognise(
     try:
         with tempfile.TemporaryDirectory(prefix="ocr-") as tmp:
             workdir = Path(tmp)
-            for number in range(start, last + 1):
+            for number in numbers:
+                require_file_version(conn, textbook_id, version, identity)
                 image = render_page(pdf, number, workdir)
+                require_file_version(conn, textbook_id, version, identity)
                 text = read_page(conn, image)
                 image.unlink(missing_ok=True)
                 if text is None:
@@ -190,54 +213,44 @@ def recognise(
                     # в следующий прогон. Пустая строка — другое: «страница
                     # прочитана, текста на ней нет».
                     continue
-                _store_page(conn, textbook_id, number, text, now().isoformat())
+                _store_page(conn, textbook_id, number, text, now().isoformat(), version, identity)
                 if number % 10 == 0 or number == last:
                     print(f"  страница {number}/{last}", flush=True)
+        # Собираем главы из последних сохранённых страниц. Для того же файла
+        # другой прогон мог дописать страницы, пока этот ожидал модель.
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            require_file_version(conn, textbook_id, version, identity)
+            known = _read_pages(conn, textbook_id)
+            read = len(known)
+            if read:
+                pages = [known.get(number, "") for number in range(1, total + 1)]
+                pieces = split_into_chapters(pages, require_text_layer=False)
+                _store_pieces(conn, textbook_id, pieces, complete=read == total)
+                conn.execute(
+                    "UPDATE textbook SET parse_status = ?, parse_error = NULL, pages_read = ?"
+                    " WHERE id = ?",
+                    ("done" if read == total else "partial", read, textbook_id),
+                )
+            else:
+                _mark_failed_in_transaction(conn, textbook_id, "model")
+    except (Conflict, NotFound):
+        raise
     except BaseException:
-        read = len(_read_pages(conn, textbook_id))
-        # Причина пишется кодом: прерванное распознавание и скан без текста —
-        # разные беды, а экран обе подписывал одинаково. Прочитанные до обрыва
-        # страницы при этом остаются и видны в `pages_read`.
-        conn.execute(
-            "UPDATE textbook SET parse_status = 'failed', parse_error = 'interrupted',"
-            " pages_read = ? WHERE id = ?",
-            (read, textbook_id),
-        )
-        conn.commit()
+        try:
+            _mark_failed(conn, textbook_id, version, identity, "interrupted")
+        except (Conflict, NotFound):
+            pass
+        except sqlite3.Error:
+            log.exception("не удалось сохранить сбой распознавания книги %d", textbook_id)
         raise
 
-    # Ноль прочитанных страниц — это отказ, а не готовая книга. Прежде
-    # `read_page` превращал недоступную модель в пустую строку, `recognise`
-    # успешных страниц не считал и ставил `done` безусловно: полностью
-    # провалившееся распознавание заводило пустую главу «Весь учебник» и
-    # объявляло учебник разобранным.
-    known = _read_pages(conn, textbook_id)
-    if not known:
-        conn.execute(
-            "UPDATE textbook SET parse_status = 'failed', parse_error = 'model',"
-            " pages_read = 0 WHERE id = ?",
-            (textbook_id,),
-        )
-        conn.commit()
+    if not read:
         raise Invalid(
             "Ни одной страницы распознать не удалось — проверьте, отвечает ли"
             " роль vision шлюза, и повторите."
         )
 
-    # Главы собираются из таблицы, а не из памяти: значит сборку можно
-    # повторить, ничего не распознавая заново.
-    pages = [known.get(number, "") for number in range(1, total + 1)]
-    pieces = split_into_chapters(pages, require_text_layer=False)
-    read = len(known)
-    # Частичный результат называется частичным: прочитан диапазон, а не книга.
-    with conn:
-        conn.execute("BEGIN IMMEDIATE")
-        _store_pieces(conn, textbook_id, pieces)
-        conn.execute(
-            "UPDATE textbook SET parse_status = ?, parse_error = NULL, pages_read = ?"
-            " WHERE id = ?",
-            ("done" if read == total else "partial", read, textbook_id),
-        )
     print(f"страниц прочитано: {read} из {total}")
     return len(pieces)
 
@@ -251,8 +264,7 @@ def _main() -> None:
         description="распознать сканированный учебник моделью (роль vision шлюза)",
     )
     parser.add_argument("--textbook", type=int, required=True, metavar="N")
-    # Без `--from-page` распознавание продолжается с первой непрочитанной
-    # страницы, а не начинается сначала.
+    # Без `--from-page` распознавание пропускает готовые страницы.
     parser.add_argument("--from-page", type=int, default=None, metavar="N")
     parser.add_argument("--to-page", type=int, default=None, metavar="N")
     args = parser.parse_args()
@@ -262,7 +274,7 @@ def _main() -> None:
         chapters = recognise(
             conn, args.textbook, first=args.from_page, last=args.to_page
         )
-    except (Invalid, NotFound) as error:
+    except (Conflict, Invalid, NotFound) as error:
         raise SystemExit(str(error)) from None
     finally:
         conn.close()

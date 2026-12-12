@@ -7,7 +7,7 @@
 
 import json
 import sqlite3
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -23,6 +23,7 @@ from app.vision.store import (
     store_upload,
     stored_media,
 )
+from tests.conftest import confirmation_form
 
 NOW = datetime(2026, 9, 7, 10, 0, tzinfo=UTC)
 TODAY = date(2026, 9, 7)
@@ -218,7 +219,8 @@ def test_parent_can_forget_all_photos_at_once(client, parent_login, conn_factory
         add_task(conn, 1, "Задача", NOW, source="photo", image_path=str(saved))
     parent_login()
 
-    client.post("/parent/data/1/forget-media", follow_redirects=False)
+    path = "/parent/data/1/forget-media"
+    client.post(path, data=confirmation_form(client.get(path)), follow_redirects=False)
 
     assert not saved.exists()
     with conn_factory() as conn:
@@ -235,6 +237,146 @@ def test_parent_can_export_everything(client, parent_login, conn_factory, accoun
     assert answer.status_code == 200
     assert "attachment" in answer.headers["content-disposition"]
     assert "ребёнок" in answer.json()
+
+
+def test_export_preserves_preparation_progress_and_override_teacher(
+    client, parent_login, conn_factory,
+):
+    from app.profile.store import add_child, add_subject, add_teacher
+    from app.schedule.store import add_lesson, add_mark
+    from app.textbooks.store import add_chapter, add_textbook
+    from app.tutor.preparation import review_chapter, save_preparation
+
+    parent_login()
+    with conn_factory() as conn:
+        child_two = add_child(conn, "Лида", 4, login="lida", password="пароль", now=NOW)
+        teacher = add_teacher(conn, "Мария Ивановна")
+        for child in (1, child_two):
+            subject = add_subject(conn, child, "Математика", 2026)
+            chapter = add_chapter(conn, add_textbook(conn, subject, "Учебник"), "Дроби")
+            mark = add_mark(conn, child, TODAY, "test", moment=NOW)
+            plan = save_preparation(conn, child, mark, subject, [chapter], NOW)
+            review_chapter(conn, child, mark, chapter, NOW)
+            if child == 1:
+                add_lesson(conn, child, TODAY, new_subject_id=subject, new_lesson_no=1, new_teacher_id=teacher)
+                expected_plan, expected_chapter = plan, chapter
+
+    payload = client.get("/parent/data/1/export").json()
+    assert [row["id"] for row in payload["подготовка_к_контрольным"]] == [expected_plan]
+    assert payload["главы_в_подготовке"] == [{
+        "preparation_id": expected_plan, "chapter_id": expected_chapter,
+        "reviewed_at": NOW.isoformat(),
+    }]
+    assert [row["id"] for row in payload["учителя"]] == [teacher]
+    assert client.get(f"/parent/data/{child_two}/export").json()["учителя"] == []
+
+
+def test_stale_media_confirmation_leaves_new_files_in_place(
+    client, parent_login, conn_factory, settings_env
+):
+    from app.tutor.store import add_task
+
+    parent_login()
+    root = settings_env / "files"
+    first = store_upload(JPEG, "one.jpg", root, kind="image")
+    second = store_upload(JPEG, "two.jpg", root, kind="image")
+    with conn_factory() as conn:
+        add_task(conn, 1, "Первая задача", NOW, source="photo", image_path=str(first))
+    path = "/parent/data/1/forget-media"
+    confirmation = confirmation_form(client.get(path))
+    with conn_factory() as conn:
+        add_task(conn, 1, "Вторая задача", NOW, source="photo", image_path=str(second))
+
+    stale = client.post(path, data=confirmation, follow_redirects=False)
+    assert stale.status_code == 409
+    assert "Будет стёрто файлов: 2" in stale.text
+    assert first.exists() and second.exists()
+    confirmed = client.post(path, data=confirmation_form(stale), follow_redirects=False)
+    assert confirmed.status_code == 303
+    assert not first.exists() and not second.exists()
+
+
+def test_partial_local_upload_is_recoverable(conn_factory, tmp_path, monkeypatch):
+    from app.deletion import erase_pending, pending_erasures
+
+    write_bytes = Path.write_bytes
+    def partial_write(path, data):
+        write_bytes(path, data[:4])
+        raise OSError("запись прервалась")
+
+    def blocked_unlink(*args, **kwargs):
+        raise PermissionError()
+
+    with conn_factory() as conn:
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "write_bytes", partial_write)
+            patch.setattr(Path, "unlink", blocked_unlink)
+            with pytest.raises(OSError, match="запись прервалась"):
+                store_upload(b"recording", "note.wav", tmp_path, kind="audio", conn=conn, moment=NOW)
+        path = next((tmp_path / "voice").iterdir())
+        assert path.read_bytes() == b"reco"
+        assert pending_erasures(conn) == 1
+        assert erase_pending(conn, NOW) == 1
+        assert not path.exists()
+
+
+def test_orphaned_staging_is_reaped_after_the_upload_window(conn_factory, tmp_path):
+    from app.deletion import erase_pending
+
+    with conn_factory() as conn:
+        path = store_upload(b"recording", "note.wav", tmp_path, kind="audio", conn=conn, moment=NOW)
+        assert erase_pending(conn, NOW + timedelta(minutes=4)) == 0
+        assert path.is_file()
+        assert erase_pending(conn, NOW + timedelta(days=1)) == 1
+        assert not path.exists()
+
+
+def test_late_cleanup_acknowledgement_has_no_effect_on_new_job(
+    conn_factory, tmp_path, monkeypatch
+):
+    from app import health
+    from app.deletion import _remember_to_erase, erase_pending
+
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.touch()
+    second.touch()
+
+    def complete_elsewhere(_name, work, _fallback):
+        erased = work()
+        with conn_factory() as other, other:
+            other.execute("DELETE FROM pending_file_delete WHERE path = ?", (str(first),))
+            _remember_to_erase(other, [str(second)], NOW)
+        return erased
+
+    with conn_factory() as conn:
+        with conn:
+            _remember_to_erase(conn, [str(first)], NOW)
+        monkeypatch.setattr(health, "with_deadline", complete_elsewhere)
+        assert erase_pending(conn, NOW) == 0
+        assert conn.execute("SELECT path FROM pending_file_delete").fetchone()[0] == str(second)
+    assert not first.exists() and second.exists()
+
+
+def test_untried_files_pass_the_failed_batch(conn_factory, tmp_path, monkeypatch):
+    from app.deletion import _remember_to_erase, erase_pending
+
+    stuck, good = tmp_path / "stuck", tmp_path / "good"
+    stuck.touch()
+    good.touch()
+    unlink = Path.unlink
+
+    def stubborn(path, *args, **kwargs):
+        if path == stuck:
+            raise PermissionError()
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", stubborn)
+    with conn_factory() as conn:
+        with conn:
+            _remember_to_erase(conn, [str(stuck), str(good)], NOW)
+        assert erase_pending(conn, NOW, limit=1) == 0
+        assert erase_pending(conn, NOW, limit=1) == 1
+    assert stuck.exists() and not good.exists()
 
 
 def test_export_contains_the_whole_contour(client, conn_factory, accounts):
@@ -316,6 +458,8 @@ def test_voice_request_carries_the_required_model_field(monkeypatch, tmp_path):
         sent["body"] = request.data
         return FakeResponse()
 
+    monkeypatch.setenv("GATEWAY_KEY_TEACHER", "gw-test")
+    monkeypatch.setenv("LLM_GATEWAY_URL", "http://teacher-gateway.invalid/v1")
     monkeypatch.setattr(store.urllib.request, "urlopen", fake_urlopen)
     recording = tmp_path / "note.wav"
     recording.write_bytes(b"RIFF0000WAVE")
@@ -352,6 +496,7 @@ def test_voice_goes_through_gateway_with_teacher_key(monkeypatch, tmp_path):
         return FakeResponse()
 
     monkeypatch.setenv("GATEWAY_KEY_TEACHER", "gw-test")
+    monkeypatch.setenv("LLM_GATEWAY_URL", "http://teacher-gateway.invalid:4000/v1/")
     monkeypatch.setattr(store.urllib.request, "urlopen", fake_urlopen)
     recording = tmp_path / "note.wav"
     recording.write_bytes(b"RIFF0000WAVE")
@@ -359,11 +504,19 @@ def test_voice_goes_through_gateway_with_teacher_key(monkeypatch, tmp_path):
     assert store.transcribe(recording) == "ok"
     # С 2026-10-13 — маршрут службы диктовки (GigaAM v3 на процессоре model-host): слот карты
     # не нужен, и голос в одном пакете с фото не ждёт, пока gemma4 освободит карту.
-    assert sent["request"].full_url == "http://gateway.example.com:4000/speech/lite/transcriptions"
+    assert sent["request"].full_url == "http://teacher-gateway.invalid:4000/speech/lite/transcriptions"
     assert sent["request"].get_header("Authorization") == "Bearer gw-test"
 
 
-@pytest.mark.parametrize("answer", [b'["text"]', b'"ok"', b'{"text": 5}'])
+def test_voice_rejects_missing_key_before_reading_or_sending_audio(monkeypatch, tmp_path):
+    from app.vision.store import transcribe
+
+    monkeypatch.delenv("GATEWAY_KEY_TEACHER", raising=False)
+    with pytest.raises(Invalid, match="Служба диктовки не настроена"):
+        transcribe(tmp_path / "not-read.wav")
+
+
+@pytest.mark.parametrize("answer", [b'["text"]', b'"ok"', b'{"text": 5}', b'\xff'])
 def test_voice_answer_that_is_not_a_text_object_is_a_clear_refusal(
     monkeypatch, tmp_path, answer
 ):
@@ -384,6 +537,8 @@ def test_voice_answer_that_is_not_a_text_object_is_a_clear_refusal(
         def __exit__(self, *args):
             return False
 
+    monkeypatch.setenv("GATEWAY_KEY_TEACHER", "gw-test")
+    monkeypatch.setenv("LLM_GATEWAY_URL", "http://teacher-gateway.invalid/v1")
     monkeypatch.setattr(store.urllib.request, "urlopen", lambda request, timeout=None: FakeResponse())
     recording = tmp_path / "note.wav"
     recording.write_bytes(b"RIFF0000WAVE")
@@ -428,6 +583,7 @@ def test_photo_is_read_by_the_local_role_of_the_gateway(conn_factory, monkeypatc
         return FakeResponse()
 
     monkeypatch.setenv(llm.KEY_ENV, "gw-test")
+    monkeypatch.setenv("LLM_GATEWAY_URL", "http://teacher-gateway.invalid/v1")
     monkeypatch.setattr(llm.urllib.request, "urlopen", fake_urlopen)
     photo = tmp_path / "task.jpg"
     photo.write_bytes(JPEG)

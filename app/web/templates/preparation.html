@@ -8,6 +8,9 @@
   {% elif days_left < 0 %}<p class="muted">Дата работы прошла. История подготовки сохранена.</p>
   {% else %}<p>До работы: {{ days_left }} дн. Повторение и тест здесь не являются школьной оценкой.</p>{% endif %}
 </section>
+{% if subject_changed %}
+<p class="warn-inline">У контрольной новый предмет. Прежние главы и отметки сохранены. Выберите главы по новому предмету, чтобы продолжить подготовку.</p>
+{% endif %}
 {% if not mark['cancelled'] %}
 <section class="section-block">
   <h2>Предмет и главы</h2>
@@ -37,12 +40,20 @@
       <h3>{{ chapter['title'] }}</h3>
       <p>{% if chapter['reviewed_at'] %}Повторяли{% else %}Ещё повторить{% endif %} · завершено тестов: {{ chapter['tests_done'] }}</p>
       {% if chapter['level'] and chapter['level'] != 'known' %}<p class="warn-inline">Этой теме стоит уделить пять минут до контрольной.</p>{% endif %}
+      {% if chapter['outline_blocked'] %}
+      <p class="muted">Сначала родителю нужно сверить оглавление нового издания.</p>
+      {% else %}
       <a class="button button-soft" href="{{ base }}/child/{{ child['id'] }}/chapter/{{ chapter['id'] }}">Прочитать правило</a>
-      {% if not mark['cancelled'] %}
+      {% endif %}
+      {% if not mark['cancelled'] and not subject_changed and not chapter['outline_blocked'] %}
       {% if not is_parent %}<form method="post" class="inline-form" action="{{ base }}/child/{{ child['id'] }}/prepare/{{ mark['id'] }}/review/{{ chapter['id'] }}"><button class="button button-soft" type="submit">Повторил</button></form>{% endif %}
+      {% if chapter['resume_quiz'] %}
+      <a class="button button-soft" href="{{ base }}/quiz/{{ chapter['resume_quiz'] }}">Продолжить · {{ chapter['resume_answered'] }} из {{ chapter['resume_questions'] }}</a>
+      {% endif %}
       <form method="post" class="inline-form" action="{{ base }}/child/{{ child['id'] }}/quiz" data-busy="Составляю тест…">
         <input type="hidden" name="subject_id" value="{{ plan['subject_id'] }}"><input type="hidden" name="chapter_id" value="{{ chapter['id'] }}">
-        <button class="button button-soft" type="submit">Тест по этой главе</button>
+        <input type="hidden" name="preparation_mark_id" value="{{ mark['id'] }}">
+        <button class="button button-soft" type="submit">{% if chapter['resume_quiz'] %}Составить новый тест{% else %}Тест по этой главе{% endif %}</button>
       </form>
       {% endif %}
     </li>{% endfor %}

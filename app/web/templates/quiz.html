@@ -10,7 +10,7 @@
   <p class="section-kicker">Проверь себя{% if subject_name %} · {{ subject_name }}{% endif %}</p>
   {% if chapter_title %}<p class="task-text">{{ chapter_title }}</p>{% endif %}
   {% if answered %}
-  <p class="muted">Ответил на {{ answered }} из {{ total }} — верно {{ right_ones }} из {{ answered }}.</p>
+  <p class="muted">Пройдено {{ answered }} из {{ total }}{% if graded %} · верно {{ right_ones }} из {{ graded }}{% endif %}.</p>
   {% else %}
   <p class="muted">Вопросов: {{ total }}. Отвечай по одному, порядок любой.</p>
   {% endif %}
@@ -23,7 +23,7 @@
   <div class="section-heading">
     <div>
       <p class="section-kicker">Готово</p>
-      <h2 id="result-title">Верно {{ right_ones }} из {{ total }}</h2>
+      <h2 id="result-title">{% if graded %}Верно {{ right_ones }} из {{ graded }}{% else %}Тест завершён без оценки{% endif %}</h2>
     </div>
   </div>
   {% if wrong %}
@@ -45,7 +45,7 @@
     </li>
     {% endfor %}
   </ul>
-  {% else %}
+  {% elif graded %}
   <p class="card-note">Всё верно — тема держится.</p>
   {% endif %}
   {% if chapter_id %}
@@ -59,7 +59,21 @@
     {% for item in items %}
     <li class="practice-item{% if item['correct'] == 1 %} is-right{% elif item['correct'] == 0 %} is-wrong{% endif %}">
       <p>{{ item['statement'] }}</p>
-      {% if item['correct'] is none %}
+      {% if item['answered_at'] and item['correct'] is none %}
+      <span class="muted">Пропущен без штрафа</span>
+      {% elif item['correct'] is none and not can_check(item['answer']) %}
+      <p class="muted">Этот вопрос нельзя проверить автоматически.</p>
+      {% if not is_parent %}
+      <form class="inline-form" method="post" action="{{ base }}/quiz/item/{{ item['id'] }}/discuss">
+        <input type="hidden" name="quiz_id" value="{{ quiz['id'] }}">
+        <button class="button button-soft button-tiny" type="submit">Разобрать с помощником</button>
+      </form>
+      <form class="inline-form" method="post" action="{{ base }}/quiz/item/{{ item['id'] }}/skip">
+        <input type="hidden" name="quiz_id" value="{{ quiz['id'] }}">
+        <button class="button button-soft button-tiny" type="submit">Пропустить без штрафа</button>
+      </form>
+      {% endif %}
+      {% elif item['correct'] is none %}
       {% if is_parent %}<span class="muted">Ещё не отвечал</span>{% else %}
       <form class="compact-form" method="post" action="{{ base }}/quiz/item/{{ item['id'] }}">
         <input type="hidden" name="quiz_id" value="{{ quiz['id'] }}">

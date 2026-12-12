@@ -22,11 +22,11 @@ from pathlib import Path
 from time import monotonic
 from typing import TypeAlias, TypeVar
 
-from app.backup import PREFIX, SUFFIX, stamp_of
+from app.backup import stamp_of
 from app.db import connect
 
 # (сколько копий, возраст свежайшей в часах)
-BackupState: TypeAlias = tuple[int, int | None]
+BackupState: TypeAlias = tuple[int, float | None]
 
 WRITE_PROBE = ".teacher-write-probe"
 # Здоровая шара отвечает за единицы миллисекунд; две секунды — это уже отказ.
@@ -117,11 +117,17 @@ def _database_problem(db_path: Path, migrations_dir: Path) -> str | None:
     finally:
         conn.close()
 
-    expected = {path.name for path in migrations_dir.glob("*.sql")}
-    # Миграции применяются при старте: расхождение означает, что процесс
-    # работает на коде новее собственной схемы — данные не потеряны, но запросы
-    # к новым таблицам упадут.
-    return "migrations" if expected - applied else None
+    try:
+        expected = set()
+        for path in migrations_dir.iterdir():
+            if path.suffix == ".sql":
+                with path.open("rb") as migration:
+                    if not migration.read(1):
+                        return "migrations"
+                expected.add(path.name)
+    except OSError:
+        return "migrations"
+    return "migrations" if not expected or expected != applied else None
 
 
 def _write_probe(files_root: Path) -> str | None:
@@ -145,7 +151,7 @@ def _files_problem(files_root: Path) -> str | None:
     return with_deadline("files", lambda: _write_probe(files_root), "files")
 
 
-def _read_backup_state(backup_dir: Path, moment: datetime) -> tuple[int, int | None]:
+def _read_backup_state(backup_dir: Path, moment: datetime) -> BackupState:
     """Возраст считается по метке в имени копии, а не по mtime файла.
 
     Каталог копий лежит на CIFS: mtime там ставит storage-host своими часами, а метку
@@ -155,11 +161,14 @@ def _read_backup_state(backup_dir: Path, moment: datetime) -> tuple[int, int | N
     так же не трогает — здесь тот же разбор, а не второй способ читать тот же
     каталог.
     """
-    found = backup_dir.glob(f"{PREFIX}*{SUFFIX}") if backup_dir.exists() else []
+    try:
+        found = list(backup_dir.iterdir())
+    except FileNotFoundError:
+        return 0, None
     stamps = sorted(stamp for path in found if (stamp := stamp_of(path)) is not None)
     if not stamps:
         return 0, None
-    return len(stamps), int((moment - stamps[-1]).total_seconds() // 3600)
+    return len(stamps), (moment - stamps[-1]).total_seconds() / 3600
 
 
 def backup_state(backup_dir: Path, moment: datetime) -> BackupState | None:

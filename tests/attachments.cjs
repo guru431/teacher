@@ -3,21 +3,26 @@ const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const { test } = require("node:test");
 const { runInNewContext } = require("node:vm");
+const { File } = require("node:buffer");
 
 const source = readFileSync(join(__dirname, "../app/web/static/app.js"), "utf8");
 
-function element() {
+function element(tag) {
   return {
+    tag,
     children: [],
     events: {},
     appendChild(child) { this.children.push(child); },
     addEventListener(type, callback) { this.events[type] = callback; },
+    querySelector(selector) { return this.children.find((child) => child.tag === selector); },
+    pause() { this.paused = true; },
+    remove() { this.removed = true; },
     set textContent(value) { this.text = value; this.children = []; },
     get textContent() { return this.text; },
   };
 }
 
-function setup(files, brokenTransfer = false) {
+function setup(files, brokenTransfer = false, microphone = false) {
   const input = { ...element(), files };
   Object.defineProperty(input, "value", {
     set(value) { if (value === "") this.files = []; },
@@ -27,6 +32,7 @@ function setup(files, brokenTransfer = false) {
   const status = element();
   const fields = { "[data-attachments]": list, "[data-record-status]": status };
   const form = {
+    ...element(),
     querySelector: (selector) => fields[selector] || null,
     querySelectorAll: () => [input, otherInput],
     getAttribute: () => null,
@@ -38,15 +44,39 @@ function setup(files, brokenTransfer = false) {
       this.items = { add: (file) => this.files.push(file) };
     }
   }
+  const start = element();
+  const stop = element();
+  const revoked = [];
+  class MediaRecorder {
+    events = {};
+    addEventListener(name, callback) { this.events[name] = callback; }
+    start() { this.state = "recording"; }
+    stop() {
+      this.state = "inactive";
+      this.events.dataavailable({ data: new Blob(["voice"]) });
+      this.events.stop();
+    }
+  }
+  if (microphone) {
+    fields["[data-record-start]"] = start;
+    fields["[data-record-stop]"] = stop;
+    fields["[data-record-fallback]"] = { querySelector: () => otherInput };
+    form.classList = { add() {}, remove() {} };
+  }
   runInNewContext(source, {
     document: {
       querySelector: (selector) => selector === "[data-recorder]" ? form : null,
       querySelectorAll: () => [],
       createElement: element,
     },
-    navigator: {}, window: {}, DataTransfer,
+    navigator: { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [] }) } },
+    window: microphone ? { MediaRecorder, DataTransfer } : {},
+    MediaRecorder, DataTransfer, Blob, File,
+    URL: { createObjectURL: () => "blob:voice", revokeObjectURL: (url) => revoked.push(url) },
+    setInterval: () => 1,
+    clearInterval: () => {},
   });
-  return { input, otherInput, list, status };
+  return { input, otherInput, list, status, form, start, stop, revoked };
 }
 
 const first = { name: "first.jpg", size: 100, lastModified: 1 };
@@ -81,4 +111,23 @@ test("an old browser can clear a single selected file", { timeout: 1000 }, () =>
   const { input, list } = setup([first], true);
   list.children[0].children[0].events.click();
   assert.equal(input.files.length, 0);
+});
+
+test("removing the recording stops and revokes its preview", { timeout: 1000 }, async () => {
+  const { otherInput, list, form, start, stop, revoked } = setup([first], false, true);
+  const manual = { name: "voice.mp3", size: 10, lastModified: 3 };
+  otherInput.files = [manual];
+  start.events.click();
+  await Promise.resolve();
+  stop.events.click();
+
+  const preview = form.children[0];
+  const audio = preview.querySelector("audio");
+  assert.equal(audio.src, "blob:voice");
+  list.children[2].children[0].events.click();
+
+  assert.equal(audio.paused, true);
+  assert.equal(preview.removed, true);
+  assert.deepEqual(revoked, ["blob:voice"]);
+  assert.deepEqual(otherInput.files, [manual]);
 });

@@ -72,11 +72,11 @@ def _active_days(conn: sqlite3.Connection, child_id: int, until: date) -> set[st
     # переводить его из UTC не нужно и нельзя.
     limit = until.isoformat()
     answered = conn.execute(
-        "SELECT p.answered_at AS day FROM practice_item p JOIN task t ON t.id = p.task_id"
-        " WHERE t.child_id = ? AND p.answered_at IS NOT NULL AND p.answered_at <= ?"
+        "SELECT d.day FROM practice_active_day d JOIN practice_item p ON p.id = d.item_id"
+        " JOIN task t ON t.id = p.task_id WHERE t.child_id = ? AND d.day <= ?"
         " UNION ALL"
         " SELECT qi.answered_at FROM quiz_item qi JOIN quiz q ON q.id = qi.quiz_id"
-        " WHERE q.child_id = ? AND qi.answered_at IS NOT NULL AND qi.answered_at <= ?",
+        " WHERE q.child_id = ? AND qi.correct IS NOT NULL AND qi.answered_at <= ?",
         (child_id, limit, child_id, limit),
     )
     return days | {row["day"] for row in answered}

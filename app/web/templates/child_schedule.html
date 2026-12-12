@@ -23,6 +23,11 @@
       {{ day['name'] }}<small>{{ day['date'].strftime('%d.%m') }}</small>
       {% if day['is_today'] %}<span class="today-badge">сегодня</span>{% endif %}
     </h2>
+    {% if not day['period'] %}
+    <p class="muted">Расписание на этот день не задано.</p>
+    {% elif day['period']['kind'] == 'holiday' %}
+    <p class="muted">{{ day['period']['name'] }} — каникулы.</p>
+    {% endif %}
     {% for mark in day['marks'] %}
     <p class="lesson-mark">{{ mark_title(mark['kind']) }}{% if mark['text'] %}: {{ mark['text'] }}{% endif %}{% if mark['kind'] == 'test' %} · <a href="{{ base }}/child/{{ child['id'] }}/prepare/{{ mark['id'] }}">Подготовиться</a>{% endif %}</p>
     {% endfor %}
@@ -50,7 +55,7 @@
       </li>
       {% endfor %}
     </ol>
-    {% else %}
+    {% elif day['period'] and day['period']['kind'] == 'study' %}
     <p class="muted">Уроков нет</p>
     {% endif %}
   </section>

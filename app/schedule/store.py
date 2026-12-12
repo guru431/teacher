@@ -6,7 +6,7 @@
 
 import sqlite3
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 
 from app.errors import Conflict, Invalid, NotFound
 from app.validation import (
@@ -23,6 +23,7 @@ from app.validation import (
 )
 
 PERIOD_KINDS = ("study", "holiday")
+PARITY_NAMES = {"every": "каждую неделю", "odd": "нечётные недели", "even": "чётные недели"}
 
 WEEKDAY_NAMES = (
     "понедельник",
@@ -204,10 +205,14 @@ def update_period(
             "date_to": ends,
             "parity_anchor_date": anchor,
         }
-        for slot in conn.execute(
-            "SELECT id, weekday, week_parity FROM schedule_slot WHERE period_id = ?",
-            (period_id,),
-        ).fetchall():
+        slots = list_slots(conn, period_id)
+        if kind == "holiday" and slots:
+            lessons = ", ".join(
+                f"{WEEKDAY_NAMES[slot['weekday'] - 1]}, №{slot['lesson_no']} {slot['subject_name']}"
+                for slot in slots
+            )
+            raise Conflict(f"В сетке периода остаются уроки: {lessons}. Перед сменой на каникулы уберите их.")
+        for slot in slots:
             _refuse_stranded_changes(
                 conn,
                 slot["id"],
@@ -263,6 +268,8 @@ def copy_period(
         child_id = source["child_id"]
         current = {row["name"]: row["id"] for row in list_subjects(conn, child_id)}
         slots = list_slots(conn, period_id)
+        if source["kind"] == "holiday" and slots:
+            raise Conflict("У каникулярного периода остались уроки в сетке. Сначала исправьте период.")
         missing = sorted({slot["subject_name"] for slot in slots} - current.keys())
         if missing:
             raise Conflict(
@@ -333,6 +340,7 @@ def add_slot(
     parity = clean_week_parity(week_parity)
     begins = clean_optional_time(time_from, field="Начало урока")
     ends = clean_optional_time(time_to, field="Конец урока")
+    _validate_times(begins, ends)
     where = clean_optional_text(room, field="Кабинет", max_length=ROOM_MAX)
     remark = clean_optional_text(note, field="Заметка", max_length=NOTE_MAX)
 
@@ -348,6 +356,7 @@ def add_slot(
             raise NotFound("Такого периода нет.")
         if holiday["kind"] == "holiday":
             raise Invalid("Это каникулы — сетки уроков в них не бывает.")
+        _require_schedule_subject(conn, holiday["child_id"], subject_id)
         _refuse_parity_clash(conn, period_id, day, number, parity, skip_id=None)
         cursor = conn.execute(
             "INSERT INTO schedule_slot (period_id, weekday, lesson_no, subject_id,"
@@ -409,26 +418,35 @@ def update_slot(
     parity = clean_week_parity(week_parity)
     begins = clean_optional_time(time_from, field="Начало урока")
     ends = clean_optional_time(time_to, field="Конец урока")
+    _validate_times(begins, ends)
     where = clean_optional_text(room, field="Кабинет", max_length=ROOM_MAX)
     remark = clean_optional_text(note, field="Заметка", max_length=NOTE_MAX)
 
     with conn:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
-            "SELECT period_id FROM schedule_slot WHERE id = ?", (slot_id,)
+            "SELECT s.period_id, p.child_id, s.time_from, s.time_to FROM schedule_slot s"
+            " JOIN schedule_period p ON p.id = s.period_id WHERE s.id = ?", (slot_id,)
         ).fetchone()
         if row is None:
             raise NotFound("Такого урока в расписании нет.")
+        _require_schedule_subject(conn, row["child_id"], subject_id)
         _refuse_parity_clash(conn, row["period_id"], day, number, parity, skip_id=slot_id)
         _refuse_stranded_changes(conn, slot_id, weekday=day, parity=parity)
+        if (row["time_from"], row["time_to"]) != (begins, ends):
+            for change in conn.execute(
+                "SELECT date, new_time_from, new_time_to FROM schedule_override"
+                " WHERE slot_id = ? AND action = 'moved' AND new_time_to IS NOT NULL", (slot_id,),
+            ):
+                if change["new_time_to"] <= (change["new_time_from"] or begins or ""):
+                    raise Conflict(f"Новое время урока пересекается с окончанием переноса от {change['date']}.")
         conn.execute(
             "UPDATE schedule_slot SET weekday = ?, lesson_no = ?, subject_id = ?,"
             " teacher_id = ?, time_from = ?, time_to = ?, week_parity = ?, room = ?,"
             " note = ? WHERE id = ?",
             (day, number, subject_id, teacher_id, begins, ends, parity, where, remark, slot_id),
         )
-        owner = conn.execute("SELECT child_id FROM schedule_period WHERE id = ?", (row["period_id"],)).fetchone()
-        refuse_schedule_conflicts(conn, owner["child_id"])
+        refuse_schedule_conflicts(conn, row["child_id"])
 
 
 # Учитель урока: свой, если задан у слота, иначе учитель предмета. Так это и
@@ -492,7 +510,7 @@ def _refuse_stranded_changes(
 def list_slots(conn: sqlite3.Connection, period_id: int) -> list[sqlite3.Row]:
     return list(
         conn.execute(
-            "SELECT s.*, sub.name AS subject_name, t.full_name AS teacher_name"
+            "SELECT s.*, sub.name AS subject_name, sub.year AS subject_year, t.full_name AS teacher_name"
             " FROM schedule_slot s"
             " JOIN subject sub ON sub.id = s.subject_id"
             + _TEACHER_JOIN
@@ -603,22 +621,26 @@ def _add_override(
     when = clean_date(day, field="Дата")
     target_day = clean_date(new_date, field="Новая дата") if new_date else None
     number = clean_lesson_no(new_lesson_no) if new_lesson_no is not None else None
+    begins = clean_optional_time(new_time_from, field="Начало урока")
+    ends = clean_optional_time(new_time_to, field="Конец урока")
     # Проверка и запись — под одной блокировкой: занятость места назначения,
     # как и пересечение периодов, ограничением схемы не выразить, и два
     # одновременных переноса оба увидели бы свободную клетку.
     with conn:
         conn.execute("BEGIN IMMEDIATE")
-        _refuse_impossible(conn, child_id, when, slot_id, new_subject_id)
+        slot = _refuse_impossible(conn, child_id, when, slot_id, new_subject_id)
+        if slot is not None and action == "moved":
+            _validate_times(*_moved_times(slot["time_from"], slot["time_to"], begins, ends))
+        else:
+            _validate_times(begins, ends)
         if action in ("moved", "added"):
             # Перенос без нового номера встаёт под номером своего слота
             # (`_moved_lesson`) — его и проверяем. Прежде проверка получала
             # `None` и молчала: перенос с 7 на 14 сентября без номера ставил в
             # 14-е второй урок с тем же номером.
             landing = number
-            if landing is None and slot_id is not None:
-                landing = conn.execute(
-                    "SELECT lesson_no FROM schedule_slot WHERE id = ?", (slot_id,)
-                ).fetchone()["lesson_no"]
+            if landing is None and slot is not None:
+                landing = slot["lesson_no"]
             _refuse_occupied(
                 conn,
                 child_id,
@@ -638,8 +660,8 @@ def _add_override(
                 action,
                 target_day,
                 number,
-                clean_optional_time(new_time_from, field="Начало урока"),
-                clean_optional_time(new_time_to, field="Конец урока"),
+                begins,
+                ends,
                 new_subject_id,
                 new_teacher_id,
                 clean_optional_text(new_room, field="Кабинет", max_length=ROOM_MAX),
@@ -709,13 +731,20 @@ def _refuse_occupied(
         )
 
 
+def _require_schedule_subject(conn: sqlite3.Connection, child_id: int, subject_id: int) -> None:
+    if not conn.execute(
+        "SELECT 1 FROM subject WHERE id = ? AND child_id = ?", (subject_id, child_id)
+    ).fetchone():
+        raise Invalid("Этот предмет относится к другому ученику.")
+
+
 def _refuse_impossible(
     conn: sqlite3.Connection,
     child_id: int,
     when: str,
     slot_id: int | None,
     new_subject_id: int | None,
-) -> None:
+) -> sqlite3.Row | None:
     """Замена должна касаться урока, который в этот день у этого ребёнка есть.
 
     Уникальный индекс ловит только точный дубль, а всё остальное проходило:
@@ -724,22 +753,22 @@ def _refuse_impossible(
     давал замену, ссылающуюся на чужой слот, и `day_schedule` показывала чужой
     перенесённый урок в своём дне.
     """
-    if new_subject_id is not None and not conn.execute(
-        "SELECT 1 FROM subject WHERE id = ? AND child_id = ?", (new_subject_id, child_id)
-    ).fetchone():
-        raise Invalid("Этот предмет относится к другому ученику.")
+    if new_subject_id is not None:
+        _require_schedule_subject(conn, child_id, new_subject_id)
     if slot_id is None:
-        return
+        return None
 
     slot = conn.execute(
-        "SELECT s.weekday, s.week_parity, s.lesson_no, p.child_id, p.date_from,"
-        " p.date_to, p.parity_anchor_date"
+        "SELECT s.weekday, s.week_parity, s.lesson_no, s.time_from, s.time_to,"
+        " p.child_id, p.date_from, p.date_to, p.parity_anchor_date, p.kind"
         " FROM schedule_slot s JOIN schedule_period p ON p.id = s.period_id"
         " WHERE s.id = ?",
         (slot_id,),
     ).fetchone()
     if slot is None or slot["child_id"] != child_id:
         raise NotFound("Такого урока в расписании нет.")
+    if slot["kind"] == "holiday":
+        raise Invalid("Это каникулы — обычных уроков в сетке нет.")
 
     day = date.fromisoformat(when)
     if not slot["date_from"] <= when <= slot["date_to"]:
@@ -755,6 +784,7 @@ def _refuse_impossible(
     parity = parity_on(date.fromisoformat(slot["parity_anchor_date"]), day)
     if slot["week_parity"] not in ("every", parity):
         raise Invalid(f"На неделе с {when} этого урока в расписании нет — другая чётность.")
+    return slot
 
 
 def list_overrides(
@@ -765,9 +795,15 @@ def list_overrides(
     ends = clean_date(until, field="Конец отрезка")
     return list(
         conn.execute(
-            "SELECT o.*, sub.name AS new_subject_name, t.full_name AS new_teacher_name"
+            "SELECT o.*, sub.name AS new_subject_name, t.full_name AS new_teacher_name,"
+            " old.name AS slot_subject_name, s.lesson_no AS slot_no, s.week_parity AS slot_parity,"
+            " s.time_from AS slot_time_from, s.time_to AS slot_time_to, s.room AS slot_room,"
+            " p.name AS period_name, p.date_from AS period_from, p.date_to AS period_to"
             " FROM schedule_override o"
             " LEFT JOIN subject sub ON sub.id = o.new_subject_id"
+            " LEFT JOIN schedule_slot s ON s.id = o.slot_id"
+            " LEFT JOIN subject old ON old.id = s.subject_id"
+            " LEFT JOIN schedule_period p ON p.id = s.period_id"
             # Разовый урок наследует учителя предмета так же, как урок сетки.
             " LEFT JOIN teacher t ON t.id = COALESCE(o.new_teacher_id, sub.teacher_id)"
             " WHERE o.child_id = ?"
@@ -779,6 +815,12 @@ def list_overrides(
 
 
 MARK_KINDS = {"test": "контрольная", "bring": "принести", "note": "заметка"}
+
+
+def _mark_fields(day: str | date, kind: str, text: str | None) -> tuple[str, str | None]:
+    if kind not in MARK_KINDS:
+        raise Invalid("Метка бывает трёх видов: контрольная, принести, заметка.")
+    return clean_date(day, field="Дата"), clean_optional_text(text, field="Что именно", max_length=NOTE_MAX)
 
 
 def add_mark(
@@ -798,10 +840,7 @@ def add_mark(
     не переносит, а выразить его было нечем, кроме отмены с заметкой, что
     неправда.
     """
-    if kind not in MARK_KINDS:
-        raise Invalid("Метка бывает трёх видов: контрольная, принести, заметка.")
-    when = clean_date(day, field="Дата")
-    note = clean_optional_text(text, field="Что именно", max_length=NOTE_MAX)
+    when, note = _mark_fields(day, kind, text)
     with conn:
         conn.execute("BEGIN IMMEDIATE")
         if slot_id is not None:
@@ -813,6 +852,52 @@ def add_mark(
             (child_id, when, slot_id, kind, note, moment.isoformat()),
         )
     return int(cursor.lastrowid)
+
+
+def update_mark(
+    conn: sqlite3.Connection,
+    mark_id: int,
+    day: str | date,
+    kind: str,
+    *,
+    slot_id: int | None = None,
+    text: str | None = None,
+) -> None:
+    when, note = _mark_fields(day, kind, text)
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        mark = conn.execute(
+            "SELECT m.child_id, p.id AS plan_id FROM lesson_mark m"
+            " LEFT JOIN preparation p ON p.mark_id = m.id WHERE m.id = ?", (mark_id,),
+        ).fetchone()
+        if mark is None:
+            raise NotFound("Такой метки в расписании нет.")
+        if mark["plan_id"] is not None and kind != "test":
+            raise Conflict("У контрольной уже есть план подготовки. Удалите метку с подтверждением, чтобы убрать план.")
+        if slot_id is not None:
+            _refuse_impossible(conn, mark["child_id"], when, slot_id, None)
+        conn.execute(
+            "UPDATE lesson_mark SET date = ?, slot_id = ?, kind = ?, text = ? WHERE id = ?",
+            (when, slot_id, kind, note, mark_id),
+        )
+
+
+def list_marks(conn: sqlite3.Connection, child_id: int) -> list[sqlite3.Row]:
+    """Метки семьи в родительской сетке, включая те, что относятся ко всему дню."""
+    return list(conn.execute(
+        "SELECT m.*, s.lesson_no, s.week_parity, sub.name AS subject_name,"
+        " p.name AS period_name, p.date_from AS period_from, p.date_to AS period_to,"
+        " prep.subject_id AS plan_subject_id, ps.name AS plan_subject_name,"
+        " o.action, o.new_date, COALESCE(o.new_subject_id, s.subject_id) AS effective_subject_id"
+        " FROM lesson_mark m LEFT JOIN schedule_slot s ON s.id = m.slot_id"
+        " LEFT JOIN subject sub ON sub.id = s.subject_id"
+        " LEFT JOIN schedule_period p ON p.id = s.period_id"
+        " LEFT JOIN schedule_override o ON o.child_id = m.child_id AND o.slot_id = m.slot_id AND o.date = m.date"
+        " LEFT JOIN preparation prep ON prep.mark_id = m.id"
+        " LEFT JOIN subject ps ON ps.id = prep.subject_id"
+        " WHERE m.child_id = ? ORDER BY m.date DESC, m.id",
+        (child_id,),
+    ))
 
 
 def marks_index(
@@ -858,7 +943,7 @@ def day_schedule(
     touched = {row["slot_id"]: row for row in overrides if row["date"] == stamp and row["slot_id"]}
 
     lessons: list[Lesson] = []
-    if period is not None:
+    if period is not None and period["kind"] == "study":
         parity = parity_on(date.fromisoformat(period["parity_anchor_date"]), day)
         grid = conn.execute(
             "SELECT s.*, sub.name AS subject_name, t.full_name AS teacher_name"
@@ -925,16 +1010,41 @@ def _lesson_from_slot(slot: sqlite3.Row, status: str, note: str | None = None) -
     )
 
 
+def _validate_times(begins: str | None, ends: str | None) -> None:
+    if begins and ends and ends <= begins:
+        raise Invalid("Окончание урока должно быть позже начала.")
+
+
+def _moved_times(
+    slot_start: str | None, slot_end: str | None, new_start: str | None, new_end: str | None
+) -> tuple[str | None, str | None]:
+    begins = new_start or slot_start
+    if new_end or not new_start or new_start == slot_start:
+        return begins, new_end or slot_end
+    if slot_start and slot_end and slot_end > slot_start:
+        start, end, shifted = (
+            datetime.combine(date.min, time.fromisoformat(value))
+            for value in (slot_start, slot_end, new_start)
+        )
+        finish = shifted + (end - start)
+        if finish.date() == date.min:
+            return begins, finish.strftime("%H:%M")
+    return begins, None
+
+
 def _moved_lesson(slot: sqlite3.Row, change: sqlite3.Row, status: str) -> Lesson:
-    """Перенесённый урок: что задано заменой, то и берётся, остальное — из слота."""
+    """Перенесённый урок с длительностью из сетки, если новое окончание не задано."""
+    begins, ends = _moved_times(slot["time_from"], slot["time_to"], change["new_time_from"], change["new_time_to"])
+    if begins and ends and ends <= begins:
+        ends = None  # прежняя запись могла содержать обратный интервал
     return Lesson(
         origin_date=change["date"],
         lesson_no=change["new_lesson_no"] if change["new_lesson_no"] is not None else slot["lesson_no"],
         subject_id=change["new_subject_id"] or slot["subject_id"],
         subject_name=change["new_subject_name"] or slot["subject_name"],
         teacher_name=change["new_teacher_name"] or slot["teacher_name"],
-        time_from=change["new_time_from"] or slot["time_from"],
-        time_to=change["new_time_to"] or slot["time_to"],
+        time_from=begins,
+        time_to=ends,
         room=change["new_room"] or slot["room"],
         note=change["note"],
         status=status,

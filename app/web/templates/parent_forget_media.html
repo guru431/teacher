@@ -8,6 +8,7 @@
 <section class="confirm-card">
   <p class="section-kicker">Подтверждение</p>
   <h1>Удалить все снимки: {{ child['name'] }}?</h1>
+  {% if error %}<p class="confirm-warning" role="alert">{{ error }}</p>{% endif %}
 
   {% if total %}
   <p class="confirm-note">Будет стёрто файлов: {{ total }}.</p>
@@ -24,6 +25,7 @@
   </p>
   <div class="confirm-actions">
     <form method="post" action="{{ base }}/parent/data/{{ child['id'] }}/forget-media">
+      <input type="hidden" name="stamp" value="{{ stamp }}">
       <button class="button button-danger" type="submit">Да, удалить {{ total }}</button>
     </form>
     <a class="button button-soft" href="{{ base }}/parent/data/{{ child['id'] }}">Отмена</a>

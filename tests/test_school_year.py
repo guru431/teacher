@@ -4,6 +4,7 @@
 пятиклассника в седьмой класс, поэтому факт начала года записывается в базе.
 """
 
+import re
 from datetime import UTC, datetime
 
 import pytest
@@ -29,14 +30,16 @@ NOW = datetime(2026, 8, 19, 12, 0, tzinfo=UTC)
     ("moment", "year"),
     [
         (datetime(2026, 9, 1, tzinfo=UTC), 2026),
+        (datetime(2026, 8, 31, 21, 30, tzinfo=UTC), 2026),
         (datetime(2026, 12, 31, tzinfo=UTC), 2026),
         (datetime(2027, 1, 1, tzinfo=UTC), 2026),
         (datetime(2027, 8, 31, tzinfo=UTC), 2026),
         (datetime(2027, 9, 1, tzinfo=UTC), 2027),
     ],
 )
-def test_school_year_is_counted_from_september(moment, year):
+def test_school_year_is_counted_from_september(moment, year, monkeypatch):
     """Учебный год называется по сентябрю, а не по календарю."""
+    monkeypatch.setenv("TEACHER_TZ", "Europe/Moscow")
     assert school_year_of(moment) == year
 
 
@@ -176,11 +179,19 @@ def test_the_plan_changes_nothing_by_itself(client, conn_factory):
         assert conn.execute("SELECT grade FROM child WHERE id = 1").fetchone()["grade"] == 5
 
 
-def test_the_screen_shows_the_plan_and_starts_the_year(client, parent_login, conn_factory):
+def _plan_form(screen):
+    return {
+        name: re.search(rf'name="{name}" value="([^"]+)"', screen.text)[1]
+        for name in ("year", "stamp")
+    }
+
+
+def test_the_screen_shows_the_plan_and_starts_the_year(client, parent_login, conn_factory, monkeypatch):
+    monkeypatch.setattr("app.web.routes_parent.now", lambda: MOMENT)
     parent_login()
 
     screen = client.get("/parent/school-year")
-    started = client.post("/parent/school-year", data={"copy_subjects": "true"})
+    started = client.post("/parent/school-year", data={**_plan_form(screen), "copy_subjects": "true"})
     again = client.get("/parent/school-year")
 
     with conn_factory() as conn:
@@ -190,6 +201,24 @@ def test_the_screen_shows_the_plan_and_starts_the_year(client, parent_login, con
     assert started.status_code == 200
     assert grade == 6
     assert "уже начат" in again.text
+
+
+def test_a_changed_school_year_plan_needs_new_confirmation(client, parent_login, conn_factory, monkeypatch):
+    monkeypatch.setattr("app.web.routes_parent.now", lambda: MOMENT)
+    parent_login()
+    initial = _plan_form(client.get("/parent/school-year"))
+
+    with conn_factory() as conn:
+        add_child(conn, "Новый ученик", grade=3, login="uch91", password="пароль-ученика", now=NOW)
+
+    refreshed = client.post("/parent/school-year", data=initial)
+    assert refreshed.status_code == 409
+    assert "Новый ученик: 3 класс" in refreshed.text
+    with conn_factory() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM school_year").fetchone()[0] == 0
+        assert [row["grade"] for row in conn.execute("SELECT grade FROM child ORDER BY id")] == [5, 3]
+
+    assert client.post("/parent/school-year", data=_plan_form(refreshed), follow_redirects=False).status_code == 303
 
 
 def test_the_school_year_screen_is_parent_only(client, child_login):

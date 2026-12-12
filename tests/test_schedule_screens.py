@@ -102,6 +102,75 @@ def test_parent_screen_lists_the_grid(client, parent_login, week, frozen_monday)
     assert "Действует сейчас" in page.text
 
 
+def test_parent_edits_an_existing_slot_from_the_grid(client, parent_login, week, frozen_monday):
+    parent_login()
+    edit = f"/parent/schedule?lesson={week['slot']}"
+    assert f'href="{edit}#lesson-edit"' in client.get("/parent/schedule").text
+
+    fields = client.get(edit).text.split('id="lesson-edit"', 1)[1].split("</form>", 1)[0]
+    assert '/parent/schedule/slots/edit"' in fields
+    assert 'name="room" maxlength="30" value="214"' in fields
+    assert f'<option value="{week["math"]}" selected>Математика</option>' in fields
+    changed = client.post(
+        "/parent/schedule/slots/edit",
+        data={
+            "slot_id": week["slot"], "weekday": 1, "lesson_no": 1, "subject_id": week["math"],
+            "teacher_id": "", "time_from": "08:30", "room": "216",
+        },
+        follow_redirects=False,
+    )
+    assert changed.status_code == 303
+    assert "каб. 216" in client.get("/child/1/schedule").text
+
+
+def test_parent_moves_and_removes_a_day_mark_with_a_plan(
+    client, parent_login, conn_factory, week, frozen_monday
+):
+    from app.schedule.store import add_mark
+    from app.textbooks.store import add_chapter, add_textbook
+    from app.tutor import preparation as prep
+    from tests.conftest import confirmation_form
+
+    with conn_factory() as conn:
+        mark = add_mark(conn, 1, frozen_monday, "test", text="Контрольный зачёт", moment=MONDAY)
+        book = add_textbook(conn, week["math"], "Математика")
+        chapter = add_chapter(conn, book, "Дроби")
+        plan = prep.save_preparation(conn, 1, mark, week["math"], [chapter], MONDAY)
+        prep.review_chapter(conn, 1, mark, chapter, MONDAY)
+    parent_login()
+
+    edit = f"/parent/schedule?mark={mark}"
+    assert f'href="{edit}#mark-edit"' in client.get("/parent/schedule").text
+    fields = client.get(edit).text.split('id="mark-edit"', 1)[1].split("</form>", 1)[0]
+    assert "Контрольный зачёт" in fields and 'value="2026-09-07"' in fields
+    moved = client.post(
+        "/parent/schedule/mark/edit",
+        data={"mark_id": mark, "day": "2026-09-09", "kind": "test", "slot_id": "", "text": "Контрольный зачёт"},
+        follow_redirects=False,
+    )
+    assert moved.status_code == 303
+    with conn_factory() as conn:
+        assert prep.test_mark(conn, 1, mark)["effective_date"] == "2026-09-09"
+        same_plan, [reviewed] = prep.preparation(conn, 1, mark)
+        assert same_plan["id"] == plan and reviewed["reviewed_at"] == MONDAY.isoformat()
+
+    retyped = client.post(
+        "/parent/schedule/mark/edit",
+        data={"mark_id": mark, "day": "2026-09-09", "kind": "note"},
+        follow_redirects=False,
+    )
+    assert retyped.status_code == 409
+
+    remove = f"/parent/delete/mark/{mark}"
+    preview = client.get(remove)
+    assert "планов подготовки: 1" in preview.text and "отметок повторения: 1" in preview.text
+    assert client.post(remove, data=confirmation_form(preview), follow_redirects=False).status_code == 303
+    with conn_factory() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM lesson_mark").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM preparation").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM schedule_slot").fetchone()[0] == 2
+
+
 def test_parent_adds_period_and_slot_through_forms(client, parent_login, conn_factory, accounts):
     from app.profile.store import add_subject
 
@@ -206,9 +275,12 @@ def test_deleting_period_lists_what_goes_with_it(client, parent_login, week):
 
 
 def test_slot_deletion_removes_it_from_the_week(client, parent_login, conn_factory, week, frozen_monday):
+    from tests.conftest import confirmation_form
+
     parent_login()
 
-    client.post(f"/parent/delete/slot/{week['slot']}", follow_redirects=False)
+    path = f"/parent/delete/slot/{week['slot']}"
+    client.post(path, data=confirmation_form(client.get(path)), follow_redirects=False)
 
     page = client.get("/child/1/schedule")
     assert "Математика" not in page.text
@@ -291,3 +363,34 @@ def test_a_mark_is_visible_in_the_week(client, parent_login, child_login, week, 
 
     assert "контрольная" in page
     assert "принести: альбом" in page
+
+
+def test_a_day_mark_is_shown_once_with_one_off_lessons(client, child_login, week, frozen_monday, conn_factory):
+    from app.schedule.store import add_lesson, add_mark
+
+    with conn_factory() as conn:
+        add_mark(conn, 1, frozen_monday, "bring", text="Папка", moment=MONDAY)
+        add_lesson(conn, 1, frozen_monday, new_subject_id=week["math"], new_lesson_no=3)
+        add_lesson(conn, 1, frozen_monday, new_subject_id=week["russian"], new_lesson_no=4)
+    child_login()
+
+    assert client.get("/child/1/schedule").text.count("Папка") == 1
+    assert client.get("/child/1").text.count("Папка") == 1
+
+
+def test_a_week_distinguishes_empty_study_days_holidays_and_missing_periods(
+    client, child_login, week, conn_factory
+):
+    from app.schedule.store import add_lesson, add_period
+
+    with conn_factory() as conn:
+        add_period(conn, 1, "Осенние", "2026-10-01", "2026-10-02", kind="holiday")
+        add_lesson(conn, 1, "2026-10-02", new_subject_id=week["math"], new_lesson_no=1)
+    child_login()
+
+    page = client.get("/child/1/schedule?week=2026-09-28").text
+
+    assert page.count("Расписание на этот день не задано") == 2
+    assert page.count("Уроков нет") == 2
+    assert page.count("Осенние — каникулы") == 2
+    assert "Математика" in page

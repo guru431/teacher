@@ -113,8 +113,76 @@ def test_new_edition_preserves_history_but_requires_outline_review(client, conn_
         assert "Сверьте все сохранённые главы" in page.text
         assert client.post(f"/parent/textbooks/{book}/confirm-outline", data={"stamp": "прежнее издание"}, follow_redirects=False).status_code == 409
         row = conn.execute("SELECT * FROM textbook WHERE id = ?", (book,)).fetchone()
-        client.post(f"/parent/textbooks/{book}/confirm-outline", data={"stamp": outline_identity_of(row)})
+        stamp = outline_identity_of(conn, row)
+        current = add_chapter(conn, book, "Другая глава", "2")
+        set_current_chapter(conn, book, current)
+        assert client.post(
+            f"/parent/textbooks/{book}/confirm-outline",
+            data={"stamp": stamp}, follow_redirects=False,
+        ).status_code == 409
+        set_current_chapter(conn, book, chapter)
+        review = client.get(f"/parent/textbooks/{book}/outline-review")
+        assert "Оглавление и текущая глава проверены" in review.text
+        assert "Новое оглавление ещё не прочитано" in review.text
+        stamp = outline_identity_of(conn, row)
+        client.post(f"/parent/textbooks/{book}/confirm-outline", data={"stamp": stamp})
         assert get_current_chapter(conn, book)["id"] == chapter
+
+
+def test_edition_review_rebinds_preparation_without_rewriting_history(
+    client, conn_factory, parent_login, tmp_path, monkeypatch,
+):
+    from app.textbooks.pdf import Piece
+    from app.textbooks.store import _store_pieces, attach_file, compare_outlines, parse_file
+    from app.tutor.preparation import preparation, review_chapter, save_preparation
+    from tests.conftest import PDF_BYTES
+
+    parent_login()
+    pdf = tmp_path / "source.pdf"
+    pdf.write_bytes(PDF_BYTES)
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Математика", 2026)
+        book = add_textbook(conn, subject, "Дроби")
+        attach_file(conn, book, pdf, tmp_path / "files", NOW)
+        with conn:
+            _store_pieces(conn, book, [Piece("2", "Сложение дробей", "Старый текст", 3, 5)])
+        old_chapter = conn.execute("SELECT id FROM chapter WHERE textbook_id = ?", (book,)).fetchone()[0]
+        mark = add_mark(conn, 1, "2026-09-10", "test", text="Дроби", moment=NOW)
+        save_preparation(conn, 1, mark, subject, [old_chapter], NOW)
+        review_chapter(conn, 1, mark, old_chapter, NOW)
+
+        latest = attach_file(conn, book, pdf, tmp_path / "files", NOW)
+        _, [retained] = preparation(conn, 1, mark)
+        assert retained["id"] == old_chapter and retained["reviewed_at"] == NOW.isoformat()
+        assert retained["outline_blocked"]
+
+        task = add_task(conn, 1, "Задача по прежнему изданию", NOW, subject_id=subject, chapter_id=old_chapter)
+        monkeypatch.setattr("app.textbooks.pdf.read_pages", lambda path: ["страница"] * 9)
+        monkeypatch.setattr("app.textbooks.pdf.split_into_chapters", lambda pages: [
+            Piece("4", "Сложение дробей", "Новый текст", 7, 9),
+        ])
+        parse_file(conn, book, NOW, source=pdf, expected_path=latest)
+
+        row = conn.execute("SELECT * FROM textbook WHERE id = ?", (book,)).fetchone()
+        review = compare_outlines(conn, row)
+        [match] = review["comparisons"]
+        new_chapter = match["match"]["id"]
+        assert new_chapter != old_chapter
+        url = f"/parent/textbooks/{book}/outline-review"
+        screen = client.get(url).text
+        assert "§ 2 · Сложение дробей · листы 3–5" in screen
+        assert "§ 4 · Сложение дробей · листы 7–9" in screen
+        assert "Контрольная 2026-09-10 · Дроби · повторено" in screen
+        answer = client.post(
+            url + "/map",
+            data={"snapshot_id": match["old"]["id"], "chapter_id": new_chapter, "stamp": review["stamp"]},
+            follow_redirects=False,
+        )
+        assert answer.status_code == 303
+        _, [moved] = preparation(conn, 1, mark)
+        assert moved["id"] == new_chapter and moved["reviewed_at"] == NOW.isoformat()
+        assert conn.execute("SELECT chapter_id FROM task WHERE id = ?", (task,)).fetchone()[0] == old_chapter
+        assert conn.execute("SELECT outline_retired FROM chapter WHERE id = ?", (old_chapter,)).fetchone()[0] == 1
 
 
 def test_empty_chosen_year_is_explained_without_hiding_old_homework(client, conn_factory, parent_login):

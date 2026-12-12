@@ -20,6 +20,7 @@
     var controls = study.querySelector(".study-controls");
     var toggle = study.querySelector("[data-study-toggle]");
     var field = study.querySelector('textarea[name="note"]');
+    var practiceReturn = study.querySelector("[data-practice-return]");
     function readStudy(key) { try { return window.sessionStorage.getItem(key); } catch (_) { return null; } }
     function saveStudy(key, value) { try { window.sessionStorage.setItem(key, value); } catch (_) { /* Хранилище может быть запрещено. */ } }
     function setStudy(on) {
@@ -27,17 +28,24 @@
       toggle.setAttribute("aria-pressed", String(on));
       toggle.textContent = on ? "Обычный вид" : "Заниматься";
       ["task", "history", "practice"].forEach(function (part) {
-        study.querySelector("[data-study-" + part + "]").hidden = !on;
+        var button = study.querySelector("[data-study-" + part + "]");
+        if (button) button.hidden = !on;
       });
       saveStudy(studyKey, on ? "on" : "off");
       var last = study.querySelector("#latest-message");
-      if (on && last) last.scrollIntoView({ block: "center" });
+      if (on && last && !practiceReturn) last.scrollIntoView({ block: "center" });
     }
     controls.hidden = false;
+    if (practiceReturn) {
+      study.classList.add("study-practice-open");
+      var practiceToggle = study.querySelector("[data-study-practice]");
+      if (practiceToggle) practiceToggle.setAttribute("aria-expanded", "true");
+    }
     setStudy(readStudy(studyKey) === "on");
     toggle.addEventListener("click", function () { setStudy(!study.classList.contains("study-mode")); });
     ["task", "history", "practice"].forEach(function (part) {
       var button = study.querySelector("[data-study-" + part + "]");
+      if (!button) return;
       button.addEventListener("click", function () {
         var open = study.classList.toggle("study-" + part + "-open");
         button.setAttribute("aria-expanded", String(open));
@@ -53,6 +61,7 @@
       });
       field.autofocus = false;
     }
+    if (practiceReturn) practiceReturn.focus();
     study.querySelectorAll("form[data-busy]").forEach(function (form) {
       form.addEventListener("submit", function (event) {
         window.setTimeout(function () {
@@ -65,6 +74,29 @@
           }
         }, 0);
       });
+    });
+  }
+
+  var origin = document.querySelector("[data-ask-chapter]");
+  var book = document.querySelector('.composer-form select[name="book_id"]');
+  var subject = document.querySelector('.composer-form select[name="subject_id"]');
+  if (book && subject) {
+    var forgetChapter = function () {
+      if (origin && !origin.hidden) {
+        origin.hidden = true;
+        var form = book.form;
+        form.elements.chapter_id.checked = false;
+        form.elements.place.value = "";
+      }
+    };
+    book.addEventListener("change", function () {
+      forgetChapter();
+      var chosen = book.options[book.selectedIndex].getAttribute("data-subject");
+      if (chosen) subject.value = chosen;
+    });
+    subject.addEventListener("change", function () {
+      forgetChapter();
+      if (book.options[book.selectedIndex].getAttribute("data-subject") !== subject.value) book.value = "";
     });
   }
 
@@ -144,7 +176,7 @@
   // равно проверяет их сам, и два разных значения расходились бы молча.
   var maxFiles = parseInt(form.getAttribute("data-max-files"), 10) || 0;
   var maxBytes = parseInt(form.getAttribute("data-max-bytes"), 10) || 0;
-  // Дольше этого запись не идёт: Whisper ждёт ограниченное время, а длинная
+  // Дольше этого запись не идёт: у службы диктовки есть предел ожидания, и длинная
   // запись всё равно не помещается в отведённое запросу.
   var MAX_SECONDS = 180;
 
@@ -157,6 +189,11 @@
   // хранит свой набор. Список собирается по всем — ребёнок должен видеть,
   // что именно уедет, одним перечнем.
   function refresh() {
+    if (recorded && !Array.prototype.some.call(voiceInput.files || [], isRecorded)) {
+      recorded = null;
+      dropPreview();
+      say("");
+    }
     if (!list) return;
     list.textContent = "";
     var total = 0;
@@ -304,12 +341,13 @@
   }
 
   function dropPreview() {
-    if (previewUrl) URL.revokeObjectURL(previewUrl);
-    previewUrl = null;
     if (preview) {
+      preview.querySelector("audio").pause();
       preview.remove();
       preview = null;
     }
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    previewUrl = null;
   }
 
   // Прослушать записанное до отправки. Иначе о том, что микрофон не работал

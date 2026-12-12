@@ -30,7 +30,7 @@
       <span class="status-dot" aria-hidden="true"></span>
       <span>
         <strong>Версия схемы</strong>
-        <small>{% if 'migrations' in problems %}Схема старее кода — часть страниц может не открыться.{% else %}Применено обновлений: {{ migrations|length }}.{% endif %}</small>
+        <small>{% if 'migrations' in problems %}Применённые обновления схемы не совпадают с комплектом приложения.{% else %}Применено обновлений: {{ migrations|length }}.{% endif %}</small>
       </span>
     </li>
     <li class="status-{{ 'bad' if 'files' in problems else 'good' }}">
@@ -45,9 +45,10 @@
       <span>
         <strong>Резервные копии</strong>
         <small>
-          {%- if backup_age_hours is none %}Ни одной копии ещё нет — данные существуют в единственном экземпляре.
-          {%- elif backup_age_hours <= backup_max_age_hours %}Последняя копия сделана {{ backup_age_hours }} ч назад, всего копий: {{ backup_count }}.
-          {%- else %}Последней копии уже {{ backup_age_hours }} ч — похоже, ночная задача не отрабатывает.{% endif -%}
+          {%- if backup_unavailable %}Не удалось проверить число и свежесть копий — хранилище недоступно.
+          {%- elif backup_age_hours is none %}Ни одной копии ещё нет — данные существуют в единственном экземпляре.
+          {%- elif backup_age_hours <= backup_max_age_hours %}Последняя копия сделана {{ backup_age_hours|int }} ч назад, всего копий: {{ backup_count }}.
+          {%- else %}Последняя копия старше {{ backup_max_age_hours }} ч. Проверьте ночную задачу.{% endif -%}
         </small>
       </span>
     </li>
@@ -70,7 +71,7 @@
 
 {# Состояние учебных функций — отдельно от инфраструктуры. База, схема, каталог
    файлов и копии бывают в полном порядке при неработающем главном действии:
-   модель за шлюзом молчит, Whisper лежит, каталог учебников недоступен — а
+   модель за шлюзом молчит, служба диктовки или каталог учебников недоступны — а
    экран выглядел исправным. Спрашивать модель по расписанию нельзя (это
    секунды ожидания и загрузка модели на каждый анонимный /ready), поэтому
    состояние берётся из настоящих операций, а «не проверялось» — отдельный
@@ -89,14 +90,22 @@
       <span>
         <strong>{{ feature['title'] }}</strong>
         <small>
-          {%- if feature['state'] == 'unknown' %}Ещё не проверялось — {{ feature['what'] }} с последнего запуска не запрашивали.
-          {%- elif feature['state'] == 'ok' %}Работало {{ feature['at'][:16]|replace('T', ' ') }} — {{ feature['what'] }}.
-          {%- else %}Не ответило {{ feature['at'][:16]|replace('T', ' ') }} — {{ feature['what'] }}.
-          Разбор и тесты пока не получатся; расписание, домашка и книги работают.{% endif -%}
+          {%- if feature['state'] == 'unknown' %}Ещё не проверялось — {{ feature['what'] }}.
+          {%- elif feature['state'] == 'ok' %}Работало {{ local_datetime(feature['at']) }} — {{ feature['what'] }}.
+          {%- else %}Не ответило {{ local_datetime(feature['at']) }} — {{ feature['what'] }}.{% endif -%}
         </small>
       </span>
     </li>
     {% endfor %}
+    {% if budget %}
+    <li class="status-warn">
+      <span class="status-dot" aria-hidden="true"></span>
+      <span>
+        <strong>Дневной бюджет моделей</strong>
+        <small>Запросы через модель приостановлены: {{ budget }}. Новый бюджет доступен с {{ budget_reset_day }} в 00:00 по времени семьи.</small>
+      </span>
+    </li>
+    {% endif %}
   </ul>
   <p class="muted">
     Состояние обновляется само, когда функцией пользуются: отдельных проверок

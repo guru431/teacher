@@ -213,10 +213,16 @@
       {% if row['level'] == 'shaky' %}<span class="badge-soft">шатко</span>{% endif %}
       {# Список сроков без действия повторением не был: запустить задание по
          просроченной теме было нечем, `make_quiz` умел только текущую главу. #}
+      {% if row['repeat_blocked'] == 'missing' %}
+      <small>Нужно восстановить главу темы</small>
+      {% elif row['repeat_blocked'] == 'outline' %}
+      <small>Сначала нужно сверить оглавление</small>
+      {% else %}
       <form class="inline-form" method="post"
             action="{{ base }}/child/{{ child['id'] }}/repeat/{{ row['topic_id'] }}">
         <button class="button button-soft button-tiny" type="submit">Повторить</button>
       </form>
+      {% endif %}
     </li>
     {% endfor %}
   </ul>

@@ -29,7 +29,7 @@ def _main() -> None:
         # отваливалась шара). Путь лежит в очереди, и ночная уборка — как раз то
         # место, где её надо разгребать: в запросном пути ждать шару нельзя.
         erased = erase_pending(conn, moment)
-        left = pending_erasures(conn)
+        left = pending_erasures(conn, moment)
     except sqlite3.OperationalError as error:
         # Схема ещё старая: сервис не перезапускался после выкладки. Это не
         # поломка уборки — она подождёт до следующего запуска.

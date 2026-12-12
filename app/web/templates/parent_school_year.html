@@ -4,6 +4,7 @@
 <section class="confirm-card">
   <p class="section-kicker">Раз в году</p>
   <h1>Начать {{ plan.year }}/{{ plan.year + 1 }} учебный год</h1>
+  {% if error %}<p class="confirm-warning" role="alert">{{ error }}</p>{% endif %}
 
   {% if plan.started %}
   <p class="confirm-note">Этот учебный год уже начат — повторно классы не переводятся.</p>
@@ -26,6 +27,8 @@
      Книги и главы остаются в прошлом году: учебник пятого класса шестикласснику
      не нужен, а копия записи без файла и без глав всё равно заводится заново. #}
   <form class="confirm-actions" method="post" action="{{ base }}/parent/school-year">
+    <input type="hidden" name="year" value="{{ plan.year }}">
+    <input type="hidden" name="stamp" value="{{ plan.stamp }}">
     <label class="switch">
       <input type="checkbox" name="copy_subjects" value="true" checked>
       Перенести предметы прошлого года ({{ plan.subjects }}) с их учителями

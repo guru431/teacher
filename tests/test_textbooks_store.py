@@ -12,6 +12,7 @@ from app.textbooks.store import (
     add_chapter,
     add_textbook,
     get_current_chapter,
+    list_chapters,
     list_textbooks,
     set_current_chapter,
 )
@@ -291,7 +292,7 @@ def test_page_count_is_known_from_the_moment_the_file_is_attached(conn, subject_
     source = tmp_path / "book.pdf"
     source.write_bytes(PDF_BYTES)
 
-    attach_file(conn, book, source, tmp_path / "files", NOW)
+    attached = attach_file(conn, book, source, tmp_path / "files", NOW)
 
     assert conn.execute(
         "SELECT page_count FROM textbook WHERE id = ?", (book,)
@@ -299,7 +300,7 @@ def test_page_count_is_known_from_the_moment_the_file_is_attached(conn, subject_
 
     # Неудачный разбор число страниц не отменяет: файл-то на месте.
     with pytest.raises(Invalid):
-        parse_file(conn, book, NOW, source=source)
+        parse_file(conn, book, NOW, source=source, expected_path=attached)
 
     assert conn.execute(
         "SELECT page_count FROM textbook WHERE id = ?", (book,)
@@ -484,6 +485,25 @@ def test_a_multi_year_book_can_be_continued_without_ocr_again(conn, subject_id):
     assert chapter["is_current"] == 0, "новый год начинается с другой главы"
 
 
+@pytest.mark.parametrize("needs_review", [False, True])
+def test_continued_book_keeps_edition_review_state(conn, subject_id, needs_review):
+    from app.textbooks.store import compare_outlines, continue_book, update_textbook
+
+    child_id = conn.execute("SELECT child_id FROM subject WHERE id = ?", (subject_id,)).fetchone()[0]
+    next_year = add_subject(conn, child_id, "Математика", year=2027)
+    book = add_textbook(conn, subject_id, "Учебник", edition="Первое")
+    add_chapter(conn, book, "Тема", "1")
+    if needs_review:
+        update_textbook(conn, book, "Учебник", None, "Второе", None)
+    fresh = continue_book(conn, book, next_year)
+    continued = conn.execute("SELECT * FROM textbook WHERE id = ?", (fresh,)).fetchone()
+    assert continued["outline_needs_review"] == int(needs_review)
+    if needs_review:
+        [old] = compare_outlines(conn, continued)["comparisons"]
+        [chapter] = list_chapters(conn, fresh)
+        assert old["old"]["chapter_id"] == chapter["id"]
+
+
 def test_an_interrupted_recognition_keeps_what_it_read(conn, subject_id, monkeypatch, tmp_path):
     """Прежде остановка теряла сорок минут работы: страницы копились в памяти."""
     from app.textbooks import ocr
@@ -527,17 +547,16 @@ def test_recognition_continues_from_the_first_unread_page(
 
     book = add_textbook(conn, subject_id, "Тетрадь")
     conn.execute("UPDATE textbook SET file_path = ? WHERE id = ?", (str(pdf), book))
-    for number in (1, 2):
+    for number, text in ((1, ""), (3, "прочитанная страница 3")):
         conn.execute(
             "INSERT INTO book_page (textbook_id, number, text, read_at) VALUES (?, ?, ?, ?)",
-            (book, number, "прочитано", "2026-09-15T08:00:00+00:00"),
+            (book, number, text, "2026-09-15T08:00:00+00:00"),
         )
     conn.commit()
 
     monkeypatch.setattr(ocr, "total_pages", lambda path: 4)
-    monkeypatch.setattr(ocr, "render_page", lambda pdf, number, workdir: tmp_path / "p.jpg")
-    (tmp_path / "p.jpg").write_bytes(b"jpeg")
-    monkeypatch.setattr(ocr, "read_page", lambda conn, image: asked.append(1) or "текст")
+    monkeypatch.setattr(ocr, "render_page", lambda pdf, number, workdir: workdir / f"p{number}.jpg")
+    monkeypatch.setattr(ocr, "read_page", lambda conn, image: asked.append(image.stem) or "текст")
 
     ocr.recognise(conn, book)
 
@@ -551,10 +570,87 @@ def test_recognition_continues_from_the_first_unread_page(
         "SELECT pages_read, parse_status FROM textbook WHERE id = ?", (book,)
     ).fetchone()
 
-    assert len(asked) == 2, "перечитывать уже прочитанное незачем"
+    assert asked == ["p2", "p4"]
+    assert conn.execute(
+        "SELECT text FROM book_page WHERE textbook_id = ? AND number = 3", (book,),
+    ).fetchone()[0] == "прочитанная страница 3"
     assert pages == [1, 2, 3, 4]
     assert state["pages_read"] == 4
     assert state["parse_status"] == "done"
+
+
+def test_recognition_removes_a_generated_fallback_after_reading_the_complete_scan(
+    conn, subject_id, tmp_path, monkeypatch,
+):
+    from app.textbooks import ocr
+
+    book, _ = _attached(conn, subject_id, tmp_path)
+    add_chapter(conn, book, "Глава из ручного оглавления")
+    monkeypatch.setattr(ocr, "total_pages", lambda path: 2)
+    monkeypatch.setattr(ocr, "render_page", lambda pdf, number, workdir: workdir / f"p{number}.jpg")
+    monkeypatch.setattr(ocr, "read_page", lambda conn, image: "Первый лист" if image.stem == "p1" else None)
+    ocr.recognise(conn, book)
+    assert "Весь учебник" in [chapter["title"] for chapter in list_chapters(conn, book)]
+
+    monkeypatch.setattr(ocr, "read_page", lambda conn, image: "§ 2. Новая тема\nТекст темы")
+    ocr.recognise(conn, book)
+    assert [chapter["title"] for chapter in list_chapters(conn, book)] == [
+        "Глава из ручного оглавления", "Новая тема",
+    ]
+
+
+def test_blank_page_requires_the_explicit_ocr_marker(conn, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.textbooks import ocr
+
+    image = tmp_path / "page.jpg"
+    image.write_bytes(b"synthetic-image")
+    monkeypatch.setattr(ocr, "ask", lambda *args, **kwargs: SimpleNamespace(text=" \n"))
+    assert ocr.read_page(conn, image) is None
+    monkeypatch.setattr(ocr, "ask", lambda *args, **kwargs: SimpleNamespace(text=f" {ocr.BLANK_PAGE}\n"))
+    assert ocr.read_page(conn, image) == ""
+
+
+@pytest.mark.parametrize("old_result", ["parsed", "broken", "ocr"])
+def test_processing_the_previous_pdf_cannot_change_the_new_edition(
+    conn, subject_id, monkeypatch, tmp_path, old_result,
+):
+    from contextlib import closing
+
+    from app.db import connect
+    from app.errors import Conflict
+    from app.textbooks import ocr, pdf, store
+
+    book, attached = _attached(conn, subject_id, tmp_path)
+    replacement = tmp_path / "replacement.pdf"
+    replacement.write_bytes(PDF_BYTES)
+    database = conn.execute("PRAGMA database_list").fetchone()["file"]
+
+    def replace_then_read(*args):
+        with closing(connect(Path(database))) as other:
+            store.attach_file(other, book, replacement, tmp_path / "files", NOW)
+        if old_result == "broken":
+            raise IndexError("Прежний PDF не разбирается")
+        return "старый текст" * 50 if old_result == "ocr" else ["старый текст" * 50] * 2
+
+    with pytest.raises(Conflict, match="Файл книги уже заменили"):
+        if old_result == "ocr":
+            monkeypatch.setattr(ocr, "total_pages", lambda path: 2)
+            monkeypatch.setattr(ocr, "render_page", lambda pdf, number, workdir: workdir / "p.jpg")
+            monkeypatch.setattr(ocr, "read_page", replace_then_read)
+            ocr.recognise(conn, book)
+        else:
+            monkeypatch.setattr(pdf, "read_pages", replace_then_read)
+            store.parse_file(conn, book, NOW, source=attached)
+
+    current = conn.execute("SELECT * FROM textbook WHERE id = ?", (book,)).fetchone()
+    assert current["file_path"] != str(attached)
+    assert (current["parse_status"], current["parse_error"], current["page_count"], current["pages_read"]) == (
+        "pending", None, 1, 0,
+    )
+    assert conn.execute("SELECT COUNT(*) FROM book_page").fetchone()[0] == 0
+    assert list_chapters(conn, book) == []
 
 
 # --- жизненный цикл файла книги (аудит 2026-09-16) --------------------------

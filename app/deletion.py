@@ -10,6 +10,8 @@
 таблиц. Список короткий и меняется вместе с формами, которые эти записи заводят.
 """
 
+import hashlib
+import json
 import logging
 import sqlite3
 from dataclasses import dataclass
@@ -32,6 +34,10 @@ FILE_MAY_APPEAR = timedelta(minutes=10)
 
 class LastParent(Conflict):
     """Удаляют единственный родительский вход — 409 с понятным текстом."""
+
+
+class DeletionChanged(Conflict):
+    """Данные изменились после показа подтверждения."""
 
 
 @dataclass(frozen=True)
@@ -182,7 +188,37 @@ KINDS: dict[str, Kind] = {
     "override": Kind(
         what="изменение в расписании",
         table="schedule_override",
-        title_sql="SELECT date FROM schedule_override WHERE id = ?",
+        title_sql=(
+            "SELECT o.date || ' · ' || COALESCE(src.name, dest.name, 'урок')"
+            " || COALESCE(' №' || sl.lesson_no, '')"
+            " || COALESCE(' · ' || sl.time_from || COALESCE('–' || sl.time_to, ''), '')"
+            " || CASE o.action WHEN 'cancelled' THEN ' · отмена' WHEN 'moved' THEN ' · перенос'"
+            " ELSE ' · разовый урок' END"
+            " || COALESCE(CASE WHEN src.id IS NOT NULL THEN ' · предмет: ' || dest.name END, '')"
+            " || COALESCE(' · новая дата ' || o.new_date, '')"
+            " || COALESCE(' · №' || o.new_lesson_no, '')"
+            " || COALESCE(' · ' || o.new_time_from || COALESCE('–' || o.new_time_to, ''), '')"
+            " || COALESCE(' · каб. ' || o.new_room, '')"
+            " || COALESCE(' · учитель: ' || t.full_name, '')"
+            " FROM schedule_override o LEFT JOIN schedule_slot sl ON sl.id = o.slot_id"
+            " LEFT JOIN subject src ON src.id = sl.subject_id"
+            " LEFT JOIN subject dest ON dest.id = o.new_subject_id"
+            " LEFT JOIN teacher t ON t.id = o.new_teacher_id WHERE o.id = ?"
+        ),
+    ),
+    "mark": Kind(
+        what="метку расписания",
+        table="lesson_mark",
+        title_sql=(
+            "SELECT date || ' · ' || COALESCE(NULLIF(text, ''),"
+            " CASE kind WHEN 'test' THEN 'Контрольная' WHEN 'bring' THEN 'Взять с собой'"
+            " ELSE 'Заметка' END) FROM lesson_mark WHERE id = ?"
+        ),
+        dependants=(
+            ("планов подготовки", "SELECT COUNT(*) FROM preparation WHERE mark_id = ?"),
+            ("глав в планах", "SELECT COUNT(*) FROM preparation_chapter c JOIN preparation p ON p.id = c.preparation_id WHERE p.mark_id = ?"),
+            ("отметок повторения", "SELECT COUNT(*) FROM preparation_chapter c JOIN preparation p ON p.id = c.preparation_id WHERE p.mark_id = ? AND c.reviewed_at IS NOT NULL"),
+        ),
     ),
     "textbook": Kind(
         what="учебник",
@@ -302,8 +338,35 @@ def describe_deletion(
     return described, row[0], losses
 
 
+def record_identity(conn: sqlite3.Connection, table: str, record_id: int) -> str:
+    row = conn.execute(
+        "SELECT token FROM deletion_identity WHERE table_name = ? AND record_id = ?",
+        (table, record_id),
+    ).fetchone()
+    if row is None:
+        raise NotFound("Такой записи нет.")
+    return row["token"]
+
+
+def confirmation_stamp(*snapshot: object) -> str:
+    return hashlib.sha256(json.dumps(snapshot, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def deletion_preview(
+    conn: sqlite3.Connection, kind: str, record_id: int
+) -> tuple[Kind, str, list[str], str]:
+    described, title, losses = describe_deletion(conn, kind, record_id)
+    instance = record_identity(conn, described.table, record_id)
+    row = conn.execute(f"SELECT * FROM {described.table} WHERE id = ?", (record_id,)).fetchone()
+    orphan_task = _task_left_alone(conn, record_id) if kind == "session" else None
+    files = _files_of(conn, described, record_id, orphan_task=orphan_task)
+    stamp = confirmation_stamp(kind, instance, list(row), title, losses, sorted(files))
+    return described, title, losses, stamp
+
+
 def delete_record(
-    conn: sqlite3.Connection, kind: str, record_id: int, moment: datetime
+    conn: sqlite3.Connection, kind: str, record_id: int, moment: datetime,
+    *, stamp: str | None = None,
 ) -> None:
     """Удалить запись. Каскады доделывает сама база — на то они и в схеме.
 
@@ -346,6 +409,8 @@ def delete_record(
                     "Это единственный родительский вход. Без него в настройки больше"
                     " не попасть — сначала заведите второй."
                 )
+        if stamp is not None and stamp != deletion_preview(conn, kind, record_id)[3]:
+            raise DeletionChanged("Запись изменилась. Проверьте обновлённый список перед удалением.")
         affected = []
         if kind == "override":
             change = conn.execute("SELECT child_id, date, new_date FROM schedule_override WHERE id = ?", (record_id,)).fetchone()
@@ -424,14 +489,18 @@ def _remember_to_erase(
     """
     for path in paths:
         conn.execute(
-            "INSERT OR IGNORE INTO pending_file_delete (path, created_at) VALUES (?, ?)",
+            "INSERT INTO pending_file_delete (path, created_at) VALUES (?, ?)"
+            " ON CONFLICT(path) DO UPDATE SET available_at = NULL",
             (path, moment.isoformat()),
         )
 
 
-def pending_erasures(conn: sqlite3.Connection) -> int:
+def pending_erasures(conn: sqlite3.Connection, moment: datetime | None = None) -> int:
     """Сколько файлов ждут повторной попытки стирания. Для экрана «Система»."""
-    return conn.execute("SELECT COUNT(*) FROM pending_file_delete").fetchone()[0]
+    return conn.execute(
+        "SELECT COUNT(*) FROM pending_file_delete WHERE available_at IS NULL"
+        " OR available_at <= ?", (moment.isoformat() if moment else "",),
+    ).fetchone()[0]
 
 
 def _task_left_alone(conn: sqlite3.Connection, session_id: int) -> int | None:
@@ -470,8 +539,10 @@ def erase_pending(
 
     jobs = list(
         conn.execute(
-            "SELECT id, path, created_at FROM pending_file_delete ORDER BY id LIMIT ?",
-            (limit,),
+            "SELECT id, path, created_at FROM pending_file_delete"
+            " WHERE available_at IS NULL OR available_at <= ?"
+            " ORDER BY last_try_at IS NOT NULL, last_try_at, attempts, id LIMIT ?",
+            (moment.isoformat(), limit),
         )
     )
     if not jobs:
@@ -503,10 +574,13 @@ def erase_pending(
         return done
 
     erased = with_deadline(f"delete-files-{jobs[0]['id']}", unlink_all, [])
+    removed = 0
     with conn:
         if erased:
             marks = ", ".join("?" * len(erased))
-            conn.execute(f"DELETE FROM pending_file_delete WHERE id IN ({marks})", erased)
+            removed = conn.execute(
+                f"DELETE FROM pending_file_delete WHERE id IN ({marks})", erased
+            ).rowcount
         done = set(erased)
         left = [job["id"] for job in jobs if job["id"] not in done]
         if left:
@@ -516,7 +590,7 @@ def erase_pending(
                 f" last_try_at = ? WHERE id IN ({marks})",
                 (moment.isoformat(), *left),
             )
-    return len(erased)
+    return removed
 
 
 def _is_child_account(conn: sqlite3.Connection, account_id: int) -> bool:

@@ -57,6 +57,33 @@ def test_homework_of_another_child_is_not_touched(school):
         set_homework_status(conn, homework_id, 999, "done")
 
 
+def test_legacy_uncheckable_quiz_item_can_be_skipped_without_affecting_score(
+    school, client, child_login,
+):
+    conn, subject = school["conn"], school["subject"]
+    with conn:
+        quiz_id = conn.execute(
+            "INSERT INTO quiz (child_id, subject_id, created_at) VALUES (1, ?, ?)",
+            (subject, NOW.isoformat()),
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO quiz_item (quiz_id, statement, answer, given, correct)"
+            " VALUES (?, 'Дважды два', '4', '4', 1)", (quiz_id,),
+        )
+        item = conn.execute(
+            "INSERT INTO quiz_item (quiz_id, statement, answer) VALUES (?, 'Запиши выражение', '2^3')",
+            (quiz_id,),
+        ).lastrowid
+
+    child_login()
+    before = client.get(f"/quiz/{quiz_id}").text
+    assert "Этот вопрос нельзя проверить автоматически" in before
+    assert f"/quiz/item/{item}/discuss" in before
+    completed = client.post(f"/quiz/item/{item}/skip", data={"quiz_id": quiz_id})
+    assert completed.status_code == 200 and "Верно 1 из 1" in completed.text
+    assert conn.execute("SELECT COUNT(*) FROM mastery").fetchone()[0] == 0
+
+
 def test_homework_opens_a_real_session(client, child_login, school, monkeypatch):
     """Из задания открывается разбор — иначе это просто список дел."""
     monkeypatch.setattr(

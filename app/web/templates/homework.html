@@ -141,8 +141,8 @@
     {% for quiz in quizzes %}
     <li>
       <a class="session-link" href="{{ base }}/quiz/{{ quiz['id'] }}">
-        <span class="session-text">{{ quiz['subject_name'] or 'Тест' }} · {{ quiz['created_at'][:10] }}</span>
-        <span class="session-meta"><small>{% if not quiz['answered'] %}Ещё не отвечал{% elif quiz['answered'] < quiz['total'] %}Отвечено {{ quiz['answered'] }} из {{ quiz['total'] }}{% else %}{{ quiz['right_ones'] }} из {{ quiz['total'] }}{% endif %}</small></span>
+        <span class="session-text">{{ quiz['subject_name'] or 'Тест' }} · {{ local_date(quiz['created_at']) }}</span>
+        <span class="session-meta"><small>{% include 'quiz_status.html' %}</small></span>
       </a>
     </li>
     {% endfor %}

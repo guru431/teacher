@@ -107,6 +107,45 @@ def test_unknown_reference_is_not_retried_and_failures_are_bounded(lesson, monke
     assert conn.execute("SELECT solve_attempts FROM task WHERE id = ?", (lesson["task"],)).fetchone()[0] == 1
 
 
+def test_an_interrupted_last_reference_attempt_can_recover(lesson, monkeypatch):
+    class Interrupted(BaseException):
+        pass
+
+    conn, task_id = lesson["conn"], lesson["task"]
+    with conn:
+        conn.execute("UPDATE task SET answer = NULL, solve_attempts = 2 WHERE id = ?", (task_id,))
+
+    def interrupt(*args, **kwargs):
+        raise Interrupted
+
+    monkeypatch.setattr("app.tutor.store.ask", interrupt)
+    with pytest.raises(Interrupted):
+        solve(conn, task_id, NOW)
+    assert solve(conn, task_id, NOW + timedelta(minutes=3)) is None
+    monkeypatch.setattr("app.tutor.store.ask", lambda *a, **k: Reply("15", "m", 1, 1, 0))
+    assert solve(conn, task_id, NOW + timedelta(minutes=6)) == "15"
+
+
+def test_returning_reference_protects_delayed_hint_without_advancing(
+    lesson, conn_factory, monkeypatch,
+):
+    conn, task_id = lesson["conn"], lesson["task"]
+    with conn:
+        conn.execute("UPDATE task SET answer = NULL WHERE id = ?", (task_id,))
+
+    def delayed_reply(*args, **kwargs):
+        with conn_factory() as other, other:
+            other.execute("UPDATE task SET answer = '15' WHERE id = ?", (task_id,))
+        return Reply("В корзине 15 яблок", "m", 1, 1, 0)
+
+    monkeypatch.setattr("app.tutor.store.ask", delayed_reply)
+    for _ in range(4):
+        turn = hint(conn, lesson["session"], 1, NOW, advance=True)
+        assert (turn.verdict, turn.stage) == ("redacted", 1)
+    monkeypatch.setattr("app.tutor.store.ask", lambda *a, **k: Reply("Проверь первый шаг", "m", 1, 1, 0))
+    assert hint(conn, lesson["session"], 1, NOW, advance=True).stage == 2
+
+
 @pytest.mark.parametrize(("given", "expected"), [("2^3", "3^2"), ("2 < 3", "2 > 3"), ("не 15", "15"), ("двести один", "1")])
 def test_bad_numeric_answers_do_not_improve_any_consumer(lesson, given, expected):
     from app.tutor.homework import answer_quiz_item
@@ -500,16 +539,28 @@ def test_a_dot_is_not_a_story_of_the_solution(lesson, spy):
     assert check_answer(conn, session, 1, "15", NOW) is None
 
 
-def test_a_double_check_scores_the_topic_once(client, conn_factory, accounts, monkeypatch):
+def test_explain_differently_does_not_refresh_answer_attempts(lesson, spy):
+    from app.tutor.store import CONFUSED_NOTE, finish
+
+    conn, session = lesson["conn"], lesson["session"]
+    for attempt in range(ANSWER_ATTEMPTS_MAX):
+        check_answer(conn, session, 1, str(attempt), NOW)
+    hint(conn, session, 1, NOW, child_note=CONFUSED_NOTE, confused=True)
+    assert check_answer(conn, session, 1, "15", NOW) is None
+
+    finish(conn, session, 1, "gave_up", NOW)
+    with pytest.raises(Invalid, match="закончен"):
+        hint(conn, session, 1, NOW, child_note=CONFUSED_NOTE, confused=True)
+    assert conn.execute("SELECT confusions FROM session WHERE id = ?", (session,)).fetchone()[0] == 1
+
+@pytest.mark.parametrize("second", ["15", "17"])
+def test_a_double_check_scores_the_topic_once(client, conn_factory, accounts, second):
     """Двойное нажатие «Проверить» засчитывало теме один верный ответ дважды.
 
-    Оба запроса видели открытый разбор, и оба начисляли мастерство; теперь
-    начисляет только тот, кто разбор закрыл. Второй запрос здесь — тот же
-    вызов по строке, прочитанной до закрытия.
+    Второе соединение не может записать ответ или реплику после закрытия.
     """
     from app.profile.store import add_subject
     from app.textbooks.store import add_chapter, add_textbook
-    from app.tutor import store
 
     with conn_factory() as conn:
         subject = add_subject(conn, 1, "Математика", 2026)
@@ -519,16 +570,28 @@ def test_a_double_check_scores_the_topic_once(client, conn_factory, accounts, mo
             answer="15",
         )
         session = start_session(conn, 1, task, NOW)
-        still_open = store.session_of(conn, session, 1)
-
         assert check_answer(conn, session, 1, "15", NOW) is True
-        with monkeypatch.context() as patch:
-            patch.setattr(store, "session_of", lambda *args: still_open)
-            assert check_answer(conn, session, 1, "15", NOW) is True
+        with conn_factory() as other, pytest.raises(Invalid, match="закончен"):
+            check_answer(other, session, 1, second, NOW)
 
         totals = conn.execute("SELECT day_right, day_total FROM mastery").fetchone()
+        assert len(history(conn, session)) == 2
 
     assert (totals["day_right"], totals["day_total"]) == (1, 1)
+
+
+def test_error_saving_feedback_rolls_back_both_answer_and_result(lesson):
+    import sqlite3
+
+    conn, session = lesson["conn"], lesson["session"]
+    conn.execute(
+        "CREATE TEMP TRIGGER fail_feedback BEFORE INSERT ON message WHEN new.role = 'helper'"
+        " BEGIN SELECT raise(ABORT, 'feedback save failed'); END"
+    )
+    with pytest.raises(sqlite3.IntegrityError, match="feedback save failed"):
+        check_answer(conn, session, 1, "15", NOW)
+    assert not history(conn, session)
+    assert conn.execute("SELECT ended_at FROM session WHERE id = ?", (session,)).fetchone()[0] is None
 
 
 def test_a_solved_task_puts_its_topic_into_mastery(client, conn_factory, accounts):
@@ -595,6 +658,16 @@ def test_practice_attempts_run_out(lesson, monkeypatch):
 )
 def test_guard_catches_the_answer_and_lets_hints_through(reply, answer, leaks):
     assert guard.leaks_answer(reply, answer) is leaks
+
+
+@pytest.mark.parametrize(("reply", "answer"), [
+    ("Ответ: да", "да"),
+    ("Правильное слово: ёж", "ёж"),
+    ("x = 3 + 1 = 4", "x=4"),
+    ("Взяли 1/2 %", "0,005"),
+])
+def test_guard_filters_short_answers_and_math_results(reply, answer):
+    assert guard.screen(reply, answer, stage=2)[1] == "redacted"
 
 
 def test_a_foreign_subject_does_not_open_another_childs_chapter(
@@ -673,6 +746,25 @@ def test_a_wordy_difficulty_does_not_lose_the_task(lesson, monkeypatch):
     [item] = make_practice(lesson["conn"], lesson["task"], NOW)
 
     assert (item["statement"], item["answer"], item["difficulty"]) == ("2+2", "4", 1)
+
+
+def test_fill_practice_keeps_the_first_answer_and_both_days(lesson, monkeypatch):
+    from app.tutor.motivation import streak_of
+
+    replies = iter([
+        '[{"statement":"2+2","answer":"4","difficulty":1e999},{"statement":"5+5","answer":"2^3"}]',
+        '[{"statement":"2+2","answer":"4"},{"statement":"3+3","answer":"6"},{"statement":"4+4","answer":"8"}]',
+    ])
+    monkeypatch.setattr("app.tutor.store.ask", lambda *a, **k: Reply(next(replies), "m", 1, 1, 0))
+    conn, task_id = lesson["conn"], lesson["task"]
+    [first] = make_practice(conn, task_id, NOW)
+    assert not answer_practice(conn, first["id"], 1, "5", TODAY)
+    added = make_practice(conn, task_id, NOW, fill=True)
+    assert len(added) == 3 and added[0]["id"] == first["id"]
+    assert added[0]["attempts"] == 1
+    tomorrow = TODAY + timedelta(days=1)
+    assert answer_practice(conn, first["id"], 1, "4", tomorrow)
+    assert streak_of(conn, 1, tomorrow) == 2
 
 
 def test_a_practice_item_can_be_discussed_on_its_own(lesson, spy):

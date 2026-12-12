@@ -4,6 +4,7 @@
 <section class="confirm-card">
   <p class="section-kicker">Подтверждение</p>
   <h1>Удалить {{ what }} «{{ title }}»?</h1>
+  {% if error %}<p class="confirm-warning" role="alert">{{ error }}</p>{% endif %}
 
   {% if losses %}
   <p class="confirm-note">Удаление затронет:</p>
@@ -23,6 +24,7 @@
   {% else %}
   <div class="confirm-actions">
     <form method="post" action="{{ base }}/parent/delete/{{ kind }}/{{ record_id }}">
+      <input type="hidden" name="stamp" value="{{ stamp }}">
       <button class="button button-danger" type="submit">Да, удалить</button>
     </form>
     <a class="button button-soft" href="{{ base }}/parent/children">Отмена</a>

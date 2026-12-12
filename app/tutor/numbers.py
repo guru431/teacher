@@ -51,9 +51,9 @@ _NUMBER = re.compile(_SIGN + r"\d+(?:[.,]\d+)?")
 # Обыкновенная дробь: «2/3», «-1/2». Пробелы вокруг косой черты школьник ставит.
 _FRACTION = re.compile(r"(" + _SIGN + r"\d+(?:[.,]\d+)?)\s*/\s*(\d+(?:[.,]\d+)?)")
 # Процент сразу за числом — и знаком, и словом в любом падеже.
-_PERCENT = re.compile(r"^\s*(?:%|процент\w*)", re.IGNORECASE)
+_PERCENT = re.compile(r"^\s*(?:%|процент(?:а|ов|ы)?\b)", re.IGNORECASE)
 # Обозначение величины перед числом: «x = 3», «S=12».
-_LABEL = re.compile(r"(\w{1,12})\s*=\s*$", re.UNICODE)
+_LABEL = re.compile(r"(?<!\w)([а-яёa-z]\w{0,11})\s*=\s*$", re.IGNORECASE)
 
 _UNITS_NUMERALS = {
     "ноль": 0, "нуль": 0,
@@ -128,8 +128,31 @@ _MEASURES = {
     "рублей": "руб", "коп": "коп", "копеек": "коп",
     "%": "%",
 }
+for _unit, _names in {
+    "мм": "миллиметр миллиметра миллиметров миллиметры",
+    "см": "сантиметр сантиметра сантиметров сантиметры",
+    "дм": "дециметр дециметра дециметров дециметры",
+    "м": "метр метра метров метры",
+    "км": "километр километра километров километры",
+    "мг": "миллиграмм миллиграмма миллиграммов миллиграммы",
+    "г": "грамм грамма граммов граммы",
+    "кг": "килограмм килограмма килограммов килограммы",
+    "ц": "центнер центнера центнеров центнеры",
+    "т": "тонна тонны тонн",
+    "мл": "миллилитр миллилитра миллилитров миллилитры",
+    "л": "литр литра литров литры",
+}.items():
+    _MEASURES.update(dict.fromkeys(_names.split(), _unit))
+_RATES = {
+    ("км", "ч"): "км/ч",
+    ("м", "с"): "м/с",
+    ("км", "мин"): "км/мин",
+    ("м", "мин"): "м/мин",
+}
 # Единица сразу за числом: знак процента, градус или слово из списка.
-_UNIT_AFTER = re.compile(r"^\s*(%|°|[A-Za-zА-Яа-яЁё]{1,8}[²³]?)", re.UNICODE)
+_UNIT_AFTER = re.compile(
+    r"^\s*(%|°|[а-яёa-z]+[²³]?\b)(?:\s*/\s*([а-яёa-z]+)\b)?", re.IGNORECASE
+)
 # Предмет счёта сразу за числом: «15 яблок». Единицей он не считается (см.
 # `_MEASURES`), но два числа друг от друга отличает только он.
 _NOUN_AFTER = re.compile(r"^\s*([A-Za-zА-Яа-яЁё]{3,})\b", re.UNICODE)
@@ -181,12 +204,15 @@ def _unit_after(tail: str) -> str | None:
     if found is None:
         return None
     word = found[1]
+    base = _MEASURES.get(word.casefold())
+    if found[2]:
+        return _RATES.get((base, _MEASURES.get(found[2].casefold())))
     if word.endswith(("²", "³")):
         base = _MEASURES.get(word[:-1].casefold())
         return f"{base}{word[-1]}" if base else None
     if word == "°":
         return "°"
-    return _MEASURES.get(word.casefold())
+    return base
 
 
 def _noun_after(tail: str) -> str | None:
@@ -236,7 +262,7 @@ def _after_a_number(text: str, position: int) -> bool:
 
 def _attributes(source: str, position: int) -> tuple[str | None, str | None]:
     """(единица, предмет счёта) сразу за числом. Единица главнее предмета."""
-    tail = source[position : position + 24]
+    tail = source[position:]
     unit = _unit_after(tail)
     return unit, (None if unit else _noun_after(tail))
 
@@ -265,8 +291,10 @@ def readings(text: str) -> list[Reading]:
                 value = -value
             # Дробь точна, когда делится нацело либо конечной дробью:
             # «4/2» — это 2, а «2/3» записать конечной дробью нельзя.
-            exact = abs(round(value, 6) - value) < _EXACT
             unit, noun = _attributes(rest, fraction.end())
+            if _PERCENT.match(rest[fraction.end():]):
+                value, unit, noun = value / 100, "%", None
+            exact = abs(round(value, 6) - value) < _EXACT
             found.append(
                 Reading(
                     values=frozenset({value}),
@@ -490,10 +518,12 @@ def _supported_answer(text: str) -> bool:
     чисел из произвольной реплики остаётся только у стража.
     """
     source = (text or "").casefold().replace("−", "-").strip()
+    if source.rstrip(".!") == "нет":
+        return True
     if re.search(r"\b(?:не|нет|кроме|миллион\w*|миллиард\w*)\b", source):
         return False
     if not readings(source):
-        return not re.search(r"[\d<>=+*/^{}()[\]²³]", source)
+        return any(char.isalpha() for char in source) and not re.search(r"[\d<>=+*/^{}()[\]²³]", source)
     source = re.sub(r"^ответ\s*:\s*", "", source).rstrip(".!")
     # Запятая без пробела внутри числа — десятичная. Списки разделяют «и»,
     # «или», точка с запятой или запятая перед пробелом/обозначением величины.
@@ -506,6 +536,11 @@ def _supported_answer(text: str) -> bool:
 def _short_scalar(source: str) -> bool:
     source = re.sub(r"^[а-яёa-z]{1,12}\s*=\s*", "", source)
     source = re.sub(r"^минус\s+", "-", source)
+    if "/" in source:
+        amount, _, unit = source.partition(" ")
+        if re.fullmatch(r"-?\d+(?:[.,]\d+)?", amount) and _unit_after(unit) in _RATES.values():
+            if re.fullmatch(r"[а-яёa-z]+\s*/\s*[а-яёa-z]+", unit.strip()):
+                return True
     numeric = re.fullmatch(
         r"-?\d+(?:[.,]\d+)?(?:\s*/\s*(\d+(?:[.,]\d+)?))?"
         r"(?:\s*[%°]|\s+([а-яёa-z]+[²³]?))?", source,

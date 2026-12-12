@@ -5,7 +5,7 @@ import pytest
 from app.errors import Invalid, NotFound
 from app.llm import Reply
 from app.profile.store import add_subject
-from app.schedule.store import add_mark, add_period, add_slot, cancel_lesson, move_lesson
+from app.schedule.store import add_mark, add_period, add_slot, cancel_lesson, move_lesson, update_slot
 from app.textbooks.store import add_chapter, add_textbook
 from app.tutor import preparation as prep
 
@@ -88,3 +88,48 @@ def test_parent_sees_preparation_but_cannot_answer_for_child(preparation_school,
     parent_login()
     assert client.get(f"/child/1/prepare/{mark}").status_code == 200
     assert client.post(f"/child/1/prepare/{mark}/review/{chapters[0]}", follow_redirects=False).status_code == 400
+
+
+def test_preparation_resumes_the_existing_quiz_then_counts_it_as_done(
+    preparation_school, client, child_login, monkeypatch,
+):
+    conn, subject, _, chapters, _, mark = preparation_school
+    prep.save_preparation(conn, 1, mark, subject, chapters, NOW)
+    child_login()
+    monkeypatch.setattr("app.web.routes_tutor.now", lambda: NOW)
+    calls = []
+
+    def quiz(conn, role, messages, **kwargs):
+        calls.append(role)
+        return Reply('[{"statement":"Дважды два?","answer":"4"},{"statement":"Трижды три?","answer":"9"}]', "m", 1, 1, 0)
+
+    monkeypatch.setattr("app.tutor.homework.ask", quiz)
+    generated = client.post("/child/1/quiz", data={
+        "subject_id": subject, "chapter_id": chapters[0], "preparation_mark_id": mark,
+    }, follow_redirects=False)
+    quiz_id = int(generated.headers["location"].rsplit("/", 1)[-1])
+    first, second = conn.execute("SELECT id FROM quiz_item WHERE quiz_id = ? ORDER BY id", (quiz_id,)).fetchall()
+    client.post(f"/quiz/item/{first[0]}", data={"quiz_id": quiz_id, "given": "4"})
+    path = f"/child/1/prepare/{mark}"
+    page = client.get(path).text
+    assert f'href="/quiz/{quiz_id}">Продолжить · 1 из 2</a>' in page
+    assert client.get(generated.headers["location"]).status_code == 200 and calls == ["quiz"]
+    client.post(f"/quiz/item/{second[0]}", data={"quiz_id": quiz_id, "given": "9"})
+    page = client.get(path).text
+    assert "Продолжить ·" not in page and "завершено тестов: 1" in page
+
+
+def test_changing_lesson_subject_pauses_its_plan(preparation_school, client, child_login):
+    conn, subject, _, chapters, slot, mark = preparation_school
+    prep.save_preparation(conn, 1, mark, subject, chapters, NOW)
+    prep.review_chapter(conn, 1, mark, chapters[0], NOW)
+    new_subject = add_subject(conn, 1, "Биология", 2026)
+    update_slot(conn, slot, 1, 1, new_subject)
+    child_login()
+    path = f"/child/1/prepare/{mark}"
+    assert "У контрольной новый предмет" in client.get(path).text
+    assert client.post(f"{path}/review/{chapters[0]}").status_code == 400
+    assert client.post("/child/1/quiz", data={
+        "subject_id": subject, "chapter_id": chapters[0], "preparation_mark_id": mark,
+    }).status_code == 400
+    assert prep.preparation(conn, 1, mark)[1][0]["reviewed_at"] == NOW.isoformat()

@@ -1,13 +1,17 @@
+import hashlib
+import json
 import logging
 import re
 import shutil
 import sqlite3
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
-from app.deletion import _remember_to_erase, erase_pending
-from app.errors import Invalid, NotFound
+from app.deletion import _remember_to_erase, erase_pending, record_identity
+from app.errors import Conflict, Invalid, NotFound
+from app.textbooks.pdf import Piece
 from app.validation import (
     AUTHORS_MAX,
     CHAPTER_NUMBER_MAX,
@@ -32,6 +36,8 @@ def add_textbook(
     year: int | None = None,
     kind: str = "textbook",
     isbn: str | None = None,
+    *,
+    commit: bool = True,
 ) -> int:
     cursor = conn.execute(
         "INSERT INTO textbook (subject_id, title, authors, edition, year, kind, isbn)"
@@ -46,7 +52,8 @@ def add_textbook(
             clean_isbn(isbn),
         ),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
     return int(cursor.lastrowid)
 
 
@@ -80,11 +87,7 @@ def update_textbook(
             (*fields, textbook_id),
         )
         if tuple(previous) != fields:
-            conn.execute(
-                "UPDATE textbook SET outline_needs_review = 1 WHERE id = ?"
-                " AND EXISTS (SELECT 1 FROM chapter WHERE textbook_id = ?)",
-                (textbook_id, textbook_id),
-            )
+            _remember_outline(conn, textbook_id)
 
 
 # Насколько лист файла может отстоять от печатной страницы. Обложка, титул,
@@ -112,9 +115,153 @@ def identity_of(book: sqlite3.Row) -> str:
     )
 
 
-def outline_identity_of(book: sqlite3.Row) -> str:
-    """Подтверждение оглавления относится к показанным файлу и описанию книги."""
-    return f"{book['year'] or ''} | {identity_of(book)}"
+def _remember_outline(conn: sqlite3.Connection, textbook_id: int) -> None:
+    if conn.execute(
+        "SELECT 1 FROM edition_chapter_snapshot WHERE textbook_id = ?", (textbook_id,)
+    ).fetchone() is None:
+        conn.execute(
+            "INSERT INTO edition_chapter_snapshot"
+            " (textbook_id, chapter_id, number, title, page_from, page_to, is_current)"
+            " SELECT textbook_id, id, number, title, page_from, page_to, is_current"
+            " FROM chapter WHERE textbook_id = ? AND outline_retired = 0 ORDER BY id",
+            (textbook_id,),
+        )
+    conn.execute(
+        "UPDATE textbook SET outline_needs_review = 1 WHERE id = ?"
+        " AND EXISTS (SELECT 1 FROM edition_chapter_snapshot WHERE textbook_id = ?)",
+        (textbook_id, textbook_id),
+    )
+
+
+def outline_identity_of(
+    conn: sqlite3.Connection, book: sqlite3.Row, chapters: list[sqlite3.Row] | None = None,
+) -> str:
+    """Версия файла и именно того списка глав, который проверяет родитель."""
+    if chapters is None:
+        chapters = list_chapters(conn, book["id"])
+    fields = ("title", "authors", "edition", "isbn", "file_path", "year",
+              "outline_needs_review", "parse_status", "pages_read", "last_chapter_id")
+    chapter_fields = ("id", "parent_id", "number", "title", "page_from", "page_to", "is_current")
+    version = [
+        record_identity(conn, "textbook", book["id"]),
+        [book[field] for field in fields],
+        [[record_identity(conn, "chapter", chapter["id"]),
+          *(chapter[field] for field in chapter_fields)] for chapter in chapters],
+        [list(row) for row in _outline_snapshot(conn, book["id"])],
+    ]
+    return hashlib.sha256(json.dumps(version, ensure_ascii=False).encode()).hexdigest()
+
+
+def _outline_snapshot(conn: sqlite3.Connection, textbook_id: int) -> list[sqlite3.Row]:
+    return list(conn.execute(
+        "SELECT * FROM edition_chapter_snapshot WHERE textbook_id = ? ORDER BY id",
+        (textbook_id,),
+    ))
+
+
+def compare_outlines(conn: sqlite3.Connection, book: sqlite3.Row) -> dict:
+    chapters = list_chapters(conn, book["id"])
+    snapshot = _outline_snapshot(conn, book["id"])
+    # Уже начатые сверки, созданные старой версией приложения, не имеют снимка.
+    # Текущий список всё равно показываем, чтобы его можно было проверить.
+    loaded = book["parse_status"] in ("done", "partial")
+    old_ids = {row["chapter_id"] for row in snapshot}
+    candidates = [
+        chapter for chapter in chapters
+        if chapter["id"] not in old_ids or (loaded and chapter["page_from"] is not None)
+    ]
+    matched = set()
+    comparisons = []
+    for old in snapshot:
+        same_id = next((chapter for chapter in candidates if chapter["id"] == old["chapter_id"]), None)
+        same_title = [
+            chapter for chapter in candidates if chapter["title"].casefold() == old["title"].casefold()
+        ]
+        exact = [chapter for chapter in same_title if chapter["number"] == old["number"]]
+        best = exact or same_title
+        match = same_id or (best[0] if len(best) == 1 else None)
+        if match:
+            matched.add(match["id"])
+        plans = list(conn.execute(
+            "SELECT lm.id, lm.date, lm.text, pc.reviewed_at FROM preparation_chapter pc"
+            " JOIN preparation p ON p.id = pc.preparation_id"
+            " JOIN lesson_mark lm ON lm.id = p.mark_id WHERE pc.chapter_id = ?"
+            " ORDER BY lm.date, lm.id",
+            (old["chapter_id"],),
+        ))
+        comparisons.append({"old": old, "match": match, "plans": plans})
+    return {
+        "stamp": outline_identity_of(conn, book, chapters),
+        "comparisons": comparisons,
+        "candidates": candidates,
+        "added": [chapter for chapter in candidates if chapter["id"] not in matched],
+        "chapters": chapters,
+    }
+
+
+def map_outline_chapter(
+    conn: sqlite3.Connection, book: sqlite3.Row, snapshot_id: int, chapter_id: int, stamp: str,
+) -> None:
+    """Перенести текущую отметку, закладку и планы, сохранив главы истории."""
+    review = compare_outlines(conn, book)
+    if review["stamp"] != stamp or not book["outline_needs_review"]:
+        raise Conflict("Оглавление изменилось. Откройте сверку снова.")
+    if not any(chapter["id"] == chapter_id for chapter in review["candidates"]):
+        raise NotFound("Такой главы в новом оглавлении нет.")
+    old = next((row["old"] for row in review["comparisons"] if row["old"]["id"] == snapshot_id), None)
+    if old is None:
+        raise NotFound("Такой главы в прежнем оглавлении нет.")
+    previous_id = old["chapter_id"]
+    if previous_id == chapter_id:
+        return
+    if previous_id is not None:
+        old_chapter = conn.execute(
+            "SELECT is_current FROM chapter WHERE id = ? AND textbook_id = ?",
+            (previous_id, book["id"]),
+        ).fetchone()
+        if old_chapter is None:
+            raise NotFound("Такой главы в прежнем оглавлении нет.")
+        conn.execute(
+            "INSERT INTO preparation_chapter (preparation_id, chapter_id, reviewed_at)"
+            " SELECT preparation_id, ?, reviewed_at FROM preparation_chapter WHERE chapter_id = ?"
+            " ON CONFLICT (preparation_id, chapter_id) DO UPDATE"
+            " SET reviewed_at = COALESCE(MAX(preparation_chapter.reviewed_at, excluded.reviewed_at),"
+            " preparation_chapter.reviewed_at, excluded.reviewed_at)",
+            (chapter_id, previous_id),
+        )
+        conn.execute("DELETE FROM preparation_chapter WHERE chapter_id = ?", (previous_id,))
+        conn.execute(
+            "UPDATE chapter SET outline_retired = 1, is_current = 0 WHERE id = ?", (previous_id,),
+        )
+        if old_chapter["is_current"]:
+            conn.execute("UPDATE chapter SET is_current = 1 WHERE id = ?", (chapter_id,))
+        conn.execute(
+            "UPDATE textbook SET last_chapter_id = ? WHERE id = ? AND last_chapter_id = ?",
+            (chapter_id, book["id"], previous_id),
+        )
+    conn.execute(
+        "UPDATE edition_chapter_snapshot SET chapter_id = ?"
+        " WHERE textbook_id = ? AND (id = ? OR chapter_id = ?)",
+        (chapter_id, book["id"], snapshot_id, previous_id),
+    )
+
+
+def confirm_outline(conn: sqlite3.Connection, book: sqlite3.Row, stamp: str) -> None:
+    if stamp != outline_identity_of(conn, book) or not book["outline_needs_review"]:
+        raise Conflict("Книга изменилась после открытия страницы. Сверьте новое оглавление ещё раз.")
+    if book["parse_status"] == "done":
+        conn.execute(
+            "UPDATE chapter SET outline_retired = 1, is_current = 0"
+            " WHERE textbook_id = ? AND from_file = 1 AND page_from IS NULL",
+            (book["id"],),
+        )
+        conn.execute(
+            "UPDATE textbook SET last_chapter_id = NULL WHERE id = ?"
+            " AND last_chapter_id IN (SELECT id FROM chapter WHERE outline_retired = 1)",
+            (book["id"],),
+        )
+    conn.execute("DELETE FROM edition_chapter_snapshot WHERE textbook_id = ?", (book["id"],))
+    conn.execute("UPDATE textbook SET outline_needs_review = 0 WHERE id = ?", (book["id"],))
 
 
 def confirm_companion(
@@ -255,7 +402,8 @@ def add_chapter(
 def list_chapters(conn: sqlite3.Connection, textbook_id: int) -> list[sqlite3.Row]:
     return list(
         conn.execute(
-            "SELECT * FROM chapter WHERE textbook_id = ? ORDER BY id", (textbook_id,)
+            "SELECT * FROM chapter WHERE textbook_id = ? AND outline_retired = 0 ORDER BY id",
+            (textbook_id,),
         )
     )
 
@@ -291,7 +439,7 @@ def set_current_chapter(
     выбирает главу списком, и пара идентификаторов там не может разойтись.
     """
     chapter = conn.execute(
-        "SELECT textbook_id FROM chapter WHERE id = ?", (chapter_id,)
+        "SELECT textbook_id FROM chapter WHERE id = ? AND outline_retired = 0", (chapter_id,)
     ).fetchone()
     if chapter is None:
         raise NotFound("Такой главы нет.")
@@ -374,6 +522,8 @@ def attach_file(
     source: Path,
     files_root: Path,
     moment: datetime,
+    *,
+    expected_identity: str | None = None,
 ) -> Path:
     """Положить файл учебника на шару и запомнить путь.
 
@@ -405,14 +555,52 @@ def attach_file(
     не поток, поэтому недописанная копия сразу уходит в очередь стирания — как
     у `keep_original`. Книга при этом остаётся с прежним файлом.
     """
-    from app.health import with_deadline
-    from app.textbooks.pdf import NotAPdf, verify_pdf
-
+    identity = expected_identity or record_identity(conn, "textbook", textbook_id)
     book = conn.execute(
         "SELECT file_path FROM textbook WHERE id = ?", (textbook_id,)
     ).fetchone()
     if book is None:
         raise NotFound("Такого учебника нет.")
+    require_file_version(conn, textbook_id, book["file_path"], identity)
+
+    target, pages = copy_pdf(conn, source, files_root, moment, prefix=str(textbook_id))
+    try:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            require_file_version(conn, textbook_id, book["file_path"], identity)
+            if book["file_path"]:
+                _remember_outline(conn, textbook_id)
+            conn.execute(
+                "UPDATE textbook SET file_path = ?, parse_status = 'pending',"
+                " parse_error = NULL, page_count = ?, pages_read = 0 WHERE id = ?",
+                (str(target), pages, textbook_id),
+            )
+            _forget_derived_text(conn, textbook_id)
+            if book["file_path"] and conn.execute(
+                "SELECT 1 FROM textbook WHERE file_path = ?", (book["file_path"],)
+            ).fetchone() is None:
+                _remember_to_erase(conn, [book["file_path"]], moment)
+    except BaseException:
+        discard_files(conn, [target], moment)
+        raise
+    if book["file_path"]:
+        erase_pending(conn, moment)
+    return target
+
+
+def discard_files(conn: sqlite3.Connection, files: list[Path], moment: datetime) -> None:
+    if files:
+        with conn:
+            _remember_to_erase(conn, [str(file) for file in files], moment)
+        erase_pending(conn, moment)
+
+
+def copy_pdf(
+    conn: sqlite3.Connection, source: Path, files_root: Path, moment: datetime, *, prefix: str,
+) -> tuple[Path, int]:
+    """Проверить staging и подготовить уникальную копию до записи ссылки в БД."""
+    from app.health import with_deadline
+    from app.textbooks.pdf import NotAPdf, verify_pdf
 
     # Файл проверяется в staging, ДО того как он заменит прежний. Иначе
     # повреждённый PDF уносил с собой работающую книгу: путь менялся, старый
@@ -424,7 +612,7 @@ def attach_file(
 
     target_dir = files_root / "textbooks"
     stamp = moment.strftime("%Y%m%d-%H%M%S")
-    target = target_dir / f"{textbook_id}-{stamp}-{uuid4().hex[:8]}.pdf"
+    target = target_dir / f"{prefix}-{stamp}-{uuid4().hex}.pdf"
 
     def copy() -> Path:
         target_dir.mkdir(parents=True, exist_ok=True)
@@ -433,44 +621,16 @@ def attach_file(
 
     deadline = COPY_DEADLINE_BASE + source.stat().st_size / COPY_BYTES_PER_SECOND
     if with_deadline(f"attach-{target.name}", copy, None, timeout=deadline) is None:
-        with conn:
-            _remember_to_erase(conn, [str(target)], moment)
-        erase_pending(conn, moment)
+        discard_files(conn, [target], moment)
         raise Invalid(
             "Файл не удалось положить в хранилище: шара недоступна или не ответила"
             " вовремя. Прежний файл книги на месте — попробуйте позже."
         )
 
-    # Число страниц известно уже здесь — `verify_pdf` его посчитал. Прежде оно
-    # записывалось только удавшимся разбором, и у скана, который разобрать
-    # нельзя, экран молчал о размере книги: прикинуть, сколько займёт
-    # распознавание (секунды на страницу), было не по чему.
-    with conn:
-        conn.execute(
-            "UPDATE textbook SET file_path = ?, parse_status = 'pending',"
-            " parse_error = NULL, page_count = ?, pages_read = 0 WHERE id = ?",
-            (str(target), pages, textbook_id),
-        )
-        _forget_derived_text(conn, textbook_id, needs_review=bool(book["file_path"]))
-    # Прежний файл стирается только тогда, когда на него не осталось ссылок:
-    # книга, продолженная в следующем году, — это вторая запись с ТЕМ ЖЕ путём,
-    # и безусловное удаление оставляло её со ссылкой на несуществующий PDF.
-    # Ровно та же проверка стоит при удалении записей (`app/deletion.py`), а
-    # при замене её не было. Стирается после записи нового пути — не раньше,
-    # иначе неудачное копирование оставляло бы книгу без файла вовсе.
-    if book["file_path"] and book["file_path"] != str(target):
-        shared = conn.execute(
-            "SELECT 1 FROM textbook WHERE file_path = ? AND id <> ?",
-            (book["file_path"], textbook_id),
-        ).fetchone()
-        if shared is None:
-            _remember_to_erase(conn, [book["file_path"]], moment)
-            conn.commit()
-            erase_pending(conn, moment)
-    return target
+    return target, pages
 
 
-def _forget_derived_text(conn: sqlite3.Connection, textbook_id: int, *, needs_review: bool = True) -> None:
+def _forget_derived_text(conn: sqlite3.Connection, textbook_id: int) -> None:
     """Снять с книги всё, что вычислено из прежнего файла.
 
     Текст главы, границы страниц и сами страницы принадлежат конкретному
@@ -490,12 +650,7 @@ def _forget_derived_text(conn: sqlite3.Connection, textbook_id: int, *, needs_re
     """
     conn.execute("DELETE FROM book_page WHERE textbook_id = ?", (textbook_id,))
     conn.execute(
-        "DELETE FROM chapter WHERE textbook_id = ? AND from_file = 1 AND is_current = 0"
-        " AND NOT EXISTS (SELECT 1 FROM task WHERE chapter_id = chapter.id)"
-        " AND NOT EXISTS (SELECT 1 FROM topic WHERE chapter_id = chapter.id)"
-        " AND NOT EXISTS (SELECT 1 FROM quiz WHERE chapter_id = chapter.id)"
-        " AND NOT EXISTS (SELECT 1 FROM chapter sub WHERE sub.parent_id = chapter.id)"
-        " AND NOT EXISTS (SELECT 1 FROM textbook b WHERE b.last_chapter_id = chapter.id)",
+        f"DELETE FROM chapter WHERE textbook_id = ? AND {_UNREFERENCED_AUTOMATIC}",
         (textbook_id,),
     )
     conn.execute(
@@ -503,16 +658,32 @@ def _forget_derived_text(conn: sqlite3.Connection, textbook_id: int, *, needs_re
         " WHERE textbook_id = ?",
         (textbook_id,),
     )
-    if needs_review:
-        conn.execute(
-            "UPDATE textbook SET outline_needs_review = 1 WHERE id = ?"
-            " AND EXISTS (SELECT 1 FROM chapter WHERE textbook_id = ?)",
-            (textbook_id, textbook_id),
-        )
+
+
+_UNREFERENCED_AUTOMATIC = (
+    "from_file = 1 AND outline_retired = 0 AND is_current = 0"
+    " AND NOT EXISTS (SELECT 1 FROM task WHERE chapter_id = chapter.id)"
+    " AND NOT EXISTS (SELECT 1 FROM topic WHERE chapter_id = chapter.id)"
+    " AND NOT EXISTS (SELECT 1 FROM quiz WHERE chapter_id = chapter.id)"
+    " AND NOT EXISTS (SELECT 1 FROM preparation_chapter WHERE chapter_id = chapter.id)"
+    " AND NOT EXISTS (SELECT 1 FROM chapter sub WHERE sub.parent_id = chapter.id)"
+    " AND NOT EXISTS (SELECT 1 FROM textbook b WHERE b.last_chapter_id = chapter.id)"
+)
+
+
+def require_file_version(
+    conn: sqlite3.Connection, textbook_id: int, expected_path: str | None, identity: str,
+) -> None:
+    book = conn.execute("SELECT file_path FROM textbook WHERE id = ?", (textbook_id,)).fetchone()
+    if book is None:
+        raise NotFound("Такого учебника нет.")
+    if book["file_path"] != expected_path or record_identity(conn, "textbook", textbook_id) != identity:
+        raise Conflict("Файл книги уже заменили. Откройте новое издание.")
 
 
 def parse_file(
-    conn: sqlite3.Connection, textbook_id: int, moment: datetime, *, source: Path
+    conn: sqlite3.Connection, textbook_id: int, moment: datetime, *,
+    source: Path, expected_path: Path | None = None, expected_identity: str | None = None,
 ) -> int:
     """Разобрать приложенный PDF на главы с текстом. Возвращает число глав.
 
@@ -526,46 +697,67 @@ def parse_file(
     двести мегабайт по CIFS, которая при недоступности висит бесконечно, — в
     запросном пути родителя, хотя тот же файл ещё лежал на локальном диске.
     """
-    from app.textbooks.pdf import NoTextLayer, read_pages, split_into_chapters
+    if expected_path is None:
+        # При запуске непосредственно по опубликованному файлу источник сам
+        # задаёт версию. Локальный staging передаётся вместе с путём копии.
+        expected_path = source
+    version = str(expected_path)
+    identity = expected_identity or record_identity(conn, "textbook", textbook_id)
+    require_file_version(conn, textbook_id, version, identity)
 
-    book = conn.execute(
-        "SELECT file_path FROM textbook WHERE id = ?", (textbook_id,)
-    ).fetchone()
-    if book is None:
-        raise NotFound("Такого учебника нет.")
-    if not book["file_path"]:
-        raise Invalid("К учебнику не приложен файл.")
+    parsed = read_pdf(source)
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        require_file_version(conn, textbook_id, version, identity)
+        save_pdf_text(conn, textbook_id, parsed, moment)
+    if parsed.error_message:
+        raise Invalid(parsed.error_message)
+    return len(parsed.pieces)
+
+
+@dataclass(frozen=True)
+class ParsedPdf:
+    pages: list[str]
+    pieces: list[Piece]
+    error: str | None = None
+    error_message: str | None = None
+
+
+def read_pdf(source: Path) -> ParsedPdf:
+    """Разобрать локальный файл до того, как вызывающий код откроет транзакцию."""
+    from app.textbooks.pdf import NoTextLayer, read_pages, split_into_chapters
 
     try:
         pages = read_pages(source)
-        pieces = split_into_chapters(pages)
+        return ParsedPdf(pages, split_into_chapters(pages))
     except NoTextLayer:
-        _mark_failed(conn, textbook_id, "scan")
-        raise Invalid(
+        return ParsedPdf(
+            [], [], "scan",
             "В этом файле нет текстового слоя — это скан страниц. Разобрать его"
-            " можно распознаванием: `python -m app.textbooks.ocr --textbook N`."
-        ) from None
-    except Exception as error:
-        # Структурная ошибка разборщика — это состояние файла, а не сервиса:
-        # наружу уходит 400 с честным статусом, а не пятисотка. Но сюда же
-        # попадает и ошибка в нашем `split_into_chapters` — её место остаётся
-        # в журнале, иначе баг сервиса не отличить от битого PDF.
-        log.warning("разбор учебника %d не удался", textbook_id, exc_info=True)
-        _mark_failed(conn, textbook_id, "broken")
-        raise Invalid(
-            f"Файл не разбирается ({type(error).__name__}) — похоже, он повреждён."
-        ) from None
-
-    with conn:
-        conn.execute("BEGIN IMMEDIATE")
-        _store_pieces(conn, textbook_id, pieces)
-        _store_pages(conn, textbook_id, pages, moment)
-        conn.execute(
-            "UPDATE textbook SET parse_status = 'done', parse_error = NULL,"
-            " page_count = ?, pages_read = ? WHERE id = ?",
-            (len(pages), len(pages), textbook_id),
+            " можно распознаванием: `python -m app.textbooks.ocr --textbook N`.",
         )
-    return len(pieces)
+    except Exception as error:
+        log.warning("разбор PDF учебника не удался", exc_info=True)
+        return ParsedPdf(
+            [], [], "broken",
+            f"Файл не разбирается ({type(error).__name__}) — похоже, он повреждён.",
+        )
+
+
+def save_pdf_text(
+    conn: sqlite3.Connection, textbook_id: int, parsed: ParsedPdf, moment: datetime,
+) -> None:
+    """Сохранить результат разбора в транзакции вызывающего кода."""
+    if parsed.error:
+        _mark_failed_in_transaction(conn, textbook_id, parsed.error)
+        return
+    _store_pieces(conn, textbook_id, parsed.pieces, complete=True)
+    _store_pages(conn, textbook_id, parsed.pages, moment)
+    conn.execute(
+        "UPDATE textbook SET parse_status = 'done', parse_error = NULL,"
+        " page_count = ?, pages_read = ? WHERE id = ?",
+        (len(parsed.pages), len(parsed.pages), textbook_id),
+    )
 
 
 def _store_pages(
@@ -603,15 +795,27 @@ PARSE_ERRORS = {
 }
 
 
-def _mark_failed(conn: sqlite3.Connection, textbook_id: int, reason: str) -> None:
+def _mark_failed(
+    conn: sqlite3.Connection, textbook_id: int, expected_path: str, identity: str, reason: str,
+) -> None:
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        require_file_version(conn, textbook_id, expected_path, identity)
+        _mark_failed_in_transaction(conn, textbook_id, reason)
+
+
+def _mark_failed_in_transaction(conn: sqlite3.Connection, textbook_id: int, reason: str) -> None:
     conn.execute(
-        "UPDATE textbook SET parse_status = 'failed', parse_error = ? WHERE id = ?",
-        (reason, textbook_id),
+        "UPDATE textbook SET parse_status = 'failed', parse_error = ?,"
+        " pages_read = (SELECT COUNT(*) FROM book_page WHERE textbook_id = ?)"
+        " WHERE id = ?",
+        (reason, textbook_id, textbook_id),
     )
-    conn.commit()
 
 
-def _store_pieces(conn: sqlite3.Connection, textbook_id: int, pieces: list) -> None:
+def _store_pieces(
+    conn: sqlite3.Connection, textbook_id: int, pieces: list, *, complete: bool = False,
+) -> None:
     """Разложить разобранные куски по главам книги.
 
     Главы сверяются по паре «номер и название», как и ввоз оглавления. По
@@ -621,14 +825,17 @@ def _store_pieces(conn: sqlite3.Connection, textbook_id: int, pieces: list) -> N
 
     Транзакцией владеет вызывающий код, который записывает и статус разбора.
     """
+    chapters = list_chapters(conn, textbook_id)
     have = {
         (row["number"], row["title"]): row["id"]
-        for row in list_chapters(conn, textbook_id)
+        for row in chapters
     }
+    used = set()
     for piece in pieces:
         title = piece.title[:TITLE_MAX]
         found = have.get((piece.number, title))
         if found is not None:
+            used.add(found)
             # Глава уже заведена руками — дополняем её текстом, а не плодим двойник.
             conn.execute(
                 "UPDATE chapter SET text = ?, page_from = ?, page_to = ? WHERE id = ?",
@@ -653,6 +860,22 @@ def _store_pieces(conn: sqlite3.Connection, textbook_id: int, pieces: list) -> N
         # Совпадающие и номером, и названием куски — это одна глава,
         # распознанная дважды: второй дополняет первую, а не плодит двойник.
         have[(piece.number, title)] = fresh
+        used.add(fresh)
+    if not complete:
+        return
+    stale = [(row["id"],) for row in chapters if row["from_file"] and row["id"] not in used]
+    if stale:
+        deleted = conn.executemany(
+            f"DELETE FROM chapter WHERE id = ? AND {_UNREFERENCED_AUTOMATIC}", stale,
+        ).rowcount
+        # Главы со ссылками остаются для сверки. Текст и номера страниц уже
+        # принадлежат новому полному разбору, поэтому прежние убираем из поиска.
+        if deleted != len(stale):
+            _remember_outline(conn, textbook_id)
+            conn.executemany(
+                "UPDATE chapter SET text = NULL, page_from = NULL, page_to = NULL WHERE id = ?",
+                stale,
+            )
 
 
 def continue_book(
@@ -670,34 +893,34 @@ def continue_book(
     записи в справочнике. Владение решается при удалении: файл стирается
     только тогда, когда на него не осталось других ссылок (см. `app/deletion.py`).
     """
-    book = conn.execute(
-        "SELECT b.*, s.child_id FROM textbook b JOIN subject s ON s.id = b.subject_id"
-        " WHERE b.id = ?",
-        (textbook_id,),
-    ).fetchone()
-    if book is None:
-        raise NotFound("Такой книги нет.")
-    target = conn.execute(
-        "SELECT id, child_id, year FROM subject WHERE id = ?", (subject_id,)
-    ).fetchone()
-    if target is None:
-        raise NotFound("Такого предмета нет.")
-    if target["child_id"] != book["child_id"]:
-        raise Invalid("Это предмет другого ученика.")
-    if target["id"] == book["subject_id"]:
-        raise Invalid("Эта книга уже относится к этому предмету.")
-
     with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        book = conn.execute(
+            "SELECT b.subject_id, s.child_id FROM textbook b JOIN subject s ON s.id = b.subject_id"
+            " WHERE b.id = ?",
+            (textbook_id,),
+        ).fetchone()
+        if book is None:
+            raise NotFound("Такой книги нет.")
+        target = conn.execute(
+            "SELECT id, child_id FROM subject WHERE id = ?", (subject_id,)
+        ).fetchone()
+        if target is None:
+            raise NotFound("Такого предмета нет.")
+        if target["child_id"] != book["child_id"]:
+            raise Invalid("Это предмет другого ученика.")
+        if target["id"] == book["subject_id"]:
+            raise Invalid("Эта книга уже относится к этому предмету.")
         fresh = conn.execute(
             # `page_offset_for` едет вместе со смещением: файл у двух записей
             # один и тот же, и заставлять родителя перепроверять то, что он уже
             # проверил, значит поднимать тревогу на пустом месте.
             "INSERT INTO textbook (subject_id, title, authors, edition, year, kind,"
             " isbn, file_path, parse_status, parse_error, page_count, pages_read,"
-            " page_offset, page_offset_for)"
+            " page_offset, page_offset_for, outline_needs_review)"
             " SELECT ?, title, authors, edition, year, kind, isbn, file_path,"
             " parse_status, parse_error, page_count, pages_read, page_offset,"
-            " page_offset_for FROM textbook WHERE id = ?",
+            " page_offset_for, outline_needs_review FROM textbook WHERE id = ?",
             (subject_id, textbook_id),
         ).lastrowid
         # Главы с текстом переезжают вместе с книгой — ради них всё и делается.
@@ -712,7 +935,7 @@ def continue_book(
             "INSERT INTO chapter (textbook_id, number, title, text, page_from, page_to,"
             " from_file)"
             " SELECT ?, number, title, text, page_from, page_to, from_file FROM chapter"
-            " WHERE textbook_id = ? ORDER BY id",
+            " WHERE textbook_id = ? AND outline_retired = 0 ORDER BY id",
             (fresh, textbook_id),
         )
         # Страницы — тоже. Без них у продолженной книги «с. 14» не находило
@@ -723,6 +946,19 @@ def continue_book(
             " SELECT ?, number, text, read_at FROM book_page WHERE textbook_id = ?",
             (fresh, textbook_id),
         )
+        snapshot = _outline_snapshot(conn, textbook_id)
+        if snapshot:
+            ids = {
+                old["id"]: new["id"]
+                for old, new in zip(list_chapters(conn, textbook_id), list_chapters(conn, fresh))
+            }
+            conn.executemany(
+                "INSERT INTO edition_chapter_snapshot"
+                " (textbook_id, chapter_id, number, title, page_from, page_to, is_current)"
+                " VALUES (?, ?, ?, ?, ?, ?, 0)",
+                [(fresh, ids.get(row["chapter_id"]), row["number"], row["title"],
+                  row["page_from"], row["page_to"]) for row in snapshot],
+            )
     return int(fresh)
 
 
@@ -750,7 +986,7 @@ def search_chapters(
             " JOIN chapter ch ON ch.id = chapter_fts.rowid"
             " JOIN textbook b ON b.id = ch.textbook_id"
             " JOIN subject s ON s.id = b.subject_id"
-            " WHERE chapter_fts MATCH ? AND s.child_id = ?"
+            " WHERE chapter_fts MATCH ? AND s.child_id = ? AND ch.outline_retired = 0"
             " ORDER BY rank LIMIT ?",
             (expression, child_id, limit),
         )

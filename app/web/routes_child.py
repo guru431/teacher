@@ -15,7 +15,9 @@ from app.profile.store import list_children, list_subjects, view_classes
 from app.schedule.store import (
     MARK_KINDS,
     WEEKDAY_NAMES,
+    Lesson,
     day_schedule,
+    list_periods,
     marks_index,
     monday_of,
     period_on,
@@ -281,7 +283,7 @@ def chapter_screen(
         " s.name AS subject_name"
         " FROM chapter ch JOIN textbook b ON b.id = ch.textbook_id"
         " JOIN subject s ON s.id = b.subject_id"
-        " WHERE ch.id = ? AND s.child_id = ?",
+        " WHERE ch.id = ? AND s.child_id = ? AND ch.outline_retired = 0",
         (chapter_id, child_id),
     ).fetchone()
     if chapter is None:
@@ -380,12 +382,17 @@ def child_schedule(
         lesson.origin_date for _, lessons in week for lesson in lessons if lesson.origin_date
     ]
     marks = marks_index(conn, child_id, min(edges), max(edges))
+    periods = list_periods(conn, child_id)
     days = [
         {
             "date": day,
             "name": WEEKDAY_NAMES[day.isoweekday() - 1],
             "lessons": lessons,
             "is_today": day == today,
+            "period": next(
+                (period for period in periods if period["date_from"] <= day.isoformat() <= period["date_to"]),
+                None,
+            ),
             # Метки на весь день («принести форму», «медосмотр») — в шапке дня,
             # а не на каждом уроке: они не про урок.
             "marks": marks.get((day.isoformat(), None), []),
@@ -401,9 +408,7 @@ def child_schedule(
             # Метка ищется по дню, к которому урок привязан в сетке: у
             # перенесённого это исходная дата, иначе контрольная пропадала с
             # экрана ровно в тот день, когда её пишут.
-            "marks_on": lambda lesson, day: marks.get(
-                (lesson.origin_date or day.isoformat(), lesson.slot_id), []
-            ),
+            "marks_on": lambda lesson, day: _lesson_marks(marks, lesson, day),
             "mark_title": MARK_KINDS.get,
             "monday": monday,
             "previous_week": (monday - timedelta(days=7)).isoformat(),
@@ -416,6 +421,14 @@ def child_schedule(
             **template_globals(),
         },
     )
+
+
+def _lesson_marks(
+    marks: dict[tuple[str, int | None], list[sqlite3.Row]], lesson: Lesson, day: date
+) -> list[sqlite3.Row]:
+    if lesson.slot_id is None:
+        return []
+    return marks.get((lesson.origin_date or day.isoformat(), lesson.slot_id), [])
 
 
 # Дальше недели вперёд не смотрим: если за семь дней ни одного урока, дело не в
@@ -493,7 +506,7 @@ def _plan_for_today(
         marks = marks_index(conn, child_id, min(span), max(span))
         rows = list(marks.get((day.isoformat(), None), []))
         for lesson in lessons:
-            rows += marks.get((lesson.origin_date or day.isoformat(), lesson.slot_id), [])
+            rows.extend(_lesson_marks(marks, lesson, day))
         bring += [row for row in rows if row["kind"] == "bring"]
         tests += [row for row in rows if row["kind"] == "test"]
     return {"steps": steps, "bring": bring, "tests": tests}

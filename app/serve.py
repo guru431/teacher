@@ -1,10 +1,12 @@
 import uvicorn
 
 from app.config import get_settings
+from app.llm import gateway_base_url
 
 
 def main() -> None:
     settings = get_settings()
+    gateway_base_url()
     uvicorn.run(
         "app.main:app",
         uds=settings.socket_path,

@@ -80,7 +80,7 @@
       <span class="field-label">Предмет <small>чтобы взять правило из нужного учебника</small></span>
       <select name="subject_id">
         <option value="">Не выбран</option>
-        {% for subject in subjects %}<option value="{{ subject['id'] }}"{% if subject['id'] == chosen_subject %} selected{% endif %}>{{ subject['name'] }}</option>{% endfor %}
+        {% for subject in subjects %}<option value="{{ subject['id'] }}"{% if subject['id'] == chosen_subject %} selected{% endif %}>{{ subject['name'] }} · {{ subject['year'] }}</option>{% endfor %}
       </select>
     </label>
     {% endif %}
@@ -90,7 +90,7 @@
       <span class="field-label">Откуда задание <small>учебник или рабочая тетрадь</small></span>
       <select name="book_id">
         <option value="">Не указано</option>
-        {% for book in books %}<option value="{{ book['id'] }}"{% if book['id'] == chosen_book %} selected{% endif %}>{{ book['title'] }}{% if book['kind'] == 'workbook' %} · тетрадь{% elif book['kind'] == 'tests' %} · тесты{% endif %}</option>{% endfor %}
+        {% for book in books %}<option value="{{ book['id'] }}" data-subject="{{ book['subject_id'] }}"{% if book['id'] == chosen_book %} selected{% endif %}>{{ book['title'] }}{% if book['kind'] == 'workbook' %} · тетрадь{% elif book['kind'] == 'tests' %} · тесты{% endif %} · {{ book['school_year'] }}</option>{% endfor %}
       </select>
     </label>
     <label class="field composer-subject">
@@ -98,12 +98,12 @@
       <input name="place" type="text" maxlength="60" value="{{ chosen_place or '' }}" placeholder="с. 14 № 5">
     </label>
     {% endif %}
-    {# Глава, из которой ребёнок пришёл. Выбора тут нет — это перенесённый
-       контекст перехода «читаю → спрашиваю»: без него помощник брал главу,
-       отмеченную текущей в школе, и вопрос из пройденной темы получал чужое
-       правило. Сервер проверяет её так же, как книгу и предмет. #}
+    {# Из перехода «читаю → спрашиваю». Отметку можно снять и без JavaScript. #}
     {% if chosen_chapter %}
-    <input type="hidden" name="chapter_id" value="{{ chosen_chapter }}">
+    <label class="field-check" data-ask-chapter>
+      <input type="checkbox" name="chapter_id" value="{{ chosen_chapter }}" checked>
+      Из главы «{{ chosen_chapter_title }}»
+    </label>
     {% endif %}
   </form>
 
@@ -139,6 +139,7 @@
         <span class="session-meta"><span class="badge-soft">продолжить</span></span>
       </a>
       <form class="inline-form" method="post" action="{{ base }}/task/{{ row['id'] }}/drop">
+        <input type="hidden" name="instance_key" value="{{ row['instance_key'] }}">
         <button class="button button-soft button-tiny" type="submit">Удалить черновик</button>
       </form>
     </li>
