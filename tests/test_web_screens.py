@@ -130,32 +130,30 @@ def test_current_chapter_rejects_mismatched_textbook(
     client, parent_login, conn_factory
 ):
     """Ошибочная пара id не должна молча снимать верную текущую главу."""
+    from app.profile.store import add_subject
+    from app.textbooks.store import add_chapter, add_textbook, set_current_chapter
+
     parent_login()
-    client.post(
-        "/parent/subjects",
-        data={"child_id": "1", "name": "Математика", "year": "2026"},
-    )
-    client.post("/parent/textbooks", data={"subject_id": "1", "title": "Книга 1"})
-    client.post("/parent/textbooks", data={"subject_id": "1", "title": "Книга 2"})
-    client.post("/parent/chapters", data={"textbook_id": "1", "title": "Глава 1"})
-    client.post("/parent/chapters", data={"textbook_id": "2", "title": "Глава 2"})
-    client.post(
-        "/parent/chapters/current",
-        data={"textbook_id": "1", "chapter_id": "1"},
-    )
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Математика", 2026)
+        first_book = add_textbook(conn, subject, "Книга 1")
+        second_book = add_textbook(conn, subject, "Книга 2")
+        first_chapter = add_chapter(conn, first_book, "Глава 1")
+        second_chapter = add_chapter(conn, second_book, "Глава 2")
+        set_current_chapter(conn, first_book, first_chapter)
 
     rejected = client.post(
         "/parent/chapters/current",
-        data={"textbook_id": "1", "chapter_id": "2"},
+        data={"textbook_id": first_book, "chapter_id": second_chapter},
     )
 
     with conn_factory() as conn:
         current = conn.execute(
-            "SELECT title FROM chapter WHERE textbook_id = 1 AND is_current = 1"
+            "SELECT id FROM chapter WHERE textbook_id = ? AND is_current = 1", (first_book,)
         ).fetchone()
 
     assert rejected.status_code == 400
-    assert current["title"] == "Глава 1"
+    assert current is not None and current["id"] == first_chapter
 
 
 def test_parent_creates_pupil_with_a_working_login(client, parent_login):

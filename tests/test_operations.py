@@ -3,6 +3,7 @@
 import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from shutil import copyfile
 from urllib.parse import urljoin
 
 import pytest
@@ -409,26 +410,25 @@ def test_a_failed_cleanup_does_not_fail_a_finished_backup(tmp_path, monkeypatch)
     assert old.exists(), "не удалившуюся копию уберёт следующая уборка"
 
 
-def test_a_day_of_deploys_does_not_eat_the_history(tmp_path):
+def test_a_day_of_deploys_does_not_eat_the_history(tmp_path, migrated_template):
     """Копия перед выкладкой пишется в тот же каталог с тем же префиксом.
 
     При счёте по количеству день с пятнадцатью выкладками вытеснял всю
     прошлую неделю, и «14 копий» означало не две недели, а один день.
     """
     source = tmp_path / "teacher.db"
-    conn = connect(source)
-    migrate(conn, MIGRATIONS)
-    conn.close()
+    copyfile(migrated_template, source)
     dest = tmp_path / "backups"
+    dest.mkdir()
+    history = {"teacher-20260803-030000.db", "teacher-20260804-030000.db"}
+    history.update(f"teacher-20260815-{hour:02d}0000.db" for hour in range(14))
+    for name in history:
+        copyfile(migrated_template, dest / name)
 
-    for day in (3, 4):
-        backup_database(source, dest, STAMP.replace(day=day))
-    for hour in range(15):
-        backup_database(source, dest, STAMP.replace(day=15, hour=hour))
+    latest = backup_database(source, dest, STAMP.replace(day=15, hour=14))
 
-    names = sorted(path.name for path in dest.glob("teacher-*.db"))
-    assert names[0] == "teacher-20260803-030000.db", "день выкладок съел историю"
-    assert len(names) == 17
+    assert latest.name == "teacher-20260815-140000.db"
+    assert {path.name for path in dest.glob("teacher-*.db")} == history | {latest.name}
 
 
 def test_backup_never_opens_sqlite_in_the_destination(tmp_path, monkeypatch):

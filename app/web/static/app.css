@@ -695,14 +695,15 @@ select { cursor: pointer; }
 /* Поле ввода со значками внутри — как в мессенджере: рамка одна, значки стоят
    в ней, и ребёнку не приходится сначала выбирать способ, а потом искать поле. */
 .composer {
-  background: white; border: 2px solid var(--line); border-radius: 18px;
+  background: var(--surface); border: 2px solid var(--line); border-radius: 18px;
   transition: border-color .16s ease, box-shadow .16s ease;
 }
 .composer:focus-within { border-color: var(--violet); box-shadow: 0 0 0 4px rgb(98 77 204 / 12%); }
 .composer textarea {
-  display: block; width: 100%; padding: 16px 18px 8px; background: transparent;
+  display: block; width: 100%; padding: 16px 18px 8px; color: var(--ink); background: transparent;
   border: 0; border-radius: 18px 18px 0 0; outline: none; resize: vertical;
 }
+.composer textarea::placeholder { color: var(--muted); opacity: 1; }
 .composer-tools { display: flex; padding: 6px 10px 10px; align-items: center; flex-wrap: wrap; gap: 6px; }
 .tool {
   display: inline-flex; width: 42px; height: 42px; padding: 0; align-items: center;
