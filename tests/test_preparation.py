@@ -50,6 +50,24 @@ def test_review_progress_keeps_chapters_and_mastery_separate(preparation_school)
     assert prep.preparation(conn, 1, mark)[1][0]["reviewed_at"]
 
 
+def test_upcoming_tests_reads_all_marks_in_one_query(preparation_school):
+    conn, subject, _, _, slot, mark = preparation_school
+    move_lesson(conn, 1, slot, "2026-09-07", new_date="2026-09-09")
+    end = add_mark(conn, 1, "2026-09-22", "test", moment=NOW)
+    add_mark(conn, 1, "2026-09-23", "test", moment=NOW)
+    queries = []
+    conn.set_trace_callback(queries.append)
+    try:
+        upcoming = prep.upcoming_tests(conn, 1, date(2026, 9, 8))
+    finally:
+        conn.set_trace_callback(None)
+
+    assert [(row["id"], row["subject_id"], row["days_left"]) for row in upcoming] == [
+        (mark, subject, 1), (end, None, 14),
+    ]
+    assert len(queries) == 1
+
+
 def test_preparation_ownership_and_subject_validation(preparation_school):
     conn, subject, book, chapters, slot, mark = preparation_school
     other = add_subject(conn, 1, "Русский", 2026)

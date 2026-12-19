@@ -286,6 +286,19 @@ def test_a_hung_share_degrades_instead_of_hanging_the_request(client, settings_e
     assert time.monotonic() - started < 5, "запрос ждал зависшую шару"
 
 
+def test_a_probe_failure_is_logged_and_can_be_retried(caplog):
+    import sqlite3
+
+    from app.health import with_deadline
+
+    def broken_probe():
+        raise sqlite3.OperationalError("probe failed")
+
+    assert with_deadline("test-probe", broken_probe, "fallback") == "fallback"
+    assert "probe failed" in caplog.text
+    assert with_deadline("test-probe", lambda: "ok", "fallback") == "ok"
+
+
 def test_a_probe_at_work_does_not_refuse_its_neighbour():
     """Работающая проба — не повисшая: второй запрос с тем же именем ждёт её.
 

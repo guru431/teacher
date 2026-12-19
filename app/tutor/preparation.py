@@ -7,25 +7,22 @@ from app.errors import Invalid, NotFound
 from app.tutor.store import own_chapter, own_subject
 
 
+# Одна замена на слот и дату гарантирована idx_override_slot_date.
+_TEST_MARKS = (
+    "SELECT m.*, COALESCE(o.new_subject_id, s.subject_id) AS subject_id,"
+    " COALESCE(o.new_date, m.date) AS effective_date,"
+    " COALESCE(o.action = 'cancelled', 0) AS cancelled"
+    " FROM lesson_mark m LEFT JOIN schedule_slot s ON s.id = m.slot_id"
+    " LEFT JOIN schedule_override o ON o.child_id = m.child_id AND o.slot_id = m.slot_id AND o.date = m.date"
+    " WHERE m.child_id = ? AND m.kind = 'test'"
+)
+
+
 def test_mark(conn: sqlite3.Connection, child_id: int, mark_id: int) -> dict:
-    mark = conn.execute(
-        "SELECT m.*, s.subject_id FROM lesson_mark m LEFT JOIN schedule_slot s ON s.id = m.slot_id"
-        " WHERE m.id = ? AND m.child_id = ? AND m.kind = 'test'", (mark_id, child_id),
-    ).fetchone()
+    mark = conn.execute(_TEST_MARKS + " AND m.id = ?", (child_id, mark_id)).fetchone()
     if mark is None:
         raise NotFound("Такой контрольной нет.")
-    result = dict(mark)
-    result.update(effective_date=mark["date"], cancelled=False)
-    if mark["slot_id"]:
-        change = conn.execute(
-            "SELECT * FROM schedule_override WHERE child_id = ? AND slot_id = ? AND date = ?",
-            (child_id, mark["slot_id"], mark["date"]),
-        ).fetchone()
-        if change:
-            result["cancelled"] = change["action"] == "cancelled"
-            result["effective_date"] = change["new_date"] or mark["date"]
-            result["subject_id"] = change["new_subject_id"] or mark["subject_id"]
-    return result
+    return dict(mark, cancelled=bool(mark["cancelled"]))
 
 
 def save_preparation(conn: sqlite3.Connection, child_id: int, mark_id: int,
@@ -129,9 +126,8 @@ def review_chapter(conn: sqlite3.Connection, child_id: int, mark_id: int,
 
 def upcoming_tests(conn: sqlite3.Connection, child_id: int, today: date) -> list[dict]:
     result = []
-    for row in conn.execute("SELECT id FROM lesson_mark WHERE child_id = ? AND kind = 'test'", (child_id,)):
-        mark = test_mark(conn, child_id, row["id"])
+    for mark in conn.execute(_TEST_MARKS + " ORDER BY effective_date, m.id", (child_id,)):
         days = (date.fromisoformat(mark["effective_date"]) - today).days
         if not mark["cancelled"] and 0 <= days <= 14:
-            result.append({**mark, "days_left": days})
-    return sorted(result, key=lambda mark: (mark["effective_date"], mark["id"]))
+            result.append(dict(mark, cancelled=False, days_left=days))
+    return result

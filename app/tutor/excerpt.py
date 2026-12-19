@@ -99,7 +99,6 @@ def about(text: str, query: str, *, limit: int) -> str:
     scored = [
         (len(asked & _words(piece)), position)
         for position, piece in enumerate(pieces)
-        if len(piece) >= MIN_PARAGRAPH
     ]
     # Бюджет тратится СНАЧАЛА на самые подходящие куски и только потом они
     # возвращаются в порядок учебника. Прежде порядок восстанавливался до

@@ -496,10 +496,12 @@ def _remember_to_erase(
 
 
 def pending_erasures(conn: sqlite3.Connection, moment: datetime | None = None) -> int:
-    """Сколько файлов ждут повторной попытки стирания. Для экрана «Система»."""
+    """Размер очереди, а с моментом — число файлов, доступных к повтору."""
+    if moment is None:
+        return conn.execute("SELECT COUNT(*) FROM pending_file_delete").fetchone()[0]
     return conn.execute(
         "SELECT COUNT(*) FROM pending_file_delete WHERE available_at IS NULL"
-        " OR available_at <= ?", (moment.isoformat() if moment else "",),
+        " OR available_at <= ?", (moment.isoformat(),),
     ).fetchone()[0]
 
 

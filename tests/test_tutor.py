@@ -503,6 +503,27 @@ def test_guessing_is_stopped_after_a_few_tries(lesson):
     assert "сверять я их больше не буду" in history(conn, session)[-1]["content"]
 
 
+def test_a_note_with_the_answer_prefix_does_not_spend_an_attempt(lesson, spy):
+    conn, session = lesson["conn"], lesson["session"]
+    for _ in range(ANSWER_ATTEMPTS_MAX):
+        hint(conn, session, 1, NOW, child_note="Мой ответ: не знаю, что делать дальше.")
+
+    assert check_answer(conn, session, 1, "15", NOW) is True
+
+
+def test_explain_again_keeps_the_note_in_the_history(lesson, client, child_login, spy):
+    conn, session = lesson["conn"], lesson["session"]
+    child_login()
+    note = "Не понимаю, откуда взялся знаменатель."
+    response = client.post(f"/session/{session}/confused", data={"note": note}, follow_redirects=False)
+
+    assert response.status_code == 303
+    assert [(row["role"], row["content"]) for row in history(conn, session)][0] == ("child", note)
+    assert conn.execute("SELECT confusions FROM session WHERE id = ?", (session,)).fetchone()[0] == 1
+    context = str(spy[0]["messages"])
+    assert note in context and "по-другому и проще" in context
+
+
 def test_telling_how_you_counted_opens_the_check_again(lesson, spy):
     """Рассказ о ходе решения — путь продолжения после исчерпанного перебора.
 

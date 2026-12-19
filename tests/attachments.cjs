@@ -131,3 +131,33 @@ test("removing the recording stops and revokes its preview", { timeout: 1000 }, 
   assert.deepEqual(revoked, ["blob:voice"]);
   assert.deepEqual(otherInput.files, [manual]);
 });
+
+test("a study form shows progress with or without a recovery link", { timeout: 1000 }, () => {
+  for (const recover of [element(), null]) {
+    const status = { ...element(), hidden: true };
+    const form = { ...element(), getAttribute: () => "Готовлю подсказку…" };
+    const fields = {
+      ".study-controls": element(),
+      "[data-study-toggle]": { ...element(), setAttribute() {} },
+      "[data-study-status]": status,
+      "[data-study-recover]": recover,
+    };
+    const study = {
+      getAttribute: () => "123",
+      classList: { toggle() {} },
+      querySelector: (selector) => fields[selector] ?? null,
+      querySelectorAll: () => [form],
+    };
+    runInNewContext(source, {
+      document: {
+        querySelector: (selector) => selector === "[data-study-session]" ? study : null,
+        querySelectorAll: () => [],
+      },
+      window: { setTimeout(callback) { callback(); } },
+    });
+    form.events.submit({ defaultPrevented: false });
+    assert.equal(status.hidden, false);
+    assert.equal(status.textContent.includes("сохранённый разбор"), recover !== null);
+    if (recover) assert.equal(recover.hidden, false);
+  }
+});

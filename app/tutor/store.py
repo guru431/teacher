@@ -558,12 +558,13 @@ def _remember(
     stage: int | None = None,
     model: str | None = None,
     tokens: int = 0,
+    is_answer: bool = False,
     commit: bool = True,
 ) -> None:
     conn.execute(
         "INSERT INTO message (session_id, role, content, guard_verdict, stage, model,"
-        " tokens, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (session_id, role, content, verdict, stage, model, tokens, moment.isoformat()),
+        " tokens, created_at, is_answer) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (session_id, role, content, verdict, stage, model, tokens, moment.isoformat(), is_answer),
     )
     if commit:
         conn.commit()
@@ -599,7 +600,7 @@ def hint(
         past = [(row["role"], row["content"]) for row in history(conn, session_id)]
         if confused:
             conn.execute("UPDATE session SET confusions = confusions + 1 WHERE id = ?", (session_id,))
-        elif child_note:
+        if child_note:
             _remember(conn, session_id, "child", child_note, moment, stage=session["stage"], commit=False)
         revision = conn.execute(
             "SELECT COALESCE(MAX(id), 0) FROM message WHERE session_id = ?", (session_id,)
@@ -632,6 +633,8 @@ def hint(
         ).fetchone()
         workbook_text = current["text"] if current else None
 
+    if confused and child_note != CONFUSED_NOTE:
+        child_note = f"{CONFUSED_NOTE}\n\n{child_note}" if child_note else CONFUSED_NOTE
     request = dialog.build(
         stage=stage,
         grade=session["grade"],
@@ -845,7 +848,10 @@ def check_answer(
             else:
                 feedback = WRONG if attempts + 1 < ANSWER_ATTEMPTS_MAX else ENOUGH_GUESSING
 
-        _remember(conn, session_id, "child", f"Мой ответ: {given}", moment, stage=stage, commit=False)
+        _remember(
+            conn, session_id, "child", f"Мой ответ: {given}", moment,
+            stage=stage, is_answer=True, commit=False,
+        )
         _remember(conn, session_id, "helper", feedback, moment, stage=stage, commit=False)
         if correct is not None:
             topic_id = _ensure_topic(conn, session["subject_id"], session["chapter_id"])
@@ -872,13 +878,15 @@ def _guesses_since_explaining(conn: sqlite3.Connection, session_id: int) -> int:
     guesses = 0
     told: set[str] = set()
     for row in conn.execute(
-        "SELECT role, content FROM message WHERE session_id = ?"
+        "SELECT role, content, is_answer FROM message WHERE session_id = ?"
         " AND role IN ('child', 'parent') ORDER BY id",
         (session_id,),
     ):
         if row["role"] == "parent":
             guesses = 0
-        elif row["content"].startswith("Мой ответ: "):
+        elif row["is_answer"] or (
+            row["is_answer"] is None and row["content"].startswith("Мой ответ: ")
+        ):
             guesses += 1
         else:
             said = " ".join(row["content"].casefold().split())

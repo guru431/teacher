@@ -164,6 +164,14 @@ def task_for_homework(conn: sqlite3.Connection, homework_id: int, child_id: int,
         return task_id
 
 
+_CURRENT_CHAPTERS_FROM = (
+    " FROM chapter ch JOIN textbook b ON b.id = ch.textbook_id"
+    " JOIN subject s ON s.id = b.subject_id"
+    " WHERE b.kind = 'textbook' AND ch.is_current = 1"
+    " AND b.outline_needs_review = 0 AND ch.outline_retired = 0"
+)
+
+
 def current_chapters(conn: sqlite3.Connection, subject_id: int) -> list[sqlite3.Row]:
     """Отмеченные текущими главы предмета — по одной на учебник.
 
@@ -175,13 +183,23 @@ def current_chapters(conn: sqlite3.Connection, subject_id: int) -> list[sqlite3.
     return list(
         conn.execute(
             "SELECT ch.id, ch.title, ch.text, b.title AS book_title"
-            " FROM chapter ch JOIN textbook b ON b.id = ch.textbook_id"
-            " WHERE b.subject_id = ? AND b.kind = 'textbook' AND ch.is_current = 1"
-            " AND b.outline_needs_review = 0 AND ch.outline_retired = 0"
-            " ORDER BY ch.id",
+            + _CURRENT_CHAPTERS_FROM + " AND b.subject_id = ? ORDER BY ch.id",
             (subject_id,),
         )
     )
+
+
+def current_chapters_by_subject(
+    conn: sqlite3.Connection, child_id: int, year: int
+) -> dict[int, list[sqlite3.Row]]:
+    chapters: dict[int, list[sqlite3.Row]] = {}
+    for row in conn.execute(
+        "SELECT ch.id, ch.title, b.title AS book_title, b.subject_id"
+        + _CURRENT_CHAPTERS_FROM + " AND s.child_id = ? AND s.year = ? ORDER BY ch.id",
+        (child_id, year),
+    ):
+        chapters.setdefault(row["subject_id"], []).append(row)
+    return chapters
 
 
 def make_quiz(

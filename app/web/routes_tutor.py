@@ -28,7 +28,7 @@ from app.tutor.homework import (
     add_homework,
     answer_quiz_item,
     count_quizzes,
-    current_chapters,
+    current_chapters_by_subject,
     list_homework,
     list_quizzes,
     make_quiz,
@@ -56,7 +56,6 @@ from app.vision.store import (
     transcribe,
 )
 from app.tutor.store import (
-    CONFUSED_NOTE,
     PRACTICE_ATTEMPTS_MAX,
     PRACTICE_TARGET,
     TASK_TEXT_MAX,
@@ -883,6 +882,7 @@ def submit_answer(
 @router.post("/session/{session_id}/confused")
 def confused(
     session_id: int,
+    note: str = Form(""),
     account: dict = Depends(current_account),
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
@@ -894,7 +894,7 @@ def confused(
         session_id,
         child_id,
         now(),
-        child_note=CONFUSED_NOTE,
+        child_note=note.strip() or None,
         confused=True,
     )
     return _back_to_session(session_id)
@@ -975,20 +975,19 @@ def homework_screen(
 ):
     """Что задано. Разбор открывается прямо из карточки задания."""
     child = _child_or_404(conn, account, child_id)
+    subjects = list_subjects(conn, child_id)
+    chapters_of = current_chapters_by_subject(conn, child_id, subjects[0]["year"]) if subjects else {}
     return templates.TemplateResponse(
         request,
         "homework.html",
         {
             "child": child,
             "homework": list_homework(conn, child_id),
-            "subjects": list_subjects(conn, child_id),
+            "subjects": subjects,
             # Тест составляется по ОДНОЙ главе: при нескольких отмеченных
             # родитель выбирает, по какой именно. Прежде названия склеивались в
             # строку, а результаты всех вопросов приписывались первой главе.
-            "chapters_of": {
-                row["id"]: current_chapters(conn, row["id"])
-                for row in list_subjects(conn, child_id)
-            },
+            "chapters_of": chapters_of,
             "today": local_today().isoformat(),
             # Короткий список, но не обрыв: полный лежит в истории.
             "quizzes": list_quizzes(conn, child_id),

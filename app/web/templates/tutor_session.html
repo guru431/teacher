@@ -67,9 +67,9 @@
      «Проверить» стояли рядом с одинаковым весом, и ребёнок сам должен был
      догадаться, какая из них про «рассказать мысль», а какая про
      окончательный ответ. Теперь поле одно, а кнопки называют действие: то же
-     поле уходит либо в разговор, либо на сверку — решает нажатая кнопка
+     поле уходит в разговор, на сверку или к просьбе объяснить иначе — решает кнопка
      (`formaction`), и никакого JavaScript для этого не нужно. #}
-  <form method="post" action="{{ base }}/session/{{ session['id'] }}/say" class="compact-form"
+  <form id="study-note" method="post" action="{{ base }}/session/{{ session['id'] }}/say" class="compact-form"
         data-busy="Готовлю подсказку…">
     <label class="field field-wide">
       <span class="field-label">Что напишешь <small>мысль, вопрос — или готовый ответ</small></span>
@@ -93,9 +93,8 @@
       <button class="button button-soft" type="submit"{% if not reference_retry_ready %} disabled{% endif %}>Восстановить проверку ответа</button>
     </form>
     {% endif %}
-    <form method="post" action="{{ base }}/session/{{ session['id'] }}/confused" data-busy="Объясняю иначе…">
-      <button class="button button-soft" type="submit">Объясни иначе</button>
-    </form>
+    <button class="button button-soft" type="submit" form="study-note" formnovalidate
+            formaction="{{ base }}/session/{{ session['id'] }}/confused">Объясни иначе</button>
     <form method="post" action="{{ base }}/session/{{ session['id'] }}/hint" data-busy="Готовлю подсказку…">
       <input type="hidden" name="advance" value="true">
       <button class="button button-soft" type="submit"

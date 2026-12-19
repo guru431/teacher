@@ -154,6 +154,44 @@ def test_pages_of_a_book_are_stored_per_page(client, conn_factory, accounts):
     assert rows[0]["text"].endswith("быстрее.")
 
 
+def test_migration_keeps_legacy_answers_in_the_attempt_count(tmp_path):
+    from contextlib import closing
+    from shutil import copyfile
+
+    from app.profile.store import add_child
+    from app.tutor.store import ANSWER_ATTEMPTS_MAX, check_answer, history
+
+    older = tmp_path / "before"
+    older.mkdir()
+    for path in MIGRATIONS.glob("*.sql"):
+        if path.name < "035":
+            copyfile(path, older / path.name)
+
+    with closing(connect(tmp_path / "old.db")) as conn:
+        migrate(conn, older)
+        child = add_child(conn, "Ученик", grade=5, login="uch35", password="пароль-ученика", now=NOW)
+        task = conn.execute(
+            "INSERT INTO task (child_id, source, text, answer, created_at)"
+            " VALUES (?, 'text', 'Задача', '15', ?)",
+            (child, NOW.isoformat()),
+        ).lastrowid
+        session = conn.execute(
+            "INSERT INTO session (child_id, task_id, stage, started_at) VALUES (?, ?, 1, ?)",
+            (child, task, NOW.isoformat()),
+        ).lastrowid
+        conn.executemany(
+            "INSERT INTO message (session_id, role, content, created_at) VALUES (?, 'child', ?, ?)",
+            [(session, f"Мой ответ: {number}", NOW.isoformat()) for number in range(ANSWER_ATTEMPTS_MAX)],
+        )
+        conn.commit()
+
+        assert "035_message_answer_flag.sql" in migrate(conn, MIGRATIONS)
+        assert check_answer(conn, session, child, "15", NOW) is None
+        messages = history(conn, session)
+        assert all(row["is_answer"] is None for row in messages[:-2])
+        assert messages[-2]["is_answer"] == 1
+
+
 def test_the_kind_rebuild_keeps_chapters_and_links(tmp_path):
     """Пересборка `textbook` не должна унести главы: DROP TABLE каскадирует.
 

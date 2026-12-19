@@ -14,6 +14,7 @@
 которым шара не нужна вовсе.
 """
 
+import logging
 import sqlite3
 import threading
 from collections.abc import Callable
@@ -36,6 +37,7 @@ SHARE_TIMEOUT = 2.0
 BACKUP_MAX_AGE_HOURS = 48
 
 T = TypeVar("T")
+logger = logging.getLogger(__name__)
 
 _probes_lock = threading.Lock()
 # имя → (поток, срок по `monotonic`, до которого его ждёт запустивший запрос)
@@ -76,7 +78,9 @@ def with_deadline(
         try:
             answer[0] = work()
         except OSError:
-            answer[0] = fallback
+            pass
+        except Exception:
+            logger.exception("Ошибка фоновой операции %s", name)
         finally:
             with _probes_lock:
                 if _probes_in_flight.get(name, (None,))[0] is thread:

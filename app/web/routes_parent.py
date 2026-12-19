@@ -1036,7 +1036,7 @@ def system_screen(request: Request, conn: sqlite3.Connection = Depends(get_conn)
             # Файлы, которые не удалось стереть вместе с записью. Показывать
             # безусловный успех удаления, когда файл остался на шаре, — значит
             # обещать родителю то, чего не произошло.
-            "pending_erasures": pending_erasures(conn, moment),
+            "pending_erasures": pending_erasures(conn),
             "budget": budget_status(conn, day),
             "budget_reset_day": (day + timedelta(days=1)).isoformat(),
             # Состояние учебных функций по итогам настоящих операций. База,

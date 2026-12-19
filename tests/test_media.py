@@ -991,6 +991,34 @@ def test_a_file_that_appears_later_is_still_erased(client, conn_factory, setting
         assert erase_pending(conn, NOW + FILE_MAY_APPEAR + timedelta(minutes=1)) == 1
 
 
+def test_pending_queue_reports_count_files_waiting_for_a_later_retry(
+    client, parent_login, conn_factory, settings_env, monkeypatch, capsys,
+):
+    import sys
+    from datetime import timedelta
+
+    from app import media
+    from app.deletion import pending_erasures
+
+    retry = NOW + timedelta(hours=1)
+    with conn_factory() as conn, conn:
+        conn.execute(
+            "INSERT INTO pending_file_delete (path, created_at, available_at) VALUES (?, ?, ?)",
+            (str(settings_env / "files" / "late.jpg"), NOW.isoformat(), retry.isoformat()),
+        )
+        assert pending_erasures(conn, NOW) == 0
+        assert pending_erasures(conn, retry) == 1
+        assert pending_erasures(conn) == 1
+
+    monkeypatch.setattr("app.web.routes_parent.now", lambda: NOW)
+    parent_login()
+    assert "1 файл ждёт" in client.get("/parent/system").text
+    monkeypatch.setattr(sys, "argv", ["app.media", "--purge"])
+    monkeypatch.setattr("app.clock.now", lambda tz=NOW.tzinfo: NOW.astimezone(tz))
+    media._main()
+    assert "дочищено файлов из очереди: 0, осталось: 1" in capsys.readouterr().out
+
+
 def test_bulk_erasure_keeps_the_path_when_the_queue_fails(
     client, child_login, conn_factory, seen_photo, monkeypatch
 ):

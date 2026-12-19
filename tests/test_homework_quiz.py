@@ -266,6 +266,39 @@ def test_homework_screen_shows_tasks_and_streak(client, child_login, school):
     assert "дней подряд" in page.text
 
 
+def test_homework_reads_current_chapters_for_all_visible_subjects_once(
+    client, child_login, school, monkeypatch,
+):
+    from app.profile.store import add_subject
+    from app.web import deps
+
+    conn, math = school["conn"], school["subject"]
+    physics = add_subject(conn, 1, "Физика", 2026)
+    old_math = add_subject(conn, 1, "Математика", 2025)
+    add_subject(conn, 1, "История", 2026)
+    fractions = _with_chapter(conn, math, "Дроби", "Правило дробей.")
+    motion = _with_chapter(conn, physics, "Движение", "Правило движения.")
+    _with_chapter(conn, old_math, "Прошлый год", "Правило.")
+    child_login()
+
+    queries = []
+    connect = deps.connect
+
+    def traced_connect(path):
+        conn = connect(path)
+        conn.set_trace_callback(queries.append)
+        return conn
+
+    monkeypatch.setattr(deps, "connect", traced_connect)
+    response = client.get("/child/1/homework")
+    assert response.status_code == 200
+    chapters = response.context["chapters_of"]
+    assert {subject: [row["id"] for row in rows] for subject, rows in chapters.items() if rows} == {
+        math: [fractions], physics: [motion],
+    }
+    assert sum("ch.is_current = 1" in query for query in queries) == 1
+
+
 def test_child_cannot_see_another_childs_homework(client, child_login, conn_factory, school):
     from app.profile.store import add_child
 

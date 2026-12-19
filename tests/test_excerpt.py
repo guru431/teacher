@@ -12,6 +12,13 @@ from app.tutor import excerpt
 FILLER = "В этом абзаце говорится о посторонних вещах и примерах из жизни. " * 3
 
 
+def test_a_short_matching_rule_is_selected_on_its_own():
+    rule = "Ноль не имеет обратного числа."
+    chapter = "\n\n".join([FILLER, rule, FILLER])
+
+    assert excerpt.about(chapter, "обратного числа", limit=100) == rule
+
+
 def test_a_precise_piece_at_the_end_wins_over_a_weak_one_at_the_start():
     """Бюджет тратился в порядке текста, а не по совпадениям.
 

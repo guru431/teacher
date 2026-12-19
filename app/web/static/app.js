@@ -67,11 +67,13 @@
         window.setTimeout(function () {
           if (event.defaultPrevented) return;
           var status = study.querySelector("[data-study-status]");
+          var recover = study.querySelector("[data-study-recover]");
           if (status) {
             status.hidden = false;
-            status.textContent = form.getAttribute("data-busy") + " Можно открыть сохранённый разбор, не отправляя ответ повторно.";
-            study.querySelector("[data-study-recover]").hidden = false;
+            status.textContent = form.getAttribute("data-busy");
+            if (recover) status.textContent += " Можно открыть сохранённый разбор, не отправляя ответ повторно.";
           }
+          if (recover) recover.hidden = false;
         }, 0);
       });
     });
