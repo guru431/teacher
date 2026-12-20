@@ -1,0 +1,23 @@
+[Unit]
+Description=Teacher web service
+After=network-online.target remote-fs.target
+Wants=network-online.target remote-fs.target
+
+[Service]
+Type=simple
+User=teacher
+# Group=www-data + UMask=0007: к сокету должен ходить Apache и больше никто.
+Group=www-data
+UMask=0007
+RuntimeDirectory=teacher
+RuntimeDirectoryMode=0750
+WorkingDirectory=/opt/teacher
+# systemd парсит .env сам, а не через shell: без кавычек, без подстановок,
+# комментарии только на отдельной строке. Значение с пробелами — в кавычках.
+EnvironmentFile=/etc/teacher/teacher.env
+ExecStart=/opt/teacher/.venv/bin/python -m app.serve
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

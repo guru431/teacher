@@ -1,0 +1,98 @@
+{% extends "base.html" %}
+{% block title %}{{ child['name'] }} · Что хранится{% endblock %}
+{% block content %}
+<section class="parent-hero">
+  <div>
+    <div class="eyebrow"><span aria-hidden="true">✦</span> Родительский раздел</div>
+    <h1>Что хранится о {{ child['name'] }}</h1>
+    <p>Фотографии и записи голоса обрабатываются на домашнем сервере. Для облачной подсказки передаются подтверждённый текст задачи, класс, выдержки из учебника и тетради, текущая реплика и до шести последних сообщений, включая сообщения взрослого. Имя из профиля в запрос не подставляется. Имена, написанные в задаче или переписке, остаются в тексте.</p>
+  </div>
+  <div class="parent-stats" aria-label="Сводка">
+    <div><strong>{{ counts['tasks'] }}</strong><span>задач</span></div>
+    <div><strong>{{ media_total }}</strong><span>снимков и записей</span></div>
+    <div><strong>{{ counts['messages'] }}</strong><span>реплик</span></div>
+  </div>
+</section>
+
+<section class="section-block" aria-labelledby="rules-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Сроки</p>
+      <h2 id="rules-title">Сколько всё это живёт</h2>
+    </div>
+  </div>
+
+  <form class="compact-form" method="post" action="{{ base }}/parent/data/retention">
+    <input type="hidden" name="child_id" value="{{ child['id'] }}">
+    <label class="field field-small">
+      <span class="field-label">Хранить снимки, дней <small>одна настройка на всю семью</small></span>
+      <input name="media_days" type="number" min="1" max="3650" value="{{ retention.media_days }}" required>
+    </label>
+    <label class="field-check">
+      <input type="checkbox" name="keep_originals" value="true"{% if retention.keep_originals %} checked{% endif %}>
+      Оставлять оригиналы снимков после распознавания
+    </label>
+    <button class="button button-soft" type="submit">Сохранить</button>
+  </form>
+
+  <p class="muted">
+    По умолчанию оригинал снимка удаляется сразу после распознавания — остаётся только текст задачи.
+    Запись голоса удаляется всегда. Срок действует на файлы; распознанный текст им не ограничен и
+    уходит вместе с задачей. Удалённое живёт ещё {{ backup_days }} суток в резервных копиях базы:
+    это цена восстановления после ошибки.
+  </p>
+</section>
+
+<section class="section-block" aria-labelledby="media-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Фото и голос</p>
+      <h2 id="media-title">Что пришло не текстом</h2>
+    </div>
+  </div>
+
+  {% if media %}
+  <div class="table-scroll">
+    <table class="grid-table">
+      <thead><tr><th scope="col">Когда</th><th scope="col">Откуда</th><th scope="col">Распознанный текст</th><th scope="col">Оригинал</th></tr></thead>
+      <tbody>
+        {% for row in media %}
+        <tr>
+          <td>{{ local_datetime(row['created_at']) }}</td>
+          <td>{% if row['kind'] == 'image' %}фото{% elif row['kind'] == 'audio' %}голос{% else %}документ{% endif %}</td>
+          <td>{{ row['text'][:120] }}</td>
+          <td>{% if row['kept'] %}<span class="badge-soft">хранится</span>{% else %}<span class="badge-ok">удалён</span>{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Фотографий и записей пока не было.</p>
+  {% endif %}
+</section>
+
+<section class="section-block" aria-labelledby="rights-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Ваши права</p>
+      <h2 id="rights-title">Выгрузить или удалить</h2>
+    </div>
+  </div>
+  <div class="button-row">
+    <a class="button button-soft" href="{{ base }}/parent/data/{{ child['id'] }}/export">Выгрузить текстовые данные</a>
+    {# Кнопка называлась «Выгрузить всё одним файлом», и это было обещание,
+       которого файл не выполняет: снимки, записи и PDF в JSON не помещаются. #}
+    <p class="muted">Файлы в выгрузку не входят — в JSON они не помещаются, от них остаются пути.
+      Книгу можно скачать с её экрана.</p>
+    {# Ссылка на экран подтверждения, а не сразу удаляющий POST. Снимки и PDF
+       в копию базы не входят, и случайное нажатие нельзя отменить обычным
+       восстановлением: для одной записи подтверждение было предусмотрено, для
+       массового удаления — нет, а выглядели обе кнопки одинаково спокойно. #}
+    <a class="button button-danger" href="{{ base }}/parent/data/{{ child['id'] }}/forget-media">Удалить все снимки…</a>
+  </div>
+  <p class="muted">Удаление действительно удаляет: файлы стираются, страницы базы перезаписываются, журнал дожимается.</p>
+</section>
+
+<a class="back-link" href="{{ base }}/parent/child/{{ child['id'] }}"><span aria-hidden="true">←</span> К настройке ученика</a>
+{% endblock %}

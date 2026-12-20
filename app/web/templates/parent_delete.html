@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block title %}Удаление{% endblock %}
+{% block content %}
+<section class="confirm-card">
+  <p class="section-kicker">Подтверждение</p>
+  <h1>Удалить {{ what }} «{{ title }}»?</h1>
+  {% if error %}<p class="confirm-warning" role="alert">{{ error }}</p>{% endif %}
+
+  {% if losses %}
+  <p class="confirm-note">Удаление затронет:</p>
+  <ul class="confirm-list">
+    {% for loss in losses %}<li>{{ loss }}</li>{% endfor %}
+  </ul>
+  {% else %}
+  <p class="confirm-note">Ничего другого это не затронет.</p>
+  {% endif %}
+
+  {% if last_parent %}
+  <p class="confirm-warning">
+    Это единственный родительский вход. Если удалить его, в настройки больше
+    не попасть — новый пришлось бы заводить командой на сервере.
+  </p>
+  <a class="button button-primary" href="{{ base }}/parent/children">Вернуться к настройкам</a>
+  {% else %}
+  <div class="confirm-actions">
+    <form method="post" action="{{ base }}/parent/delete/{{ kind }}/{{ record_id }}">
+      <input type="hidden" name="stamp" value="{{ stamp }}">
+      <button class="button button-danger" type="submit">Да, удалить</button>
+    </form>
+    <a class="button button-soft" href="{{ base }}/parent/children">Отмена</a>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}

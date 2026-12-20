@@ -1,0 +1,202 @@
+{% extends "base.html" %}
+{% block title %}Настройки семьи{% endblock %}
+{% block content %}
+<section class="parent-hero">
+  <div>
+    <div class="eyebrow"><span aria-hidden="true">✦</span> Родительский раздел</div>
+    <h1>Настройки семьи</h1>
+    <p>Каждый ученик настраивается у себя: предметы, учебники, главы и вход — внутри его карточки.</p>
+  </div>
+  <div class="parent-stats" aria-label="Сводка">
+    <div><strong>{{ children|length }}</strong><span>учеников</span></div>
+    <div><strong>{{ school_year }}/{{ (school_year + 1) % 100 }}</strong><span>учебный год</span></div>
+    <div><strong>{{ parents|length }}</strong><span>взрослых</span></div>
+  </div>
+</section>
+
+{% if stuck %}
+{# Кнопка «Я совсем застрял — позвать взрослого» зовёт сюда. Без этого блока
+   она звала в пустоту: ребёнок нажимал, а взрослый не узнавал никогда. #}
+<section class="section-block" aria-labelledby="stuck-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Нужна помощь</p>
+      <h2 id="stuck-title">Ждут взрослого</h2>
+    </div>
+    <span class="count-badge">{{ stuck|length }}</span>
+  </div>
+  <ul class="session-list">
+    {% for row in stuck %}
+    <li>
+      <a class="session-link" href="{{ base }}/session/{{ row['id'] }}">
+        <span class="session-text">{{ row['task_text'][:140] }}</span>
+        <span class="session-meta">
+          <span class="badge-soft">{{ row['child_name'] }}</span>
+          <small>{{ local_datetime(row['ended_at']) if row['ended_at'] else '' }}</small>
+        </span>
+      </a>
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+<section class="section-block" aria-labelledby="pupils-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Ученики</p>
+      <h2 id="pupils-title">Кого учим</h2>
+    </div>
+  </div>
+
+  {% if children %}
+  <div class="subjects-grid">
+    {% for entry in children %}
+    {% set child = entry['row'] %}
+    {% set counts = entry['counts'] %}
+    <article class="subject-card subject-tone-{{ loop.index0 % 5 }}">
+      <header class="subject-card-header">
+        <span class="subject-icon" aria-hidden="true">{{ child['name'][:1] }}</span>
+        <div>
+          <p>{{ child['grade'] }} класс{% if counts['login'] %} · вход {{ counts['login'] }}{% endif %}</p>
+          <h3>{{ child['name'] }}</h3>
+        </div>
+      </header>
+
+      <dl class="subject-details">
+        <div><dt>Предметов</dt><dd>{{ counts['subjects'] }}</dd></div>
+        <div><dt>Учебников</dt><dd>{{ counts['textbooks'] }}</dd></div>
+        <div><dt>Уроков в расписании</dt><dd>{{ counts['lessons'] }}</dd></div>
+      </dl>
+
+      <div class="button-row">
+        <a class="button button-primary button-tiny" href="{{ base }}/parent/child/{{ child['id'] }}">Настроить</a>
+        <a class="button button-soft button-tiny" href="{{ base }}/child/{{ child['id'] }}">Карточка</a>
+        <a class="button button-soft button-tiny" href="{{ base }}/parent/progress/{{ child['id'] }}">Успехи</a>
+      </div>
+    </article>
+    {% endfor %}
+  </div>
+  {% else %}
+  <div class="empty-state">
+    <span class="empty-icon" aria-hidden="true">☺</span>
+    <h3>Учеников пока нет</h3>
+    <p>Заведите первого — вместе с его логином и паролем.</p>
+  </div>
+  {% endif %}
+</section>
+
+<section class="setup-section" aria-labelledby="add-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Добавить</p>
+      <h2 id="add-title">Новый ученик или взрослый</h2>
+    </div>
+  </div>
+
+  <div class="setup-grid">
+    <details class="setup-card"{% if not children %} open{% endif %}>
+      <summary>
+        <span class="setup-number">+</span>
+        <span><strong>Ученик</strong><small>Имя, класс и свой вход</small></span>
+        <span class="summary-arrow" aria-hidden="true">⌄</span>
+      </summary>
+      {# Ученик и его вход — одна запись и одна форма: ученик, в которого нельзя
+         войти, это половина записи. #}
+      <form class="compact-form" method="post" action="{{ base }}/parent/children">
+        <label class="field">
+          <span class="field-label">Имя</span>
+          <input name="name" maxlength="80" placeholder="Например, Миша" required>
+        </label>
+        <label class="field field-small">
+          <span class="field-label">Класс</span>
+          <input name="grade" type="number" min="1" max="11" placeholder="5" required>
+        </label>
+        <label class="field">
+          <span class="field-label">Логин ученика</span>
+          <input name="login" autocomplete="off" maxlength="64" placeholder="Короткий и понятный" required>
+        </label>
+        <label class="field">
+          <span class="field-label">Пароль <small>от 4 знаков, вводит родитель</small></span>
+          <input name="password" type="password" autocomplete="new-password" maxlength="256" required>
+        </label>
+        <button class="button button-primary" type="submit">Добавить ученика</button>
+      </form>
+    </details>
+
+    <details class="setup-card">
+      <summary>
+        <span class="setup-number setup-mint">+</span>
+        <span><strong>Взрослый</strong><small>Второй родитель или бабушка</small></span>
+        <span class="summary-arrow" aria-hidden="true">⌄</span>
+      </summary>
+      <form class="compact-form" method="post" action="{{ base }}/parent/accounts">
+        <input type="hidden" name="role" value="parent">
+        <label class="field">
+          <span class="field-label">Логин</span>
+          <input name="login" autocomplete="off" maxlength="64" required>
+        </label>
+        <label class="field">
+          <span class="field-label">Пароль <small>от 8 знаков</small></span>
+          <input name="password" type="password" autocomplete="new-password" maxlength="256" required>
+        </label>
+        <button class="button button-primary" type="submit">Создать вход</button>
+      </form>
+    </details>
+  </div>
+</section>
+
+<section class="section-block" aria-labelledby="adults-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Взрослые</p>
+      <h2 id="adults-title">Родительские входы</h2>
+    </div>
+  </div>
+  <div class="table-scroll">
+    <table class="grid-table">
+      <thead><tr><th scope="col">Логин</th><th scope="col">Заведён</th><th scope="col"><span class="visually-hidden">Действия</span></th></tr></thead>
+      <tbody>
+        {% for account in parents %}
+        <tr>
+          <td>{{ account['login'] }}</td>
+          <td>{{ local_date(account['created_at']) }}</td>
+          <td>
+            <details class="inline-edit">
+              <summary class="link-quiet">Пароль</summary>
+              <form class="compact-form" method="post" action="{{ base }}/parent/accounts/password">
+                <input type="hidden" name="account_id" value="{{ account['id'] }}">
+                <label class="field">
+                  <span class="field-label">Новый пароль</span>
+                  <input name="password" type="password" autocomplete="new-password" required>
+                </label>
+                <button class="button button-soft button-tiny" type="submit">Сменить</button>
+              </form>
+              <form method="post" action="{{ base }}/parent/accounts/end-sessions">
+                <input type="hidden" name="account_id" value="{{ account['id'] }}">
+                <button class="button button-soft button-tiny" type="submit">Выйти везде</button>
+              </form>
+              <a class="link-quiet" href="{{ base }}/parent/delete/account/{{ account['id'] }}">Удалить вход</a>
+            </details>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section class="section-block" aria-labelledby="service-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Сервис</p>
+      <h2 id="service-title">Общее</h2>
+    </div>
+  </div>
+  <div class="button-row">
+    <a class="button button-soft" href="{{ base }}/parent/schedule">Расписание</a>
+    <a class="button button-soft" href="{{ base }}/parent/school-year">Новый учебный год</a>
+    <a class="button button-soft" href="{{ base }}/parent/system">Система</a>
+  </div>
+</section>
+{% endblock %}

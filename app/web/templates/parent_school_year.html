@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% block title %}Новый учебный год{% endblock %}
+{% block content %}
+<section class="confirm-card">
+  <p class="section-kicker">Раз в году</p>
+  <h1>Начать {{ plan.year }}/{{ plan.year + 1 }} учебный год</h1>
+  {% if error %}<p class="confirm-warning" role="alert">{{ error }}</p>{% endif %}
+
+  {% if plan.started %}
+  <p class="confirm-note">Этот учебный год уже начат — повторно классы не переводятся.</p>
+  <a class="button button-primary" href="{{ base }}/parent/children">Вернуться к настройкам</a>
+  {% elif not plan.children %}
+  <p class="confirm-note">Пока нет ни одного ученика — переводить некого.</p>
+  <a class="button button-primary" href="{{ base }}/parent/children">Добавить ученика</a>
+  {% else %}
+  <p class="confirm-note">Каждый ученик перейдёт в следующий класс:</p>
+  <ul class="confirm-list">
+    {% for child in plan.children %}
+    <li>
+      {{ child.name }}: {{ child.grade }} класс →
+      {% if child.next_grade == child.grade %}остаётся (последний класс){% else %}{{ child.next_grade }} класс{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+
+  {# Переезжают предметы с учителями — то, что у ребёнка остаётся из года в год.
+     Книги и главы остаются в прошлом году: учебник пятого класса шестикласснику
+     не нужен, а копия записи без файла и без глав всё равно заводится заново. #}
+  <form class="confirm-actions" method="post" action="{{ base }}/parent/school-year">
+    <input type="hidden" name="year" value="{{ plan.year }}">
+    <input type="hidden" name="stamp" value="{{ plan.stamp }}">
+    <label class="switch">
+      <input type="checkbox" name="copy_subjects" value="true" checked>
+      Перенести предметы прошлого года ({{ plan.subjects }}) с их учителями
+    </label>
+    <p class="muted">Учебники и рабочие тетради нового года добавляются заново — старые останутся в прошлом году вместе с файлами и главами.</p>
+    <button class="button button-primary" type="submit">Начать учебный год</button>
+    <a class="button button-soft" href="{{ base }}/parent/children">Отмена</a>
+  </form>
+  <p class="confirm-warning">Отменить перевод потом нечем: класс придётся править вручную у каждого ученика.</p>
+  {% endif %}
+</section>
+{% endblock %}

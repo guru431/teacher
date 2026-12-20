@@ -1,0 +1,402 @@
+{% extends "base.html" %}
+{% block title %}{{ child['name'] }} · Карточка{% endblock %}
+{% block content %}
+{% if upcoming_tests %}<section class="section-block"><h2>Ближайшие контрольные</h2><ul class="books-list">{% for mark in upcoming_tests %}<li><a href="{{ base }}/child/{{ child['id'] }}/prepare/{{ mark['id'] }}">{{ mark['text'] or 'Контрольная' }} · {{ mark['effective_date'] }} · подготовиться</a></li>{% endfor %}</ul></section>{% endif %}
+{# Одна книга в списке предмета. Текущее место отмечают и у учебника, и у
+   тетради: из главы учебника помощник берёт правило, из места в тетради —
+   где ребёнок сейчас упражняется. Тема недели при этом остаётся за
+   учебником (`current_chapters`). #}
+{% macro book_item(book, with_chapter_form) %}
+              <li>
+                <a class="book-title" href="{{ base }}/child/{{ child['id'] }}/book/{{ book['id'] }}">{{ book['title'] }}</a>
+                {% if book['authors'] %}<small>{{ book['authors'] }}</small>{% endif %}
+                {% if book['file_path'] %}<small class="book-has-file">файл есть</small>{% endif %}
+                {% if current[book['id']] %}
+                <span class="current-chapter"><span aria-hidden="true">●</span> Сейчас: {{ current[book['id']]['title'] }}</span>
+                {% endif %}
+                {% if with_chapter_form and is_parent and chapters[book['id']] %}
+                <form class="chapter-pick" method="post" action="{{ base }}/parent/chapters/current">
+                  <input type="hidden" name="textbook_id" value="{{ book['id'] }}">
+                  <input type="hidden" name="child_id" value="{{ child['id'] }}">
+                  <label class="visually-hidden" for="chapter-{{ book['id'] }}">Текущая глава, {{ book['title'] }}</label>
+                  <select id="chapter-{{ book['id'] }}" name="chapter_id" required>
+                    <option value="" selected disabled>Отметить главу</option>
+                    {% for chapter in chapters[book['id']] %}
+                    <option value="{{ chapter['id'] }}"{% if chapter['is_current'] %} disabled{% endif %}>{% if chapter['number'] %}{{ chapter['number'] }} · {% endif %}{{ chapter['title'] }}</option>
+                    {% endfor %}
+                  </select>
+                  <button class="button button-soft button-tiny" type="submit">Отметить</button>
+                </form>
+                {% endif %}
+              </li>
+{% endmacro %}
+<section class="profile-hero">
+  <div class="profile-avatar tone-{{ child['id'] % 4 }}" aria-hidden="true">{{ child['name'][:1] }}</div>
+  <div class="profile-copy">
+    <p class="section-kicker">Карточка ученика</p>
+    <h1>{{ child['name'] }}</h1>
+    <span class="grade-pill"><span aria-hidden="true">★</span> {{ child['grade'] }} класс</span>
+  </div>
+  <div class="profile-message">
+    <span aria-hidden="true">✦</span>
+    <p><strong>Не получается задача?</strong><br>Разберём вместе — ответ ты найдёшь сам.</p>
+    <a class="button button-primary" href="{{ base }}/child/{{ child['id'] }}/ask">Спросить помощника</a>
+  </div>
+</section>
+
+<nav class="week-switch" aria-label="Разделы ученика">
+  <a class="button button-soft button-tiny" href="{{ base }}/child/{{ child['id'] }}/ask">Разобрать задачу</a>
+  <a class="button button-soft button-tiny" href="{{ base }}/child/{{ child['id'] }}/homework">Что задано</a>
+  <a class="button button-soft button-tiny" href="{{ base }}/child/{{ child['id'] }}/schedule">Расписание</a>
+  <a class="button button-soft button-tiny" href="{{ base }}/child/{{ child['id'] }}/search">Поиск в учебниках</a>
+</nav>
+
+{% if answered %}
+{# Взрослый ответил, пока вкладка была закрыта. Без этой метки ответ
+   обнаруживался только случайным открытием истории разборов. #}
+<section class="section-block" aria-labelledby="answered-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Тебе ответили</p>
+      <h2 id="answered-title">Взрослый ответил</h2>
+    </div>
+  </div>
+  <ul class="session-list">
+    {% for row in answered %}
+    <li>
+      <a class="session-link" href="{{ base }}/session/{{ row['id'] }}">
+        <span class="session-text">{{ row['task_text'][:120] }}</span>
+        <span class="session-meta"><span class="badge-ok">новое</span></span>
+      </a>
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+{% if plan['steps'] or plan['bring'] or plan['tests'] or due %}
+{# План вечера собирается из того, что уже записано: сроки домашки, метки
+   «принести» и темы к повторению лежали по разным экранам, и складывать их
+   приходилось человеку. Ничего не придумывается — только сводится вместе. #}
+<section class="section-block" aria-labelledby="plan-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">План</p>
+      <h2 id="plan-title">Что сделать сегодня</h2>
+    </div>
+  </div>
+  {% if plan['steps'] %}
+  <ol class="lesson-list">
+    {% for step in plan['steps'] %}
+    <li class="lesson{% if step['late'] %} lesson-cancelled{% endif %}">
+      <span class="lesson-body">
+        <a href="{{ base }}{{ step['link'] }}">{{ step['what'] }}</a>
+        <small>{% if step['late'] %}просрочено, срок был {{ step['when'] }}{% else %}до {{ step['when'] }}{% endif %}</small>
+      </span>
+    </li>
+    {% endfor %}
+  </ol>
+  {% endif %}
+  {% if due %}
+  <p class="muted">Пять минут на повторение: {{ due[0]['topic_name'] }} ({{ due[0]['subject_name'] }}).</p>
+  {% endif %}
+  {% if plan['bring'] %}
+  <p class="card-note"><strong>Взять с собой:</strong>
+    {% for mark in plan['bring'] %}{{ mark['text'] or mark_title(mark['kind']) }}{% if not loop.last %}, {% endif %}{% endfor %}
+  </p>
+  {% endif %}
+  {# Контрольная — это подготовка, а не вещь в рюкзак: отдельной строкой. #}
+  {% if plan['tests'] %}
+  <p class="card-note"><strong>Готовиться:</strong>
+    {% for mark in plan['tests'] %}<a href="{{ base }}/child/{{ child['id'] }}/prepare/{{ mark['id'] }}">{{ mark['text'] or mark_title(mark['kind']) }} — подготовиться</a>{% if not loop.last %}, {% endif %}{% endfor %}
+  </p>
+  {% endif %}
+</section>
+{% endif %}
+
+{# Поиск по учебникам этого ребёнка: «где это объясняется» закрывает FTS5,
+   без эмбеддингов и без обращения к модели. #}
+<section class="section-block" aria-labelledby="search-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Учебники</p>
+      <h2 id="search-title">Найти правило</h2>
+    </div>
+  </div>
+  <form class="compact-form" method="get" action="{{ base }}/child/{{ child['id'] }}/search">
+    <label class="field">
+      <span class="field-label">Что ищем</span>
+      <input name="q" maxlength="100" placeholder="например, площадь прямоугольника" required>
+    </label>
+    <button class="button button-soft" type="submit">Искать в учебниках</button>
+  </form>
+</section>
+
+{# «Что сегодня и что завтра» — первое, зачем открывают карточку утром.
+   Отменённые уроки сюда не попадают: это ответ на «что брать с собой». #}
+<section class="section-block" aria-labelledby="today-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Расписание</p>
+      <h2 id="today-title">Сегодня и завтра</h2>
+    </div>
+    <a class="button button-soft button-tiny" href="{{ base }}/child/{{ child['id'] }}/schedule">Вся неделя</a>
+  </div>
+
+  <div class="two-days">
+    <article class="day-card day-today">
+      <h3 class="day-title">Сегодня</h3>
+      {% if today_lessons %}
+      <ol class="lesson-list">
+        {% for lesson in today_lessons %}
+        <li class="lesson lesson-{{ lesson.status }}">
+          <span class="lesson-no" aria-hidden="true">{{ lesson.lesson_no }}</span>
+          <span class="lesson-body">
+            <strong>{{ lesson.subject_name }}</strong>
+            {% if lesson.time_from %}<small>{{ lesson.time_from }}</small>{% endif %}
+            {% if lesson.room %}<small>каб. {{ lesson.room }}</small>{% endif %}
+          </span>
+        </li>
+        {% endfor %}
+      </ol>
+      {% elif today_holiday %}
+      <p class="muted">{{ holiday_name }} — каникулы</p>
+      {% elif today_unplanned %}
+      {# Нет периода — значит расписание на этот день просто не заведено.
+         Называть это каникулами нельзя: две ситуации выглядят одинаково
+         только потому, что каникулы не заведены как период. #}
+      <p class="muted">Расписание на этот день не задано</p>
+      {% else %}
+      <p class="muted">Уроков нет</p>
+      {% endif %}
+    </article>
+
+    {# «Завтра» — это ближайший учебный день, а не календарное завтра: в пятницу
+       вечером ребёнок собирает рюкзак на понедельник, а не на субботу. #}
+    <article class="day-card">
+      <h3 class="day-title">{% if next_is_tomorrow %}Завтра{% else %}Дальше{% endif %}<small>{{ next_name or 'ближайших уроков нет' }}</small></h3>
+      {% if next_lessons %}
+      <ol class="lesson-list">
+        {% for lesson in next_lessons %}
+        <li class="lesson lesson-{{ lesson.status }}">
+          <span class="lesson-no" aria-hidden="true">{{ lesson.lesson_no }}</span>
+          <span class="lesson-body">
+            <strong>{{ lesson.subject_name }}</strong>
+            {% if lesson.time_from %}<small>{{ lesson.time_from }}</small>{% endif %}
+            {% if lesson.room %}<small>каб. {{ lesson.room }}</small>{% endif %}
+          </span>
+        </li>
+        {% endfor %}
+      </ol>
+      {% else %}
+      <p class="muted">На неделю вперёд уроков нет — каникулы или расписание ещё не заведено</p>
+      {% endif %}
+    </article>
+  </div>
+</section>
+
+{% if due %}
+{# Пятиминутное повторение: темы, которые пора освежить. Берутся из мастерства,
+   а оно наполняется разбором, практикой и тестами. #}
+<section class="section-block" aria-labelledby="due-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Пять минут</p>
+      <h2 id="due-title">Повторить сегодня</h2>
+    </div>
+  </div>
+  <ul class="books-list">
+    {% for row in due %}
+    <li>
+      <strong>{{ row['topic_name'] }}</strong>
+      <small>{{ row['subject_name'] }}</small>
+      {% if row['level'] == 'shaky' %}<span class="badge-soft">шатко</span>{% endif %}
+      {# Список сроков без действия повторением не был: запустить задание по
+         просроченной теме было нечем, `make_quiz` умел только текущую главу. #}
+      {% if row['repeat_blocked'] == 'missing' %}
+      <small>Нужно восстановить главу темы</small>
+      {% elif row['repeat_blocked'] == 'outline' %}
+      <small>Сначала нужно сверить оглавление</small>
+      {% else %}
+      <form class="inline-form" method="post"
+            action="{{ base }}/child/{{ child['id'] }}/repeat/{{ row['topic_id'] }}">
+        <button class="button button-soft button-tiny" type="submit">Повторить</button>
+      </form>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+<section class="section-block" aria-labelledby="subjects-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Школьная полка</p>
+      <h2 id="subjects-title">Мои предметы</h2>
+    </div>
+    <span class="count-badge">{{ subjects|length }}</span>
+  </div>
+
+  {% if subjects %}
+  <div class="subjects-grid">
+  {% for subject in subjects %}
+    <article class="subject-card subject-tone-{{ loop.index0 % 5 }}">
+      <header class="subject-card-header">
+        <span class="subject-icon" aria-hidden="true">{{ subject['name'][:1] }}</span>
+        <div>
+          <p>Предмет</p>
+          <h3>{{ subject['name'] }}</h3>
+        </div>
+      </header>
+
+      <dl class="subject-details">
+        <div>
+          <dt><span aria-hidden="true">☺</span> Учитель</dt>
+          <dd>{{ subject['teacher_name'] or 'Пока не указан' }}</dd>
+        </div>
+        {# Отметка главы — единственное, что родитель делает каждую неделю, а
+           лежала она в разделе первичной настройки, в одном списке на все
+           главы всех учебников обоих детей. Здесь выбор ограничен главами этой
+           книги. Ребёнку — только чтение. #}
+        <div>
+          <dt><span aria-hidden="true">▤</span> Учебники</dt>
+          <dd>
+            {% if textbooks[subject['id']] %}
+            <ul class="books-list">
+      {% for book in textbooks[subject['id']] %}{{ book_item(book, true) }}{% endfor %}
+            </ul>
+            {% else %}
+            <span class="muted">Пока не добавлены</span>
+            {% endif %}
+          </dd>
+        </div>
+        <div>
+          <dt><span aria-hidden="true">✎</span> Рабочие тетради</dt>
+          <dd>
+            {% if workbooks[subject['id']] %}
+            <ul class="books-list">
+      {% for book in workbooks[subject['id']] %}{{ book_item(book, true) }}{% endfor %}
+            </ul>
+            {% else %}
+            <span class="muted">Пока не добавлены</span>
+            {% endif %}
+          </dd>
+        </div>
+        <div>
+          <dt><span aria-hidden="true">✓</span> Тесты</dt>
+          <dd>
+            {% if tests[subject['id']] %}
+            <ul class="books-list">
+      {% for book in tests[subject['id']] %}{{ book_item(book, true) }}{% endfor %}
+            </ul>
+            {% else %}
+            <span class="muted">Пока не добавлены</span>
+            {% endif %}
+          </dd>
+        </div>
+      </dl>
+    </article>
+  {% endfor %}
+  </div>
+  {% else %}
+  <div class="empty-state">
+    <span class="empty-icon" aria-hidden="true">▤</span>
+    <h3>Предметы ещё не добавлены</h3>
+    {% if is_parent %}
+    <p>Откройте настройки и соберите первую школьную полку.</p>
+    <a class="button button-primary" href="{{ base }}/parent/children">Добавить предмет</a>
+    {% else %}
+    <p>Попроси родителя добавить предметы и учебники.</p>
+    {% endif %}
+  </div>
+  {% endif %}
+</section>
+
+{% if is_parent %}
+{# Вход ученика правится здесь, а не в общих настройках: он часть ученика.
+   Раньше форма лежала последним шагом в списке настроек на всю семью, и
+   привязку к ребёнку приходилось выбирать в выпадающем списке. #}
+<section class="section-block" aria-labelledby="login-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Доступ</p>
+      <h2 id="login-title">Вход ученика</h2>
+    </div>
+  </div>
+
+  {% if login_row %}
+  <div class="setup-grid">
+    <details class="setup-card" open>
+      <summary>
+        <span class="setup-number setup-pink">⌨</span>
+        <span><strong>{{ login_row['login'] }}</strong><small>Логин для входа</small></span>
+        <span class="summary-arrow" aria-hidden="true">⌄</span>
+      </summary>
+      <form class="compact-form" method="post" action="{{ base }}/parent/accounts/login">
+        <input type="hidden" name="account_id" value="{{ login_row['id'] }}">
+        <input type="hidden" name="child_id" value="{{ child['id'] }}">
+        <label class="field">
+          <span class="field-label">Логин</span>
+          <input name="login" autocomplete="off" maxlength="64" value="{{ login_row['login'] }}" required>
+        </label>
+        <button class="button button-soft" type="submit">Сохранить логин</button>
+      </form>
+    </details>
+
+    <details class="setup-card">
+      <summary>
+        <span class="setup-number setup-coral">✱</span>
+        <span><strong>Пароль</strong><small>Смена обрывает все входы этого ученика</small></span>
+        <span class="summary-arrow" aria-hidden="true">⌄</span>
+      </summary>
+      <form class="compact-form" method="post" action="{{ base }}/parent/accounts/password">
+        <input type="hidden" name="account_id" value="{{ login_row['id'] }}">
+        <input type="hidden" name="child_id" value="{{ child['id'] }}">
+        <label class="field">
+          <span class="field-label">Новый пароль <small>от 4 знаков</small></span>
+          <input name="password" type="password" autocomplete="new-password" maxlength="256" required>
+        </label>
+        <button class="button button-soft" type="submit">Сменить пароль</button>
+      </form>
+
+      {# Отзыв доступа с чужого или потерянного устройства без нового пароля:
+         детская сессия живёт 180 дней, и учить новый пароль из-за чужого
+         планшета — наказание не по адресу. #}
+      <form class="compact-form" method="post" action="{{ base }}/parent/accounts/end-sessions">
+        <input type="hidden" name="account_id" value="{{ login_row['id'] }}">
+        <input type="hidden" name="child_id" value="{{ child['id'] }}">
+        <button class="button button-soft" type="submit">Выйти на всех устройствах</button>
+      </form>
+    </details>
+  </div>
+  {% else %}
+  {# Ученики, заведённые до объединения: вход добавляется задним числом. #}
+  <div class="setup-grid">
+    <details class="setup-card" open>
+      <summary>
+        <span class="setup-number setup-pink">+</span>
+        <span><strong>Входа пока нет</strong><small>Ученик не может войти сам</small></span>
+        <span class="summary-arrow" aria-hidden="true">⌄</span>
+      </summary>
+      <form class="compact-form" method="post" action="{{ base }}/parent/accounts">
+        <input type="hidden" name="role" value="child">
+        <input type="hidden" name="child_id" value="{{ child['id'] }}">
+        <label class="field">
+          <span class="field-label">Логин</span>
+          <input name="login" autocomplete="off" maxlength="64" placeholder="Короткий и понятный" required>
+        </label>
+        <label class="field">
+          <span class="field-label">Пароль <small>от 4 знаков</small></span>
+          <input name="password" type="password" autocomplete="new-password" maxlength="256" required>
+        </label>
+        <button class="button button-primary" type="submit">Завести вход</button>
+      </form>
+    </details>
+  </div>
+  {% endif %}
+</section>
+
+<a class="back-link" href="{{ base }}/"><span aria-hidden="true">←</span> Ко всем ученикам</a>
+{% endif %}
+{% endblock %}

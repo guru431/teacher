@@ -1,0 +1,9 @@
+{%- if not quiz['answered'] -%}
+  Ещё не отвечал
+{%- elif quiz['answered'] < quiz['total'] -%}
+  Пройдено {{ quiz['answered'] }} из {{ quiz['total'] }}
+{%- elif quiz['graded'] -%}
+  {{ quiz['right_ones'] }} из {{ quiz['graded'] }}
+{%- else -%}
+  Завершён без оценки
+{%- endif -%}

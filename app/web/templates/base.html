@@ -1,0 +1,128 @@
+<!doctype html>
+{% set appearance = child if child and not is_parent else request.state.account_view|default({}) %}
+<html lang="ru" class="theme-{{ appearance['theme']|default('light') }} density-{{ appearance['density']|default('comfortable') }}{% if 'text-large' in view_classes|default('') %} text-large{% endif %}{% if 'motion-calm' in view_classes|default('') %} motion-calm{% endif %}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  {% if appearance['theme']|default('light') == 'system' %}
+  <meta name="theme-color" content="#fff8ef" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#191820" media="(prefers-color-scheme: dark)">
+  {% else %}
+  <meta name="theme-color" content="{{ '#191820' if appearance['theme']|default('light') == 'dark' else '#fff8ef' }}">
+  {% endif %}
+  <meta name="color-scheme" content="{{ 'light dark' if appearance['theme']|default('light') == 'system' else appearance['theme']|default('light') }}">
+  <title>{% block title %}Учимся вместе{% endblock %} · Умники</title>
+  <link rel="stylesheet" href="{{ base }}/static/app.css?v={{ static_version }}">
+  <link rel="manifest" href="{{ base }}/static/manifest.webmanifest?v={{ static_version }}">
+  <link rel="icon" href="{{ base }}/static/icon.svg?v={{ static_version }}" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="{{ base }}/static/apple-touch-icon.png?v={{ static_version }}">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Умники">
+</head>
+{# view_classes задаёт ребёнок (возрастной профиль и доступность); на общих
+   экранах его нет, и вид остаётся обычным. #}
+<body class="{% block body_class %}{% endblock %}{% if view_classes %} {{ view_classes }}{% endif %}">
+  <a class="skip-link" href="#main-content">К содержанию</a>
+
+  <div class="page-decoration page-decoration-one" aria-hidden="true"></div>
+  <div class="page-decoration page-decoration-two" aria-hidden="true"></div>
+
+  <div class="page-shell">
+    <header class="site-header">
+      <a class="brand" href="{{ base }}/" aria-label="Умники — на главную">
+        <span class="brand-mark" aria-hidden="true"><span>У</span></span>
+        <span class="brand-copy">
+          <strong>Умники</strong>
+          <small>учимся с интересом</small>
+        </span>
+      </a>
+
+      {% if authenticated %}
+      {# Навигация — карта сервиса, а не набор возвратов. У ребёнка рабочие
+         разделы были доступны только через карточку, и после разбора он
+         возвращался на неё, чтобы открыть домашку. Активный пункт помечен и
+         визуально, и `aria-current`. «Выйти» — действие над входом, а не
+         раздел, поэтому стоит после разделителя. #}
+      <nav class="main-nav" id="main-navigation" aria-label="Основная навигация">
+        {% if is_parent %}
+        <a class="nav-link{% if active_page == 'home' %} is-active{% endif %}"
+           {% if active_page == 'home' %}aria-current="page"{% endif %} href="{{ base }}/">
+          <span aria-hidden="true">⌂</span> Семья
+        </a>
+        <a class="nav-link{% if active_page == 'schedule' %} is-active{% endif %}"
+           {% if active_page == 'schedule' %}aria-current="page"{% endif %} href="{{ base }}/parent/schedule">
+          <span aria-hidden="true">▦</span> Расписание
+        </a>
+        <a class="nav-link{% if active_page == 'parent' %} is-active{% endif %}"
+           {% if active_page == 'parent' %}aria-current="page"{% endif %} href="{{ base }}/parent/children">
+          <span aria-hidden="true">⚙</span> Настройки
+        </a>
+        {% elif child %}
+        {# Четыре подписанных пункта — ровно те, между которыми ребёнок ходит
+           каждый день. Расписание — заметная ссылка внутри «Сегодня»: это
+           часть ответа на «что сейчас», а не пятый раздел. #}
+        <a class="nav-link{% if active_page == 'child' %} is-active{% endif %}"
+           {% if active_page == 'child' %}aria-current="page"{% endif %} href="{{ base }}/child/{{ child['id'] }}">
+          <span aria-hidden="true">⌂</span> Сегодня
+        </a>
+        <a class="nav-link{% if active_page == 'ask' %} is-active{% endif %}"
+           {% if active_page == 'ask' %}aria-current="page"{% endif %} href="{{ base }}/child/{{ child['id'] }}/ask">
+          <span aria-hidden="true">✦</span> Помощник
+        </a>
+        <a class="nav-link{% if active_page == 'homework' %} is-active{% endif %}"
+           {% if active_page == 'homework' %}aria-current="page"{% endif %} href="{{ base }}/child/{{ child['id'] }}/homework">
+          <span aria-hidden="true">☑</span> Задания
+        </a>
+        <a class="nav-link{% if active_page == 'books' %} is-active{% endif %}"
+           {% if active_page == 'books' %}aria-current="page"{% endif %} href="{{ base }}/child/{{ child['id'] }}/books">
+          <span aria-hidden="true">▤</span> Книги
+        </a>
+        {% endif %}
+        <form class="logout-form" method="post" action="{{ base }}/logout">
+          <button class="nav-link nav-button" type="submit">
+            <span aria-hidden="true">↗</span> Выйти
+          </button>
+        </form>
+      </nav>
+      {% endif %}
+    </header>
+
+    {# Чей раздел открыт — видно всегда, а не угадывается по имени в заголовке.
+       У родителя два ребёнка и одинаковые на вид экраны: перепутать, чью
+       домашку он правит, было легко.
+
+       Вкладка считается по `active_tab`, а не по `active_page`. Раздел
+       родителя у «Учёбы», «Успехов» и «Данных» один и тот же (`parent`), и
+       полоса подсвечивала «Учёбу» на всех трёх, а у двух последних условия
+       активности не было вовсе: навигация показывала не то место, где
+       родитель находится. Экраны вне этих четырёх не подсвечивают ничего —
+       это и есть правда о них. #}
+    {% if authenticated and is_parent and child %}
+    {% set tabs = [
+      ('overview', 'Обзор', base ~ '/child/' ~ child['id']),
+      ('study', 'Учёба', base ~ '/parent/child/' ~ child['id']),
+      ('progress', 'Успехи', base ~ '/parent/progress/' ~ child['id']),
+      ('data', 'Данные', base ~ '/parent/data/' ~ child['id']),
+    ] %}
+    <nav class="pupil-bar" aria-label="Разделы ученика">
+      <span class="pupil-bar-name">{{ child['name'] }}</span>
+      {% for name, title, href in tabs %}
+      <a class="nav-link{% if active_tab == name %} is-active{% endif %}"
+         {% if active_tab == name %}aria-current="page"{% endif %} href="{{ href }}">{{ title }}</a>
+      {% endfor %}
+    </nav>
+    {% endif %}
+
+    <main id="main-content" class="{% block main_class %}content-shell{% endblock %}">
+      {% block content %}{% endblock %}
+    </main>
+
+    <footer class="site-footer">
+      <span class="footer-spark" aria-hidden="true">✦</span>
+      Спокойно разбираемся, пробуем и растём
+    </footer>
+  </div>
+  <script src="{{ base }}/static/app.js?v={{ static_version }}" defer></script>
+</body>
+</html>

@@ -1,0 +1,79 @@
+{% extends "base.html" %}
+{% block title %}Сверка оглавления · {{ book['title'] }}{% endblock %}
+{% macro chapter_label(chapter) -%}
+  {% if chapter['number'] %}§ {{ chapter['number'] }} · {% endif %}{{ chapter['title'] }}
+  {%- if chapter['page_from'] is not none %} · листы {{ chapter['page_from'] }}{% if chapter['page_to'] and chapter['page_to'] != chapter['page_from'] %}–{{ chapter['page_to'] }}{% endif %}{% endif %}
+{%- endmacro %}
+{% block content %}
+<section class="section-block">
+  <h1>Сверка оглавления</h1>
+  <p>{{ book['title'] }}{% if book['edition'] %} · {{ book['edition'] }}{% endif %}</p>
+  {% if book['parse_status'] == 'partial' %}
+  <p class="warn-inline">Новое оглавление прочитано частично. После распознавания остальных страниц список дополнится.</p>
+  {% elif book['parse_status'] != 'done' %}
+  <p class="warn-inline">Новое оглавление ещё не прочитано из файла. Сверьте главы по книге или вернитесь после разбора PDF.</p>
+  {% endif %}
+
+  {% if review.comparisons %}
+  <h2>Главы прежнего издания</h2>
+  <ul class="books-list">
+    {% for row in review.comparisons %}
+    <li>
+      <p><strong>{{ chapter_label(row.old) }}</strong>{% if row.old['is_current'] %} · была текущей{% endif %}</p>
+      {% if row.match %}
+      <p>В новом оглавлении · {{ chapter_label(row.match) }}{% if row.match['is_current'] %} · текущая{% endif %}</p>
+      {% elif book['parse_status'] == 'done' %}
+      <p class="warn-inline">Соответствие не найдено</p>
+      {% endif %}
+      {% if row.plans %}
+      <ul>
+        {% for plan in row.plans %}
+        <li>Контрольная {{ plan['date'] }}{% if plan['text'] %} · {{ plan['text'] }}{% endif %}{% if plan['reviewed_at'] %} · повторено{% endif %}</li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  {% if review.added or not review.comparisons %}
+  <h2>{{ 'Новые главы' if review.comparisons else 'Сохранённые главы' }}</h2>
+  <ul class="books-list">
+    {% for chapter in (review.added if review.comparisons else review.chapters) %}
+    <li>{{ chapter_label(chapter) }}{% if chapter['is_current'] %} · текущая{% endif %}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  {% if review.comparisons and review.candidates %}
+  <h2>Сопоставить главы вручную</h2>
+  <p>Планы, закладка и текущая отметка перейдут на выбранную главу. История занятий останется связана с прежней главой.</p>
+  <form class="compact-form" method="post" action="{{ base }}/parent/textbooks/{{ book['id'] }}/outline-review/map">
+    <input type="hidden" name="stamp" value="{{ review.stamp }}">
+    <label class="field field-wide">
+      <span class="field-label">Прежняя глава</span>
+      <select name="snapshot_id" required>
+        <option value="">Выберите главу</option>
+        {% for row in review.comparisons %}
+        <option value="{{ row.old['id'] }}">{{ chapter_label(row.old) }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label class="field field-wide">
+      <span class="field-label">Глава нового издания</span>
+      <select name="chapter_id" required>
+        <option value="">Выберите главу</option>
+        {% for chapter in review.candidates %}
+        <option value="{{ chapter['id'] }}">{{ chapter_label(chapter) }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <button class="button button-soft" type="submit">Связать главы</button>
+  </form>
+  {% endif %}
+  <form method="post" action="{{ base }}/parent/textbooks/{{ book['id'] }}/confirm-outline">
+    <input type="hidden" name="stamp" value="{{ review.stamp }}">
+    <button class="button button-primary" type="submit">Оглавление и текущая глава проверены</button>
+  </form>
+</section>
+<a class="back-link" href="{{ base }}/parent/child/{{ book['child_id'] }}?open={{ book['subject_id'] }}">← К настройке ученика</a>
+{% endblock %}

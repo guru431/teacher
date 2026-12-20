@@ -1,0 +1,163 @@
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const { join } = require("node:path");
+const { test } = require("node:test");
+const { runInNewContext } = require("node:vm");
+const { File } = require("node:buffer");
+
+const source = readFileSync(join(__dirname, "../app/web/static/app.js"), "utf8");
+
+function element(tag) {
+  return {
+    tag,
+    children: [],
+    events: {},
+    appendChild(child) { this.children.push(child); },
+    addEventListener(type, callback) { this.events[type] = callback; },
+    querySelector(selector) { return this.children.find((child) => child.tag === selector); },
+    pause() { this.paused = true; },
+    remove() { this.removed = true; },
+    set textContent(value) { this.text = value; this.children = []; },
+    get textContent() { return this.text; },
+  };
+}
+
+function setup(files, brokenTransfer = false, microphone = false) {
+  const input = { ...element(), files };
+  Object.defineProperty(input, "value", {
+    set(value) { if (value === "") this.files = []; },
+  });
+  const otherInput = { ...element(), files: [] };
+  const list = element();
+  const status = element();
+  const fields = { "[data-attachments]": list, "[data-record-status]": status };
+  const form = {
+    ...element(),
+    querySelector: (selector) => fields[selector] || null,
+    querySelectorAll: () => [input, otherInput],
+    getAttribute: () => null,
+  };
+  class DataTransfer {
+    constructor() {
+      if (brokenTransfer) throw new Error("unsupported");
+      this.files = [];
+      this.items = { add: (file) => this.files.push(file) };
+    }
+  }
+  const start = element();
+  const stop = element();
+  const revoked = [];
+  class MediaRecorder {
+    events = {};
+    addEventListener(name, callback) { this.events[name] = callback; }
+    start() { this.state = "recording"; }
+    stop() {
+      this.state = "inactive";
+      this.events.dataavailable({ data: new Blob(["voice"]) });
+      this.events.stop();
+    }
+  }
+  if (microphone) {
+    fields["[data-record-start]"] = start;
+    fields["[data-record-stop]"] = stop;
+    fields["[data-record-fallback]"] = { querySelector: () => otherInput };
+    form.classList = { add() {}, remove() {} };
+  }
+  runInNewContext(source, {
+    document: {
+      querySelector: (selector) => selector === "[data-recorder]" ? form : null,
+      querySelectorAll: () => [],
+      createElement: element,
+    },
+    navigator: { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [] }) } },
+    window: microphone ? { MediaRecorder, DataTransfer } : {},
+    MediaRecorder, DataTransfer, Blob, File,
+    URL: { createObjectURL: () => "blob:voice", revokeObjectURL: (url) => revoked.push(url) },
+    setInterval: () => 1,
+    clearInterval: () => {},
+  });
+  return { input, otherInput, list, status, form, start, stop, revoked };
+}
+
+const first = { name: "first.jpg", size: 100, lastModified: 1 };
+const second = { name: "second.jpg", size: 200, lastModified: 2 };
+
+test("a stale button removes its file after the selection changes", { timeout: 1000 }, () => {
+  const { input, list } = setup([first, second]);
+  const dropSecond = list.children[1].children[0].events.click;
+  // FileList can return fresh wrappers for the same files.
+  input.files = [{ ...second }, { ...first }];
+  dropSecond();
+  assert.deepEqual(input.files.map((file) => file.name), ["first.jpg"]);
+});
+
+test("removing a file leaves the other input intact", { timeout: 1000 }, () => {
+  const { input, otherInput, list } = setup([first, second]);
+  otherInput.files = [{ name: "voice.mp3", size: 10, lastModified: 3 }];
+  otherInput.events.change();
+  list.children[1].children[0].events.click();
+  assert.deepEqual(input.files.map((file) => file.name), ["first.jpg"]);
+  assert.equal(otherInput.files[0].name, "voice.mp3");
+});
+
+test("an old browser preserves unselected files and explains the limitation", { timeout: 1000 }, () => {
+  const { input, list, status } = setup([first, second], true);
+  list.children[0].children[0].events.click();
+  assert.deepEqual(input.files, [first, second]);
+  assert.match(status.textContent, /Выберите нужные файлы заново/);
+});
+
+test("an old browser can clear a single selected file", { timeout: 1000 }, () => {
+  const { input, list } = setup([first], true);
+  list.children[0].children[0].events.click();
+  assert.equal(input.files.length, 0);
+});
+
+test("removing the recording stops and revokes its preview", { timeout: 1000 }, async () => {
+  const { otherInput, list, form, start, stop, revoked } = setup([first], false, true);
+  const manual = { name: "voice.mp3", size: 10, lastModified: 3 };
+  otherInput.files = [manual];
+  start.events.click();
+  await Promise.resolve();
+  stop.events.click();
+
+  const preview = form.children[0];
+  const audio = preview.querySelector("audio");
+  assert.equal(audio.src, "blob:voice");
+  list.children[2].children[0].events.click();
+
+  assert.equal(audio.paused, true);
+  assert.equal(preview.removed, true);
+  assert.deepEqual(revoked, ["blob:voice"]);
+  assert.deepEqual(otherInput.files, [manual]);
+});
+
+test("a study form shows progress with or without a recovery link", { timeout: 1000 }, () => {
+  for (const recover of [element(), null]) {
+    const status = { ...element(), hidden: true };
+    const form = { ...element(), getAttribute: () => "Готовлю подсказку…" };
+    const fields = {
+      ".study-controls": element(),
+      "[data-study-toggle]": { ...element(), setAttribute() {} },
+      "[data-study-status]": status,
+      "[data-study-recover]": recover,
+    };
+    const study = {
+      getAttribute: () => "123",
+      classList: { toggle() {} },
+      querySelector: (selector) => fields[selector] ?? null,
+      querySelectorAll: () => [form],
+    };
+    runInNewContext(source, {
+      document: {
+        querySelector: (selector) => selector === "[data-study-session]" ? study : null,
+        querySelectorAll: () => [],
+      },
+      window: { setTimeout(callback) { callback(); } },
+    });
+    form.events.submit({ defaultPrevented: false });
+    assert.equal(status.hidden, false);
+    assert.equal(status.textContent.includes("сохранённый разбор"), recover !== null);
+    if (recover) assert.equal(recover.hidden, false);
+  }
+});

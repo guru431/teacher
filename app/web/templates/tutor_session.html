@@ -1,0 +1,231 @@
+{% extends "base.html" %}
+{% block title %}Разбор задачи{% endblock %}
+{% block content %}
+<div data-study-session="{{ request.state.account_view['id'] }}:{{ child['id'] }}:{{ session['id'] }}" data-revision="{{ messages[-1]['id'] if messages else 0 }}" data-ended="{{ 'true' if session['ended_at'] else 'false' }}">
+  <div class="button-row study-controls" hidden>
+    <button class="button button-soft" type="button" data-study-toggle aria-pressed="false">Заниматься</button>
+    <button class="button button-soft" type="button" data-study-task aria-expanded="false" hidden>Условие задачи</button>
+    <button class="button button-soft" type="button" data-study-history aria-expanded="false" hidden>История разговора</button>
+    {% if not session['ended_at'] %}<button class="button button-soft" type="button" data-study-practice aria-expanded="false" hidden>Похожие задания</button>{% endif %}
+    <a class="button button-soft" href="#main-navigation">К разделам</a>
+  </div>
+<section class="task-banner">
+  <p class="section-kicker">Разбираем задачу</p>
+  <p class="task-text">{{ session['task_text'] }}</p>
+  {# Откуда задание — учебник или тетрадь и место в ней. #}
+  {% if session['place'] or session['book_title'] %}
+  <p class="muted">{{ session['book_title'] or '' }}{% if session['book_title'] and session['place'] %}, {% endif %}{{ session['place'] or '' }}</p>
+  {% endif %}
+  {# Ступень названа словом о том, ЧТО сейчас делаем. Один номер «2 из 5»
+     читается как процент освоения, которым он не является: лестница — это
+     способ объяснять, а не шкала знаний. #}
+  <div class="stage-strip" aria-label="Ступень разбора">
+    {% for step in range(1, last_stage + 1) %}
+    <span class="stage-dot{% if step <= session['stage'] %} is-done{% endif %}{% if step == session['stage'] %} is-now{% endif %}" aria-hidden="true"></span>
+    {% endfor %}
+    <span class="stage-name">Шаг {{ session['stage'] }} из {{ last_stage }} · {{ stage_title }}</span>
+  </div>
+</section>
+
+{# Родитель видит детский экран целиком — иначе он не поймёт, где ребёнок
+   буксует, — но отвечать отсюда за ребёнка нельзя: результат записывается ему.
+   Свой канал у взрослого есть, и он помечается явно. #}
+{% if is_parent %}
+<p class="warn-inline"><strong>Просмотр ученика.</strong>
+  Отвечать за ребёнка отсюда нельзя — результат записывается ему. Объяснить
+  можно своей репликой: блок «Объяснить самому» ниже.</p>
+{% endif %}
+
+<section class="section-block" aria-labelledby="talk-title">
+  <h2 id="talk-title" class="visually-hidden">Разговор с помощником</h2>
+  <ol class="talk">
+    {% for message in messages %}
+    <li class="bubble bubble-{{ message['role'] }}{% if message['guard_verdict'] == 'error' %} bubble-error{% endif %}"{% if loop.last %} id="latest-message" tabindex="-1"{% endif %}>
+      <span class="bubble-who">{% if message['role'] == 'child' %}Я{% elif message['role'] == 'parent' %}Взрослый{% else %}Помощник{% endif %}</span>
+      <p>{{ message['content'] }}</p>
+      {% if message['guard_verdict'] == 'redacted' %}
+      <small class="bubble-note">Подсказку заменил страж: она была слишком близка к ответу.</small>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ol>
+</section>
+
+{# Детские формы родителю не показываются вовсе: сервер их всё равно отвергнет
+   (результат записывается ребёнку), а кнопка, которая заведомо откажет, — это
+   ловушка. Взрослому оставлен его собственный канал ниже. #}
+{% if not session['ended_at'] and not is_parent %}
+<section class="section-block" aria-labelledby="do-title" id="now">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Что дальше</p>
+      <h2 id="do-title">Напиши сюда</h2>
+    </div>
+  </div>
+
+  {# ОДИН блок ответа вместо двух равнозначных форм. Прежде «Отправить» и
+     «Проверить» стояли рядом с одинаковым весом, и ребёнок сам должен был
+     догадаться, какая из них про «рассказать мысль», а какая про
+     окончательный ответ. Теперь поле одно, а кнопки называют действие: то же
+     поле уходит в разговор, на сверку или к просьбе объяснить иначе — решает кнопка
+     (`formaction`), и никакого JavaScript для этого не нужно. #}
+  <form id="study-note" method="post" action="{{ base }}/session/{{ session['id'] }}/say" class="compact-form"
+        data-busy="Готовлю подсказку…">
+    <label class="field field-wide">
+      <span class="field-label">Что напишешь <small>мысль, вопрос — или готовый ответ</small></span>
+      <textarea name="note" rows="2" maxlength="1000" required
+                placeholder="Например: я не понял, что такое знаменатель"></textarea>
+    </label>
+    <div class="button-row">
+      <button class="button button-primary" type="submit">Рассказать помощнику</button>
+      <button class="button button-soft" type="submit"
+              formaction="{{ base }}/session/{{ session['id'] }}/answer">Это мой ответ — проверить</button>
+    </div>
+  </form>
+
+  <p role="status" data-study-status hidden></p>
+  <a data-study-recover href="{{ base }}/session/{{ session['id'] }}" hidden>Открыть сохранённый разбор</a>
+
+  <div class="button-row">
+    {% if not session['task_answer'] and session['solve_state'] != 'unknown' %}
+    {% if not reference_retry_ready %}<p class="muted">Проверка временно недоступна. Открой разбор снова через несколько минут.</p>{% endif %}
+    <form method="post" action="{{ base }}/session/{{ session['id'] }}/reference" data-busy="Получаю эталон для проверки…">
+      <button class="button button-soft" type="submit"{% if not reference_retry_ready %} disabled{% endif %}>Восстановить проверку ответа</button>
+    </form>
+    {% endif %}
+    <button class="button button-soft" type="submit" form="study-note" formnovalidate
+            formaction="{{ base }}/session/{{ session['id'] }}/confused">Объясни иначе</button>
+    <form method="post" action="{{ base }}/session/{{ session['id'] }}/hint" data-busy="Готовлю подсказку…">
+      <input type="hidden" name="advance" value="true">
+      <button class="button button-soft" type="submit"
+              {% if session['stage'] >= last_stage %}disabled{% endif %}>Следующий шаг</button>
+    </form>
+    {# «Позвать взрослого» доступно всегда и стоит рядом: это не «сдаться», а
+       нормальный выход из тупика. #}
+    <form method="post" action="{{ base }}/session/{{ session['id'] }}/finish">
+      <input type="hidden" name="outcome" value="gave_up">
+      <button class="button button-soft" type="submit">Позвать взрослого</button>
+    </form>
+  </div>
+
+  {# Завершение без сверки вынесено отдельно и так и подписано: это самоотчёт,
+     и на экране родителя он показан отдельной строкой от проверенного. #}
+  <form class="inline-form" method="post" action="{{ base }}/session/{{ session['id'] }}/finish">
+    <input type="hidden" name="outcome" value="solved">
+    <button class="link-quiet" type="submit">Закончить без проверки — я решил сам</button>
+  </form>
+</section>
+{% elif session['ended_at'] %}
+<section class="section-block">
+  <div class="empty-state">
+    <span class="empty-icon" aria-hidden="true">{% if session['outcome'] == 'solved' %}★{% else %}✦{% endif %}</span>
+    <h3>{% if session['outcome'] == 'solved' %}Решено — сам!{% else %}Разбор отложен{% endif %}</h3>
+    {% if session['outcome'] == 'gave_up' %}
+    <p>Позови взрослого: он увидит весь разбор и поможет с того места, где ты остановился.</p>
+    {% endif %}
+  </div>
+</section>
+{% endif %}
+
+{% if is_parent %}
+{# Взрослый пишет в разбор и открывает его заново: «застрял» становится
+   приостановкой, а не концом. Ребёнок возвращается к той же истории. #}
+<section class="section-block" aria-labelledby="adult-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Взрослый рядом</p>
+      <h2 id="adult-title">Объяснить самому</h2>
+    </div>
+  </div>
+  <form method="post" action="{{ base }}/session/{{ session['id'] }}/reply" class="compact-form">
+    <label class="field field-wide">
+      <span class="field-label">Сообщение ребёнку в этот разбор</span>
+      <textarea name="note" rows="2" maxlength="1000" required
+                placeholder="Например: посмотри на первое действие ещё раз, мы это делали вчера"></textarea>
+    </label>
+    <p class="muted">При следующем обращении ребёнка за подсказкой в облачную модель могут уйти условие, отрывки учебника и тетради и до шести последних реплик, включая вашу. Снимки и голос обрабатываются локально.</p>
+    <button class="button button-primary" type="submit">Написать и открыть разбор</button>
+  </form>
+</section>
+{% endif %}
+
+<section class="section-block study-practice" aria-labelledby="practice-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Закрепление</p>
+      <h2 id="practice-title"{% if practice_status %} tabindex="-1" data-practice-return{% endif %}>Похожие задания</h2>
+    </div>
+  </div>
+  {% if practice_status == 'empty' %}
+  <p class="warn-inline" role="status">Не получилось составить задания. Попробуй ещё раз.</p>
+  {% elif practice_status == 'unchanged' and practice|length < practice_target %}
+  <p class="warn-inline" role="status">Новых заданий пока нет. Уже готовые можно решать.</p>
+  {% endif %}
+
+  {% if practice %}
+  <ol class="practice-list">
+    {% for item in practice %}
+    <li id="practice-{{ item['id'] }}" class="practice-item{% if item['correct'] == 1 %} is-right{% elif item['correct'] == 0 %} is-wrong{% endif %}"{% if item['id'] == practice_item %} tabindex="-1" data-practice-return{% endif %}>
+      <p>{{ item['statement'] }}</p>
+      {% if item['correct'] == 1 %}
+      <span class="badge-ok">верно: {{ item['given'] }}</span>
+      {% else %}
+      {# Форма остаётся и после ошибки: текст звал «попробуй ещё», а второй
+         попытки интерфейс не давал. Попытки при этом считаются — иначе очки
+         за практику набираются перебором, а не решением. #}
+      {% if item['correct'] == 0 %}
+      <span class="badge-soft">попробуй ещё: было «{{ item['given'] }}»</span>
+      {% endif %}
+      {% if is_parent %}
+      <p class="muted">Режим просмотра: ответить может ребёнок под своим входом.</p>
+      {% elif not can_check(item['answer']) %}
+      {# Эталона нет: упражнение взято из тетради, а solver его не решил.
+         Сверять нечем, и проверка честно отвечает 400, не тратя попытку, —
+         поэтому кнопка «Разобрать» должна быть доступна сразу. Прежде она
+         появлялась только после исчерпания попыток, а попытки здесь не
+         тратятся никогда: штатным интерфейсом до этого задания было не дойти. #}
+      <p class="muted">Ответа на это задание у меня нет — сверить не с чем, зато разобрать можно.</p>
+      <form class="inline-form" method="post" action="{{ base }}/practice/{{ item['id'] }}/discuss">
+        <input type="hidden" name="session_id" value="{{ session['id'] }}">
+        <button class="button button-primary button-tiny" type="submit">Разобрать это задание</button>
+      </form>
+      {% elif item['attempts'] < practice_attempts_max %}
+      <form class="compact-form" method="post" action="{{ base }}/practice/{{ item['id'] }}">
+        <input type="hidden" name="session_id" value="{{ session['id'] }}">
+        <label class="field field-small">
+          <span class="visually-hidden">Ответ</span>
+          <input name="given" maxlength="200" required placeholder="ответ">
+        </label>
+        <button class="button button-soft button-tiny" type="submit">Проверить</button>
+        <small class="muted">попыток осталось: {{ practice_attempts_max - item['attempts'] }}</small>
+      </form>
+      {% else %}
+      {# Не надпись, а переход: раньше здесь было «разбери это задание с
+         помощником», а открытый диалог относился к исходной задаче —
+         перепечатывать условие значило терять связь с практикой. #}
+      <form class="inline-form" method="post" action="{{ base }}/practice/{{ item['id'] }}/discuss">
+        <input type="hidden" name="session_id" value="{{ session['id'] }}">
+        <button class="button button-primary button-tiny" type="submit">Разобрать это задание</button>
+      </form>
+      {% endif %}
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ol>
+  {% endif %}
+  {% if not is_parent and practice|length < practice_target %}
+  <form method="post" action="{{ base }}/session/{{ session['id'] }}/practice" data-busy="Составляю задания…">
+    {% if practice %}
+    <input type="hidden" name="fill" value="true">
+    <p class="muted">Готово {{ practice|length }} из {{ practice_target }} заданий.</p>
+    {% else %}
+    <p class="muted">До {{ practice_target }} заданий на то же правило, с другими числами.</p>
+    {% endif %}
+    <button class="button button-soft" type="submit">{% if practice %}Добавить похожие задания{% else %}Составить задания{% endif %}</button>
+  </form>
+  {% endif %}
+</section>
+
+<a class="back-link" href="{{ base }}/child/{{ child['id'] }}/ask"><span aria-hidden="true">←</span> К списку разборов</a>
+</div>
+{% endblock %}

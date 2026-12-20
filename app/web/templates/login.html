@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% block title %}Вход{% endblock %}
+{% block body_class %}page-login{% endblock %}
+{% block main_class %}login-layout{% endblock %}
+{% block content %}
+<section class="welcome-panel" aria-labelledby="welcome-title">
+  <div class="eyebrow"><span aria-hidden="true">✦</span> Семейная учебная</div>
+  <h1 id="welcome-title">Место, где учиться <span>спокойно и интересно</span></h1>
+  <p class="welcome-copy">Свои предметы, учебники и текущие темы — всё рядом и без лишней суеты.</p>
+
+  <div class="learning-scene" aria-hidden="true">
+    <div class="scene-star scene-star-one">✦</div>
+    <div class="scene-star scene-star-two">✦</div>
+    <div class="scene-orbit"></div>
+    <div class="book book-back"><span></span></div>
+    <div class="book book-front"><span class="book-smile"></span></div>
+    <div class="scene-pencil"></div>
+  </div>
+
+  <ul class="welcome-points" aria-label="Что есть в учебной">
+    <li><span class="point-icon point-violet" aria-hidden="true">✓</span> У каждого ребёнка своя карточка</li>
+    <li><span class="point-icon point-mint" aria-hidden="true">✓</span> Видно, какую главу проходят сейчас</li>
+  </ul>
+</section>
+
+<section class="login-card" aria-labelledby="login-title">
+  <div class="login-card-heading">
+    <span class="login-wave" aria-hidden="true">👋</span>
+    <div>
+      <p class="section-kicker">Рады видеть!</p>
+      <h2 id="login-title">Войти в учебную</h2>
+    </div>
+  </div>
+  <p class="login-hint">Введи свой логин и пароль — для родителя и каждого ученика они разные.</p>
+
+  {% if error %}
+  {# Сообщение над формой, а не отдельная страница ошибки: опечатка при вводе —
+     обычное дело, и возвращать за ней два нажатия и пустое поле логина незачем. #}
+  <p class="login-error" role="alert"><span aria-hidden="true">●</span> {{ error }}</p>
+  {% endif %}
+
+  <form class="stack-form" method="post" action="{{ base }}/login">
+    <label class="field">
+      <span class="field-label">Логин</span>
+      <span class="input-wrap">
+        <span class="input-icon" aria-hidden="true">☺</span>
+        <input name="login" autocomplete="username" maxlength="64" placeholder="Например, misha" value="{{ login_value or '' }}" required autofocus>
+      </span>
+    </label>
+    <label class="field">
+      <span class="field-label">Пароль</span>
+      <span class="input-wrap">
+        <span class="input-icon" aria-hidden="true">●</span>
+        <input name="password" type="password" autocomplete="current-password" maxlength="256" placeholder="Твой секретный пароль" required>
+      </span>
+    </label>
+    <button class="button button-primary button-wide" type="submit">
+      Войти <span aria-hidden="true">→</span>
+    </button>
+  </form>
+
+  <p class="privacy-note"><span aria-hidden="true">◆</span> Здесь только семейные учебные данные. Без входа их никто не увидит.</p>
+</section>
+{% endblock %}

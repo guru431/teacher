@@ -1,0 +1,135 @@
+{% extends "base.html" %}
+{% block title %}{{ child['name'] }} · Успехи{% endblock %}
+{% block content %}
+<section class="parent-hero">
+  <div>
+    <div class="eyebrow"><span aria-hidden="true">✦</span> Родительский раздел</div>
+    <h1>{{ child['name'] }}: что происходит</h1>
+    <p>Что спрашивал, где буксует и сколько раз страж не дал выдать готовый ответ.</p>
+  </div>
+  {# «Решено с проверкой» и «отмечено самим» — разные вещи, и раньше они
+     складывались в одну цифру «решено самим»: самоотчёт выдавался за
+     измеренный результат. #}
+  <div class="parent-stats" aria-label="Сводка">
+    <div><strong>{{ totals['sessions'] or 0 }}</strong><span>разборов</span></div>
+    <div><strong>{{ totals['solved'] or 0 }}</strong><span>решено с проверкой</span></div>
+    <div><strong>{{ totals['told'] or 0 }}</strong><span>отмечено самим</span></div>
+    <div><strong>{{ totals['confusions'] or 0 }}</strong><span>«непонятно»</span></div>
+  </div>
+</section>
+
+{# Что здесь измеряется — доля СРАБОТАВШИХ блокировок на сгенерированных
+   подсказках. Не «доля утечек»: убранная подсказка — это либо предотвращённая
+   утечка, либо ложное срабатывание, а пропущенный ответ система не видит вовсе
+   и измерить не может. Так и подписано — иначе цифра обещает больше, чем
+   значит. #}
+<section class="section-block" aria-labelledby="guard-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Качество</p>
+      <h2 id="guard-title">Страж и модель</h2>
+    </div>
+  </div>
+  <div class="parent-stats">
+    <div><strong>{{ guard['generated'] or 0 }}</strong><span>подсказок от модели</span></div>
+    <div>
+      <strong>{% if guard['generated'] %}{{ '%.1f'|format(100 * (guard['redacted'] or 0) / guard['generated']) }}%{% else %}—{% endif %}</strong>
+      <span>из них убрано стражем ({{ guard['redacted'] or 0 }})</span>
+    </div>
+    <div><strong>{{ guard['errors'] or 0 }}</strong><span>модель не ответила</span></div>
+  </div>
+  <p class="muted">
+    Страж сверяет реплику модели с эталонным ответом и убирает похожую на готовое
+    решение. Это доля сработавших блокировок, а не доля утечек: сколько ответов
+    прошло мимо стража, сервис не знает — это видно только человеку, читающему
+    разбор.
+  </p>
+  {# Расход считается по всей таблице `llm_usage`: у вызова модели нет ребёнка,
+     и разложить его по детям нечем. Так и подписано — раньше эта же цифра
+     стояла на странице одного ребёнка как будто про него. #}
+  <p class="muted">
+    По всей семье: учтённых ответов модели {{ usage['calls'] + usage_unknown }},
+    токенов с известным расходом {{ usage['tokens'] }},
+    оценка расхода для дневного лимита ${{ '%.4f'|format(usage['cost']) }}.
+    {% if usage_unknown %}У {{ usage_unknown }} вызовов расход неизвестен; они не включены в сумму. После такого сбоя дневной бюджет закрывается до следующих местных суток.{% endif %}
+  </p>
+</section>
+
+<section class="section-block" aria-labelledby="shaky-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Темы</p>
+      <h2 id="shaky-title">Где буксует</h2>
+    </div>
+  </div>
+  {% if shaky %}
+  <p class="muted">До 20 тем с самой короткой серией верных ответов; при равной серии раньше показаны темы с ближайшим повторением.</p>
+  <div class="table-scroll">
+    <table class="grid-table">
+      <thead><tr><th scope="col">Тема</th><th scope="col">Предмет</th><th scope="col">Уровень</th><th scope="col">Повторить</th></tr></thead>
+      <tbody>
+        {% for row in shaky %}
+        <tr>
+          <td>{{ row['topic_name'] }}</td>
+          <td>{{ row['subject_name'] }}</td>
+          <td>
+            {% if row['level'] == 'known' %}<span class="badge-ok">понято</span>
+            {% elif row['level'] == 'shaky' %}<span class="badge-soft">шатко</span>
+            {% elif row['day_total'] %}<span class="badge-soft">пока нужна помощь</span>
+            {% else %}<span class="badge-soft">не начато</span>{% endif %}
+          </td>
+          <td>{{ row['due_date'] or '—' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">
+    Пока пусто. Тема — это отмеченная глава учебника: она появляется здесь, когда
+    ребёнок разберёт задачу по предмету с отмеченной главой, ответит на похожее
+    задание или пройдёт тест.
+  </p>
+  {% endif %}
+</section>
+
+<section class="section-block" aria-labelledby="log-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">История</p>
+      <h2 id="log-title">Что спрашивал</h2>
+    </div>
+    {# Здесь последние записи, а полный список с листанием — на отдельном
+       экране: прежде он обрывался на двадцати пяти, и до старого разбора
+       нельзя было дотянуться даже для удаления. #}
+    <a class="button button-soft button-tiny" href="{{ base }}/child/{{ child['id'] }}/history">Вся история</a>
+  </div>
+  {% if sessions %}
+  <ul class="session-list">
+    {% for row in sessions %}
+    <li>
+      <a class="session-link" href="{{ base }}/session/{{ row['id'] }}">
+        <span class="session-text">{{ row['task_text'][:140] }}</span>
+        <span class="session-meta">
+          {% if row['outcome'] == 'solved' and row['outcome_source'] == 'checked' %}<span class="badge-ok">решено, проверено</span>
+          {% elif row['outcome'] == 'solved' and row['outcome_source'] == 'parent' %}<span class="badge-ok">подтвердил взрослый</span>
+          {% elif row['outcome'] == 'solved' %}<span class="badge-ok">отметил сам</span>
+          {% elif row['outcome'] == 'gave_up' %}<span class="badge-soft">застрял</span>
+          {% else %}<span class="badge-soft">в работе</span>{% endif %}
+          <small>{{ plural(row['turns'], 'реплика', 'реплики', 'реплик') }}{% if row['redacted'] %}, стражем убрано {{ row['redacted'] }}{% endif %}</small>
+        </span>
+      </a>
+      {# Удалить можно один разбор, а не только «все снимки» или ученика
+         целиком: ребёнок снял не ту страницу — с фамилией одноклассника или
+         страницей дневника, — и убрать надо именно это. #}
+      <a class="button button-soft button-tiny" href="{{ base }}/parent/delete/session/{{ row['id'] }}">Удалить разбор</a>
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="muted">Разборов ещё не было.</p>
+  {% endif %}
+</section>
+
+<a class="back-link" href="{{ base }}/parent/child/{{ child['id'] }}"><span aria-hidden="true">←</span> К настройке ученика</a>
+{% endblock %}

@@ -1,0 +1,117 @@
+{% extends "base.html" %}
+{% block title %}Система{% endblock %}
+{% block content %}
+<section class="parent-hero">
+  <div>
+    <div class="eyebrow"><span aria-hidden="true">◆</span> Родительский раздел</div>
+    <h1>Как себя чувствует учебная</h1>
+    <p>Здесь видно, работает ли всё нужное и когда в последний раз сохранялась копия данных.</p>
+  </div>
+</section>
+
+<section class="section-block" aria-labelledby="system-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Проверки</p>
+      <h2 id="system-title">Что сейчас работает</h2>
+    </div>
+    <span class="count-badge">{{ problems|length }}</span>
+  </div>
+
+  <ul class="status-list">
+    <li class="status-{{ 'bad' if 'database' in problems else 'good' }}">
+      <span class="status-dot" aria-hidden="true"></span>
+      <span>
+        <strong>Учебные данные</strong>
+        <small>{% if 'database' in problems %}База не открывается — вход и карточки работать не будут.{% else %}База отвечает, схема на месте.{% endif %}</small>
+      </span>
+    </li>
+    <li class="status-{{ 'bad' if 'migrations' in problems else 'good' }}">
+      <span class="status-dot" aria-hidden="true"></span>
+      <span>
+        <strong>Версия схемы</strong>
+        <small>{% if 'migrations' in problems %}Применённые обновления схемы не совпадают с комплектом приложения.{% else %}Применено обновлений: {{ migrations|length }}.{% endif %}</small>
+      </span>
+    </li>
+    <li class="status-{{ 'bad' if 'files' in problems else 'good' }}">
+      <span class="status-dot" aria-hidden="true"></span>
+      <span>
+        <strong>Хранилище файлов</strong>
+        <small>{% if 'files' in problems %}Каталог для учебников и фотографий недоступен для записи.{% else %}Каталог доступен для записи.{% endif %}</small>
+      </span>
+    </li>
+    <li class="status-{{ 'good' if backup_age_hours is not none and backup_age_hours <= backup_max_age_hours else 'warn' }}">
+      <span class="status-dot" aria-hidden="true"></span>
+      <span>
+        <strong>Резервные копии</strong>
+        <small>
+          {%- if backup_unavailable %}Не удалось проверить число и свежесть копий — хранилище недоступно.
+          {%- elif backup_age_hours is none %}Ни одной копии ещё нет — данные существуют в единственном экземпляре.
+          {%- elif backup_age_hours <= backup_max_age_hours %}Последняя копия сделана {{ backup_age_hours|int }} ч назад, всего копий: {{ backup_count }}.
+          {%- else %}Последняя копия старше {{ backup_max_age_hours }} ч. Проверьте ночную задачу.{% endif -%}
+        </small>
+      </span>
+    </li>
+    {# Удаление обещает, что файлы уходят вместе со строками. Если файл стереть
+       не удалось (нет прав, отвалилась шара), путь остаётся в очереди — и
+       родитель должен видеть, что уборка не доделана, а не безусловный успех. #}
+    <li class="status-{{ 'good' if not pending_erasures else 'warn' }}">
+      <span class="status-dot" aria-hidden="true"></span>
+      <span>
+        <strong>Удаление файлов</strong>
+        <small>
+          {%- if not pending_erasures %}Все файлы удалённых записей стёрты.
+          {%- else %}{{ plural(pending_erasures, 'файл ждёт', 'файла ждут', 'файлов ждут') }}
+          повторной попытки: стереть их сразу не вышло. Следующая уборка доделает.{% endif -%}
+        </small>
+      </span>
+    </li>
+  </ul>
+</section>
+
+{# Состояние учебных функций — отдельно от инфраструктуры. База, схема, каталог
+   файлов и копии бывают в полном порядке при неработающем главном действии:
+   модель за шлюзом молчит, служба диктовки или каталог учебников недоступны — а
+   экран выглядел исправным. Спрашивать модель по расписанию нельзя (это
+   секунды ожидания и загрузка модели на каждый анонимный /ready), поэтому
+   состояние берётся из настоящих операций, а «не проверялось» — отдельный
+   ответ, а не «работает». #}
+<section class="section-block" aria-labelledby="features-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Функции</p>
+      <h2 id="features-title">Что сейчас работает</h2>
+    </div>
+  </div>
+  <ul class="status-list">
+    {% for feature in features %}
+    <li class="status-{{ 'good' if feature['state'] == 'ok' else ('bad' if feature['state'] == 'failed' else 'warn') }}">
+      <span class="status-dot" aria-hidden="true"></span>
+      <span>
+        <strong>{{ feature['title'] }}</strong>
+        <small>
+          {%- if feature['state'] == 'unknown' %}Ещё не проверялось — {{ feature['what'] }}.
+          {%- elif feature['state'] == 'ok' %}Работало {{ local_datetime(feature['at']) }} — {{ feature['what'] }}.
+          {%- else %}Не ответило {{ local_datetime(feature['at']) }} — {{ feature['what'] }}.{% endif -%}
+        </small>
+      </span>
+    </li>
+    {% endfor %}
+    {% if budget %}
+    <li class="status-warn">
+      <span class="status-dot" aria-hidden="true"></span>
+      <span>
+        <strong>Дневной бюджет моделей</strong>
+        <small>Запросы через модель приостановлены: {{ budget }}. Новый бюджет доступен с {{ budget_reset_day }} в 00:00 по времени семьи.</small>
+      </span>
+    </li>
+    {% endif %}
+  </ul>
+  <p class="muted">
+    Состояние обновляется само, когда функцией пользуются: отдельных проверок
+    по расписанию сервис не делает — они грузили бы модель без повода.
+  </p>
+</section>
+
+<a class="back-link" href="{{ base }}/parent/children"><span aria-hidden="true">←</span> К настройкам</a>
+{% endblock %}

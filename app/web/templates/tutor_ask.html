@@ -1,0 +1,181 @@
+{% extends "base.html" %}
+{% block title %}Спросить помощника{% endblock %}
+{% block content %}
+<section class="profile-hero">
+  <div class="profile-avatar tone-{{ child['id'] % 4 }}" aria-hidden="true">{{ child['name'][:1] }}</div>
+  <div class="profile-copy">
+    <p class="section-kicker">Помощник по урокам</p>
+    <h1>Что не получается?</h1>
+    <p class="muted">Напиши задачу — разберём вместе. Ответ я не скажу: до него ты дойдёшь сам.</p>
+  </div>
+</section>
+
+<section class="section-block" aria-labelledby="ask-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Новая задача</p>
+      <h2 id="ask-title">Расскажи задачу</h2>
+    </div>
+  </div>
+
+  {# Поле ввода как в мессенджере: условие печатается внутри рамки, а значки
+     «скрепка», «камера» и «микрофон» стоят в самом поле. Раньше это были три
+     раскрывающиеся карточки с повторяющимися полями — ребёнок выбирал способ
+     раньше, чем видел, куда писать. #}
+  {# Пределы пакета приходят разметкой: скрипт предупреждает о переборе до
+     отправки, а сервер всё равно проверяет их сам — два разных числа в двух
+     местах расходились бы молча. #}
+  <form class="composer-form" method="post" enctype="multipart/form-data"
+        action="{{ base }}/child/{{ child['id'] }}/ask" data-recorder
+        data-max-files="{{ max_attachments }}" data-max-bytes="{{ max_attachment_bytes }}"
+        data-busy="Читаю и готовлю разбор…">
+    <div class="composer">
+      <label class="visually-hidden" for="task-text">Условие задачи</label>
+      <textarea id="task-text" name="text" rows="3" maxlength="2000"
+                placeholder="Напиши задачу, сфотографируй её или продиктуй"></textarea>
+
+      <div class="composer-tools">
+        {# Настоящие input скрыты: их системную кнопку браузер рисует на своём
+           языке («Choose File») и перевести её нечем. #}
+        <label class="tool" title="Прикрепить файлы">
+          <input type="file" name="files" multiple class="visually-hidden" data-files>
+          <span class="tool-icon" aria-hidden="true">📎</span>
+          <span class="visually-hidden">Прикрепить файлы</span>
+        </label>
+
+        <label class="tool" title="Сфотографировать">
+          <input type="file" name="files" accept="image/*" capture="environment"
+                 class="visually-hidden" data-files>
+          <span class="tool-icon" aria-hidden="true">📷</span>
+          <span class="visually-hidden">Сфотографировать задачу</span>
+        </label>
+
+        <button class="tool" type="button" title="Записать голосом" data-record-start hidden>
+          <span class="tool-icon" aria-hidden="true">🎤</span>
+          <span class="visually-hidden">Записать голосом</span>
+        </button>
+        <button class="tool tool-stop" type="button" title="Остановить запись" data-record-stop hidden>
+          <span class="tool-icon" aria-hidden="true">■</span>
+          <span class="visually-hidden">Остановить запись</span>
+        </button>
+        <label class="tool" title="Выбрать запись" data-record-fallback>
+          <input type="file" name="files" accept="audio/*" capture="user"
+                 class="visually-hidden" data-files>
+          <span class="tool-icon" aria-hidden="true">🎤</span>
+          <span class="visually-hidden">Выбрать запись голоса</span>
+        </label>
+
+        <span class="tool-status" data-record-status aria-live="polite"></span>
+
+        <button class="button button-primary composer-send" type="submit">Разобрать</button>
+      </div>
+    </div>
+
+    {# Список прикреплённого: без него непонятно, что уедет на сервер. #}
+    <ul class="attachments" data-attachments hidden></ul>
+    <p class="warn-inline" data-attachments-note hidden></p>
+
+    {% if subjects %}
+    <label class="field field-wide composer-subject">
+      <span class="field-label">Предмет <small>чтобы взять правило из нужного учебника</small></span>
+      <select name="subject_id">
+        <option value="">Не выбран</option>
+        {% for subject in subjects %}<option value="{{ subject['id'] }}"{% if subject['id'] == chosen_subject %} selected{% endif %}>{{ subject['name'] }} · {{ subject['year'] }}</option>{% endfor %}
+      </select>
+    </label>
+    {% endif %}
+
+    {% if books %}
+    <label class="field field-wide composer-subject">
+      <span class="field-label">Откуда задание <small>учебник или рабочая тетрадь</small></span>
+      <select name="book_id">
+        <option value="">Не указано</option>
+        {% for book in books %}<option value="{{ book['id'] }}" data-subject="{{ book['subject_id'] }}"{% if book['id'] == chosen_book %} selected{% endif %}>{{ book['title'] }}{% if book['kind'] == 'workbook' %} · тетрадь{% elif book['kind'] == 'tests' %} · тесты{% endif %} · {{ book['school_year'] }}</option>{% endfor %}
+      </select>
+    </label>
+    <label class="field composer-subject">
+      <span class="field-label">Где <small>например, с. 14 № 5</small></span>
+      <input name="place" type="text" maxlength="60" value="{{ chosen_place or '' }}" placeholder="с. 14 № 5">
+    </label>
+    {% endif %}
+    {# Из перехода «читаю → спрашиваю». Отметку можно снять и без JavaScript. #}
+    {% if chosen_chapter %}
+    <label class="field-check" data-ask-chapter>
+      <input type="checkbox" name="chapter_id" value="{{ chosen_chapter }}" checked>
+      Из главы «{{ chosen_chapter_title }}»
+    </label>
+    {% endif %}
+  </form>
+
+  <p class="card-note">
+    Можно приложить сразу несколько файлов: фотографии, записи, PDF или текст.
+    Файлы читает домашний компьютер — сами снимки и записи в интернет не уходят.
+    {# Безусловное «оригиналы удаляются сразу» было неправдой при включённом
+       «сохранять оригиналы»: экран обещал одно, а настройка семьи делала
+       другое. Показывается то, что действительно настроено. #}
+    {% if keep_originals %}Снимки и документы сохраняются на {{ media_days }} дней, запись голоса удаляется всегда.
+    {% else %}Оригиналы удаляются сразу после распознавания — остаётся только текст.{% endif %}
+  </p>
+</section>
+
+{% if drafts %}
+{# Распознанное условие уже сохранено, но разбор ещё не начат. Без этого блока
+   закрытая после распознавания вкладка теряла работу модели: обычная история
+   показывает только разборы, а разбора у черновика нет — и ребёнок загружал
+   тот же снимок заново, снова ожидая полторы минуты. #}
+<section class="section-block" aria-labelledby="draft-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">Не начато</p>
+      <h2 id="draft-title">Прочитано, но не разобрано</h2>
+    </div>
+    <a class="button button-soft button-tiny" href="{{ base }}/child/{{ child['id'] }}/history">Вся история</a>
+  </div>
+  <ul class="session-list">
+    {% for row in drafts %}
+    <li>
+      <a class="session-link" href="{{ base }}/task/{{ row['id'] }}">
+        <span class="session-text">{{ row['text'][:120] }}</span>
+        <span class="session-meta"><span class="badge-soft">продолжить</span></span>
+      </a>
+      <form class="inline-form" method="post" action="{{ base }}/task/{{ row['id'] }}/drop">
+        <input type="hidden" name="instance_key" value="{{ row['instance_key'] }}">
+        <button class="button button-soft button-tiny" type="submit">Удалить черновик</button>
+      </form>
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+{% if sessions %}
+<section class="section-block" aria-labelledby="past-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">История</p>
+      <h2 id="past-title">Что уже разбирали</h2>
+    </div>
+    {# Список короткий намеренно, но обрывался он насовсем: старый
+       незаконченный разбор выпадал из навигации вместе с появлением новых. #}
+    <a class="button button-soft button-tiny" href="{{ base }}/child/{{ child['id'] }}/history">Показать все</a>
+  </div>
+  <ul class="session-list">
+    {% for row in sessions %}
+    <li>
+      <a class="session-link" href="{{ base }}/session/{{ row['id'] }}">
+        <span class="session-text">{{ row['task_text'][:120] }}</span>
+        <span class="session-meta">
+          {% if row['outcome'] == 'solved' %}<span class="badge-ok">решено</span>
+          {% elif row['outcome'] == 'gave_up' %}<span class="badge-soft">отложено</span>
+          {% else %}<span class="badge-soft">в работе</span>{% endif %}
+          <small>{{ plural(row['turns'], 'реплика', 'реплики', 'реплик') }}</small>
+        </span>
+      </a>
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+<a class="back-link" href="{{ base }}/child/{{ child['id'] }}"><span aria-hidden="true">←</span> К карточке</a>
+{% endblock %}

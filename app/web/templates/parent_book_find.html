@@ -1,0 +1,87 @@
+{% extends "base.html" %}
+{% block title %}Поиск файла · {{ book['title'] }}{% endblock %}
+{% block content %}
+<section class="section-block" aria-labelledby="find-title">
+  <div class="section-heading">
+    <div>
+      <p class="section-kicker">{% if new_book_for %}{{ new_book_word|capitalize }}{% else %}Поиск файла{% endif %}</p>
+      <h1 id="find-title">{{ book['title'] }}</h1>
+    </div>
+  </div>
+
+  {# Исходный учебник стоит рядом с кандидатами: соответствие упражнениям
+     подтверждает человек, и подтвердить его, не видя, к ЧЕМУ подбираем,
+     нельзя. Совпадение автора единственным признаком тоже не служит — у
+     тетради автор часто другой, а УМК тот же. #}
+  {% if new_book_for %}
+  <div class="card-note">
+    <p><strong>Подбираем к учебнику:</strong> {{ book['title'] }}</p>
+    <p class="muted">
+      {{ book['authors'] or 'авторы не указаны' }}{% if book['edition'] %} · {{ book['edition'] }}{% endif %}{% if book['year'] %} · {{ book['year'] }}{% endif %}
+    </p>
+    <p class="muted">
+      Проверить нечем: ISBN на страницах каталога нет, и класс с предметом
+      соответствия упражнениям не доказывают. Сверяйте УМК и редакцию глазами —
+      в заголовке тетради обычно написано, к какому учебнику она.
+    </p>
+  </div>
+  {% endif %}
+
+  {% if candidates %}
+  {# Сам сервис прикладывает книгу только при совпавшем ISBN: по названию
+     вёрстку не отличить, а в чужой вёрстке «упражнение 12» — другая задача.
+     Найденное показывается целиком — выбросить его значило бы выбросить уже
+     сделанную работу и заставить родителя искать то же самое руками. #}
+  {# Одна и та же страница служит двум действиям: приложить файл к уже
+     заведённой книге и завести тетрадь по выбранному кандидату. Адрес формы
+     выбирается один раз, чтобы обе формы ниже не расходились. #}
+  {% set action = (base ~ '/parent/subjects/' ~ new_book_for ~ '/companion') if new_book_for else (base ~ '/parent/books/' ~ book['id'] ~ '/attach-url') %}
+  <p class="muted">{{ why }} Откройте страницу, проверьте издание — и приложите
+     файл кнопкой{% if not new_book_for %} или прямой ссылкой на PDF{% endif %}.</p>
+  <ul class="books-list">
+    {% for candidate in candidates %}
+    <li>
+      <a href="{{ candidate.row.url }}" target="_blank" rel="noopener noreferrer">{{ candidate.row.title }}</a>
+      {% if candidate.files %}
+      {# Размер файла не подписывается: на странице каталога он заявлен
+         51.61 Mb при настоящих 8.4 МБ. #}
+      {% for file_url in candidate.files %}
+      <form class="inline-form" method="post" action="{{ action }}">
+        <input type="hidden" name="child_id" value="{{ child_id or '' }}">
+        <input type="hidden" name="url" value="{{ file_url }}">
+        <input type="hidden" name="page_url" value="{{ candidate.row.url }}">
+        {% if new_book_for %}<input type="hidden" name="title" value="{{ candidate.row.title }}"><input type="hidden" name="kind" value="{{ new_book_kind }}"><input type="hidden" name="companion_of" value="{{ book['id'] }}">{% endif %}
+        {# Подтверждение называет то, что родитель подтверждает: не «это она»
+           вообще, а «подходит к этому учебнику». Связь и источник сохраняются
+           вместе с книгой. #}
+        <button class="button" type="submit">{% if candidate.files|length > 1 %}Часть {{ loop.index }} — {% endif %}{% if new_book_for %}подходит к этому учебнику{% else %}это она — приложить{% endif %}</button>
+      </form>
+      {% endfor %}
+      {% elif candidate.failed %}
+      <span class="muted">страница не открылась — откройте её сами</span>
+      {% else %}
+      <span class="muted">файл за регистрацией</span>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+
+  {# Книга без страницы каталога заводится обычной формой в карточке ученика —
+     здесь ручная ссылка только для уже заведённой книги. #}
+  {% if not new_book_for %}
+  <form class="compact-form" method="post" action="{{ action }}">
+    <input type="hidden" name="child_id" value="{{ child_id or '' }}">
+    <label class="field field-wide">
+      <span class="field-label">Прямая ссылка на PDF</span>
+      <input name="url" type="url" placeholder="https://…/kniga.pdf" required>
+    </label>
+    <button class="button button-primary" type="submit">Скачать и приложить</button>
+  </form>
+  {% endif %}
+  {% else %}
+  <p class="muted">Каталог не нашёл эту книгу. Приложите файл сами — формой в карточке ученика.</p>
+  {% endif %}
+</section>
+
+<a class="back-link" href="{{ base }}/parent/child/{{ child_id }}"><span aria-hidden="true">←</span> К настройке ученика</a>
+{% endblock %}
