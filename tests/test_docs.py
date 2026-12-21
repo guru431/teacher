@@ -40,7 +40,7 @@ def test_install_guide_matches_the_shipped_apache_config():
     """Инструкция подключает именно тот файл, который лежит в репозитории."""
     guide = (ROOT / "deploy" / "install.md").read_text(encoding="utf-8")
 
-    assert "IncludeOptional /opt/teacher/deploy/apache-vhost.conf" in guide
+    assert "deploy/apache-vhost.conf" in guide
     assert APACHE_CONF.exists()
 
 
@@ -52,21 +52,14 @@ def test_login_has_its_own_body_limit_in_apache():
     assert conf.count("LimitRequestBody") >= 2
 
 
-def test_vhost_redirect_and_deploy_agree_on_the_address():
-    """Адрес один: имя vhost, цель редиректа с прежнего example.com/teacher/ и то,
-    что ждёт выкладка. Разойдись они — `sync.sh` ждал бы `/ready` не там, а
-    значок «Умники» на планшете уводил бы редиректом в чужой vhost.
-    """
+def test_vhost_redirect_and_tls_use_the_same_host():
     import re
 
     vhost = APACHE_CONF.read_text(encoding="utf-8")
-    redirect = (ROOT / "deploy" / "apache-location.conf").read_text(encoding="utf-8")
-    sync = (ROOT / "deploy" / "sync.sh").read_text(encoding="utf-8")
-
-    assert set(re.findall(r"^\s*ServerName (\S+)", vhost, re.M)) == {"teacher.example.com"}
-    assert re.search(r"^Redirect 301 /teacher https://teacher\.example\.com$", redirect, re.M)
-    assert 'URL="https://teacher.example.com"' in sync
-    # Приложение отвечает от корня: префикса в ProxyPass нет.
+    names = set(re.findall(r"^\s*ServerName (\S+)", vhost, re.M))
+    assert names == {"teacher.example.com"}
+    assert "Redirect 301 / https://teacher.example.com/" in vhost
+    assert "SSLCertificateFile    /etc/letsencrypt/live/teacher.example.com/fullchain.pem" in vhost
     assert re.search(
         r"^\s*ProxyPass\s+/ unix:/run/teacher/web\.sock\|http://teacher-backend/ ", vhost, re.M
     )

@@ -206,7 +206,7 @@ def test_dashboard_is_closed_to_the_child(client, child_login):
 def test_real_model_answers_without_giving_the_answer(client, child_login, conn_factory, monkeypatch):
     """Живой прогон через шлюз: подсказка приходит и не содержит ответа.
 
-    Маркер integration: ходит в шлюз на model-host, в быстрый набор не входит.
+    Маркер integration: ходит в шлюз на локальный сервер, в быстрый набор не входит.
     """
     monkeypatch.undo()
     key = gateway_key()

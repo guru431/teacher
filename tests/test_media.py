@@ -412,7 +412,7 @@ def test_child_cannot_reach_the_data_screen(client, child_login):
 
 @pytest.mark.integration
 def test_real_photo_recognition(client, child_login, conn_factory):
-    """Живая проверка: картинка с текстом задачи читается моделью на model-host."""
+    """Живая проверка распознавания текста задачи локальной моделью."""
     from pathlib import Path
 
     sample = Path(__file__).parent / "data" / "task.png"
@@ -471,12 +471,7 @@ def test_voice_request_carries_the_required_model_field(monkeypatch, tmp_path):
 
 
 def test_voice_goes_through_gateway_with_teacher_key(monkeypatch, tmp_path):
-    """Запись идёт сквозным маршрутом шлюза, а не в слот asr напрямую.
-
-    Служба на storage-host авторизации не требует, поэтому прямой адрес работал и
-    обходил пульт и учёт незаметно — нашёл его только аудит потребителей LLM
-    (2026-09-28). Распознаёт Whisper на model-host, запись дом не покидает.
-    """
+    """Запись отправляется на маршрут диктовки с ключом шлюза."""
     from app.vision import store
 
     sent = {}
@@ -502,8 +497,6 @@ def test_voice_goes_through_gateway_with_teacher_key(monkeypatch, tmp_path):
     recording.write_bytes(b"RIFF0000WAVE")
 
     assert store.transcribe(recording) == "ok"
-    # С 2026-10-13 — маршрут службы диктовки (GigaAM v3 на процессоре model-host): слот карты
-    # не нужен, и голос в одном пакете с фото не ждёт, пока gemma4 освободит карту.
     assert sent["request"].full_url == "http://teacher-gateway.invalid:4000/speech/lite/transcriptions"
     assert sent["request"].get_header("Authorization") == "Bearer gw-test"
 

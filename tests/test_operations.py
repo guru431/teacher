@@ -120,7 +120,7 @@ def test_readiness_probe_does_not_create_the_files_directory(client, settings_en
 
 
 def test_backup_age_is_read_from_the_name_not_the_file_time(tmp_path):
-    """mtime на CIFS ставит storage-host своими часами, метку в имени — debian.
+    """mtime на CIFS ставит файловый сервер своими часами, метку в имени — debian.
 
     Расхождение часов уводило `/ready` в 503 при свежей копии и показывало
     родителю «сделана −3 ч назад».

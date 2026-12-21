@@ -228,7 +228,7 @@ def test_real_pdf_passes():
 
 
 def test_service_does_not_fetch_its_own_network():
-    """Ссылка приходит формой: на хосте рядом живут forward proxy и локальные модели."""
+    """Ссылки на локальные сервисы отвергаются."""
     from app.books.search import is_public_url
 
     assert not is_public_url("http://127.0.0.1:11434/api/tags")
@@ -689,11 +689,7 @@ def test_child_cannot_search_for_files(client, child_login, conn_factory):
 
 
 def test_a_redirect_to_a_home_address_is_refused(monkeypatch, tmp_path):
-    """Публичный адрес, отвечающий 302 на 127.0.0.1, обходил всю проверку.
-
-    Это ровно тот SSRF, ради которого `is_public_url` и заведена: рядом с
-    сервисом живут forward proxy, пускающий всю LAN без пароля, и модели storage-host.
-    """
+    """Перенаправление на локальный адрес отвергается."""
     from app.books import search
 
     monkeypatch.setattr(search, "is_public_url", lambda url: "example.org" in url)
@@ -928,12 +924,6 @@ def test_an_unknown_companion_kind_is_refused(client, parent_login, conn_factory
 
 def test_a_name_that_changes_its_address_after_the_check_is_refused(monkeypatch, tmp_path):
     """Имя проверено, а соединение шло по адресу, разрешённому ЗАНОВО.
-
-    `is_public_url` разрешала имя и смотрела на полученные адреса, но
-    `opener.open` разрешал его второй раз: владелец публичного имени мог отдать
-    на второй запрос `127.0.0.1` или `частный адрес`, и запрос сервера уходил
-    внутрь дома — к forward proxy, пускающему всю LAN без пароля, или к моделям storage-host.
-    Проверка редиректов это не закрывала: у исходного соединения редиректа нет.
 
     Адрес файла при этом даже не надо подставлять руками: ссылки на файлы
     сервис берёт из html страницы каталога, а хост в них не ограничен ничем.

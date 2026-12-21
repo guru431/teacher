@@ -1,0 +1,18 @@
+[Unit]
+Description=Teacher database backup and media cleanup
+After=remote-fs.target
+
+[Service]
+Type=oneshot
+User=teacher
+Group=www-data
+UMask=0007
+WorkingDirectory=/opt/teacher
+EnvironmentFile=/etc/teacher/teacher.env
+# Verify the SQLite backup before purging expired media.
+ExecStart=/opt/teacher/.venv/bin/python -m app.backup --keep-days 14
+# Уборка снимков по сроку хранения — после копии: сначала сохраняем, потом стираем.
+ExecStart=/opt/teacher/.venv/bin/python -m app.media --purge
+# Недоступная шара умеет висеть бесконечно: лучше отказ в журнале, чем
+# висящая ночная задача, про которую все думают, что копии делаются.
+TimeoutStartSec=600

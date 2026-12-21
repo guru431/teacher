@@ -189,11 +189,7 @@ def create_app() -> FastAPI:
     # это целиком на совести браузера; Sec-Fetch-Site и Origin шлют те же
     # браузеры и стоят десяток строк — второй замок на той же двери.
     #
-    # Соседи по example.com (/other-app/, /other-crm/, another-app.example.com) с переезда на
-    # свой поддомен (2026-10-21) — тот же сайт, но другой origin: их запрос
-    # приходит с `Sec-Fetch-Site: same-site` и отвергается здесь же. Пока
-    # сервис жил префиксом /teacher/ в их vhost, origin был общий, и такая
-    # страница читала любую нашу — граница проходила только по vhost.
+    # Запросы с другого поддомена того же сайта также отвергаются.
     @app.middleware("http")
     async def reject_cross_origin_writes(request: Request, call_next) -> Response:
         if request.method not in SAFE_METHODS and _comes_from_elsewhere(request):
@@ -225,9 +221,7 @@ def create_app() -> FastAPI:
         # запрещает: внедрённый в разметку код остаётся неисполнимым.
         # frame-ancestors — второй замок на той же двери, что и SameSite=Lax:
         # cookie в чужой iframe не уходит, но и кадра теперь не будет.
-        # Исключение — файл книги: экран книги показывает его во встроенном
-        # окне, поэтому ему `'self'`. Шире не ослаблять, и `'self'` безопасен
-        # лишь на своём поддомене: в vhost example.com им были и соседи /other-app/.
+        # Книга встраивается только на страницах этого origin.
         #
         # `media-src` с `blob:` — ровно для того, чтобы ребёнок мог послушать
         # свою запись до отправки: проигрыватель получает `URL.createObjectURL`

@@ -56,7 +56,7 @@ A separate solver supplies a reference answer when available. Teacher keeps it o
 - Review topics that need attention, blocked hints and estimated model costs across the family. Export a child's text records as JSON, remove a conversation with its attachments or set how long to keep original photos.
 - Set text size, contrast, motion, theme and layout density per child. Add the app to a phone or tablet home screen.
 
-In the documented deployment, **homework photos and voice recordings** are processed on the home network. The resulting text can enter a cloud-hosted conversation. Scans of published textbooks use a separate vision service that can also run in the cloud. See [data handling](docs/data-lifecycle.md).
+Configure the gateway to process **homework photos and voice recordings** on your own network. The resulting text can enter a cloud-hosted conversation. Scans of published textbooks use a separate vision service that can also run in the cloud. See [data handling](docs/data-lifecycle.md).
 
 ## Screenshots
 
@@ -79,8 +79,6 @@ Open an image at full size or follow the [illustrated walkthrough](docs/screensh
 </p>
 
 ## Getting started
-
-Already have a family account? [Sign in to the existing installation](https://teacher.example.com/login).
 
 For a local installation, use **Python 3.13+** with SQLite FTS5. Accounts, schedules, homework lists and textbook search work without a model gateway. Start in the repository root and choose one shell.
 
@@ -155,8 +153,5 @@ The technical guides are in Russian.
 | --- | --- |
 | [Русское описание](README.ru.md) | Full project overview in Russian |
 | [Screenshot walkthrough](docs/screenshots/README.md) | The student and parent workflows in both languages |
-| [Feature status](TZ.md) | Implemented features, limitations and planned work |
-| [Architecture](docs/architecture.md) | Design decisions and trade-offs |
 | [Data lifecycle](docs/data-lifecycle.md) | Photo, audio and text processing, retention and deletion |
 | [Server installation](deploy/install.md) | Debian, Apache, systemd, secrets and backups |
-| [Development notes](CLAUDE.md) | Repository layout, conventions and test commands |

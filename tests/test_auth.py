@@ -286,6 +286,7 @@ def test_changing_someone_elses_password_ends_their_session(client, parent_login
     parent_login()
     client.post("/parent/accounts/password", data={"account_id": "2", "password": "новый пароль"})
 
+    client.cookies.clear()
     client.cookies.set("teacher_session", child)
     assert client.get("/child/1").status_code == 403
 
@@ -303,6 +304,7 @@ def test_ending_all_sessions_revokes_a_copied_cookie(client, parent_login, child
     parent_login()
     client.post("/parent/accounts/end-sessions", data={"account_id": "2"})
 
+    client.cookies.clear()
     client.cookies.set("teacher_session", stolen)
     assert client.get("/child/1").status_code == 403
 
@@ -383,12 +385,7 @@ def test_null_origin_without_fetch_metadata_is_still_refused(client, parent_logi
 
 
 def test_session_cookie_flags_in_production_mode(tmp_path, monkeypatch):
-    """Secure и Path=/ проверяются при продовых настройках.
-
-    С 2026-10-21 сервис живёт на своём поддомене teacher.example.com от корня:
-    префикса нет, и cookie относится ко всему хосту. Прежде, под префиксом
-    /teacher/ общего vhost, путь был /teacher/.
-    """
+    """У установки от корня домена cookie с флагом Secure и путём /."""
     from fastapi.testclient import TestClient
 
     monkeypatch.setenv("TEACHER_DB_PATH", str(tmp_path / "teacher.db"))

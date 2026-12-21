@@ -1,0 +1,11 @@
+[Unit]
+Description=teacher: ежедневная резервная копия базы
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+# Компьютер мог быть выключен в 03:30 — тогда копия делается при ближайшем старте.
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

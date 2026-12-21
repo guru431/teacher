@@ -1,17 +1,13 @@
 .venv/
 __pycache__/
-*.pyc
-.pytest_cache/
-# Артефакт `pip install -e .`
+*.py[cod]
 *.egg-info/
-
-# Секреты: ключи живут в vault operations, сюда копируются значениями
+.pytest_cache/
+.tmp/
 .env
-.claude/.env
-.claude/settings.local.json
-
-# Данные приложения — база на локальном диске, файлы на storage-host
+.env.*
+!.env.example
 data/
-
-# Фотографии учебников с наклейками «фамилия, класс» — в репозиторий не кладём
-screen/
+*.sqlite*
+*.db
+*.db-*
