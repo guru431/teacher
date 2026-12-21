@@ -155,3 +155,7 @@ The technical guides are in Russian.
 | [Screenshot walkthrough](docs/screenshots/README.md) | The student and parent workflows in both languages |
 | [Data lifecycle](docs/data-lifecycle.md) | Photo, audio and text processing, retention and deletion |
 | [Server installation](deploy/install.md) | Debian, Apache, systemd, secrets and backups |
+
+## Contributors
+
+[Codex](https://github.com/codex) and [Claude](https://github.com/claude) assist with this project.
