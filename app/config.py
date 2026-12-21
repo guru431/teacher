@@ -9,6 +9,7 @@ class Settings:
     db_path: Path
     files_root: Path
     backup_dir: Path
+    backup_max_copies: int | None
     session_secret: str
     socket_path: str
     base_path: str
@@ -26,6 +27,10 @@ def get_settings() -> Settings:
 
     files_root = Path(os.environ["TEACHER_FILES_ROOT"])
 
+    max_copies = os.environ.get("TEACHER_BACKUP_MAX_COPIES")
+    backup_max_copies = int(max_copies) if max_copies is not None else None
+    if backup_max_copies is not None and backup_max_copies < 1:
+        raise ValueError("TEACHER_BACKUP_MAX_COPIES must be positive")
     return Settings(
         db_path=Path(os.environ["TEACHER_DB_PATH"]),
         files_root=files_root,
@@ -33,6 +38,7 @@ def get_settings() -> Settings:
         # оригинал, не переживает потерю диска ВМ, а это единственная копия
         # семейных данных.
         backup_dir=Path(os.environ.get("TEACHER_BACKUP_DIR", str(files_root / "backups"))),
+        backup_max_copies=backup_max_copies,
         session_secret=secret,
         socket_path=os.environ.get("TEACHER_SOCKET", "/run/teacher/web.sock"),
         # Префикс, под которым Apache публикует приложение. На своём поддомене

@@ -23,7 +23,11 @@ def connect(db_path: Path) -> sqlite3.Connection:
 
 
 def migrate(
-    conn: sqlite3.Connection, migrations_dir: Path, *, backup_dir: Path | None = None
+    conn: sqlite3.Connection,
+    migrations_dir: Path,
+    *,
+    backup_dir: Path | None = None,
+    backup_max_copies: int | None = None,
 ) -> list[str]:
     """Применить неприменённые миграции. Каждая — целиком или никак.
 
@@ -34,7 +38,7 @@ def migrate(
     «применилось» перестают расходиться.
 
     `backup_dir` — куда положить копию базы перед первой же применяемой
-    миграцией. Локальную копию делают, если база уже прошла хотя бы одну миграцию.
+    миграцией. Копию делают, если база уже прошла хотя бы одну миграцию.
     """
     # Миграции, приводящие данные к виду, который задаёт код, зовут ту же
     # функцию, что и код. Своими силами SQLite этого не может: `lower()` знает
@@ -61,6 +65,7 @@ def migrate(
             Path(conn.execute("PRAGMA database_list").fetchone()["file"]),
             backup_dir,
             now(),
+            max_copies=backup_max_copies,
             label=f"before-{pending[0].stem}",
         )
 

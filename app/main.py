@@ -1,5 +1,6 @@
 import re
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -112,11 +113,13 @@ def create_app() -> FastAPI:
     # миграцией и второй падает. В тестах корректно: фикстура client создаёт
     # приложение уже после подмены переменных окружения.
     settings = get_settings()
-    startup_conn = connect(settings.db_path)
-    # Копия перед миграцией — локальная и рядом с базой: шара может быть
-    # недоступна ровно в тот момент, когда сервис поднимается.
-    migrate(startup_conn, MIGRATIONS, backup_dir=settings.db_path.parent / "backups")
-    startup_conn.close()
+    with closing(connect(settings.db_path)) as startup_conn:
+        migrate(
+            startup_conn,
+            MIGRATIONS,
+            backup_dir=settings.backup_dir,
+            backup_max_copies=settings.backup_max_copies,
+        )
 
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
     app.include_router(auth.router)

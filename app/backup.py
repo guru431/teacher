@@ -87,14 +87,10 @@ def stamp_of(path: Path) -> datetime | None:
     return moment.replace(tzinfo=UTC)
 
 
-def _prune(dest_dir: Path, keep_days: int, now: datetime) -> list[Path]:
-    """Удалить копии старше keep_days суток.
-
-    Считается возраст, а не число файлов. Копия делается и ежедневно, и перед
-    каждой выкладкой, в один и тот же каталог с одним префиксом: при счёте по
-    количеству день с пятью выкладками вытеснял пять дней истории, и «14 копий»
-    означало не две недели, а пару дней. Ошибка в данных, замеченная через
-    неделю, оставалась без единой копии старше себя.
+def _prune(
+    dest_dir: Path, keep_days: int, now: datetime, *, max_copies: int | None = None
+) -> list[Path]:
+    """Удалить копии за пределами срока хранения или лимита количества.
 
     Самая свежая копия не удаляется никогда: даже протухшая копия лучше, чем
     пустой каталог, а её возраст видно и на экране «Система», и в /ready.
@@ -106,19 +102,26 @@ def _prune(dest_dir: Path, keep_days: int, now: datetime) -> list[Path]:
     """
     if keep_days < 0:
         raise ValueError("keep_days must be non-negative")
-    if keep_days == 0:
+    if keep_days == 0 and max_copies is None:
         return []
     copies = sorted(
-        (made, path) for path in dest_dir.glob(f"{PREFIX}*{SUFFIX}")
-        if (made := stamp_of(path)) is not None and path.is_file()
+        (
+            (made, path) for path in dest_dir.glob(f"{PREFIX}*{SUFFIX}")
+            if (made := stamp_of(path)) is not None and path.is_file()
+        ),
+        reverse=True,
     )
     edge = now - timedelta(days=keep_days)
     removed = []
-    for made, path in copies[:-1]:
-        if made >= edge:
+    for rank, (made, path) in enumerate(copies[1:], start=2):
+        expired = keep_days > 0 and made < edge
+        over_limit = max_copies is not None and rank > max_copies
+        if not (expired or over_limit):
             continue
         try:
             path.unlink()
+        except FileNotFoundError:
+            continue
         except OSError as error:
             log.warning("старая копия %s не удалилась (%s)", path.name, type(error).__name__)
             continue
@@ -132,6 +135,7 @@ def backup_database(
     stamp: datetime,
     *,
     keep_days: int = DEFAULT_KEEP_DAYS,
+    max_copies: int | None = None,
     label: str | None = None,
 ) -> Path:
     """Сделать проверенную копию и вернуть путь к ней.
@@ -140,10 +144,12 @@ def backup_database(
     равно начинается с метки времени, и уборка по сроку видит эту копию так же,
     как ежедневную. Прежде страховочные копии назывались `before-<миграция>.db`
     и не попадали ни под один глоб: они хранили удалённые имена и реплики
-    бессрочно, хотя экран обещает родителю две недели.
+    бессрочно.
     """
     if keep_days < 0:
         raise ValueError("keep_days must be non-negative")
+    if max_copies is not None and max_copies < 1:
+        raise ValueError("max_copies must be positive")
     dest_dir.mkdir(parents=True, exist_ok=True)
     tail = f"-{label}" if label else ""
     target = dest_dir / f"{PREFIX}{stamp.strftime(STAMP_FORMAT)}{tail}{SUFFIX}"
@@ -176,7 +182,7 @@ def backup_database(
         # следующая копия его уже не перезапишет, а уборка по сроку не видит.
         # После удачного переноса файла нет — тогда это ничего не делает.
         partial.unlink(missing_ok=True)
-    _prune(dest_dir, keep_days, stamp)
+    _prune(dest_dir, keep_days, stamp, max_copies=max_copies)
     return target
 
 
@@ -208,13 +214,11 @@ def _main() -> None:
     settings = get_settings()
     stamp = now()
     dest = args.dest or settings.backup_dir
-    path = backup_database(settings.db_path, dest, stamp, keep_days=args.keep_days)
-    # Страховочные копии перед миграциями лежат НЕ здесь, а на локальном диске
-    # рядом с базой (`migrate(..., backup_dir=...)` в `create_app`). Уборка
-    # ходила только по каталогу назначения, и одинаковый префикс два каталога
-    # не объединяет: при отсутствии новых миграций локальные копии лежали
-    # месяцами, вопреки обещанным родителю двум неделям, и их возраст не был
-    # виден даже на экране «Система».
+    path = backup_database(
+        settings.db_path, dest, stamp,
+        keep_days=args.keep_days, max_copies=settings.backup_max_copies,
+    )
+    # Ранее созданные копии перед миграциями могут остаться рядом с базой.
     local = settings.db_path.parent / "backups"
     if local.exists() and local.resolve() != dest.resolve():
         for stale in _prune(local, args.keep_days, stamp):

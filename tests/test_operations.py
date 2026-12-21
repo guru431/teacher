@@ -423,6 +423,28 @@ def test_a_failed_cleanup_does_not_fail_a_finished_backup(tmp_path, monkeypatch)
     assert old.exists(), "не удалившуюся копию уберёт следующая уборка"
 
 
+def test_failed_backup_transfer_preserves_both_existing_copies(
+    tmp_path, migrated_template, monkeypatch
+):
+    source = tmp_path / "teacher.db"
+    copyfile(migrated_template, source)
+    dest = tmp_path / "backups"
+    retained = {
+        backup_database(source, dest, STAMP - timedelta(days=1)),
+        backup_database(source, dest, STAMP),
+    }
+
+    def interrupted_transfer(staged, partial):
+        partial.write_bytes(b"partial")
+        raise OSError("transfer interrupted")
+
+    monkeypatch.setattr("app.backup.shutil.copyfile", interrupted_transfer)
+    with pytest.raises(OSError, match="transfer interrupted"):
+        backup_database(source, dest, STAMP + timedelta(days=1), max_copies=2)
+
+    assert set(dest.iterdir()) == retained
+
+
 def test_a_day_of_deploys_does_not_eat_the_history(tmp_path, migrated_template):
     """Копия перед выкладкой пишется в тот же каталог с тем же префиксом.
 
@@ -539,6 +561,40 @@ def test_migration_makes_a_copy_before_touching_a_filled_database(tmp_path):
     assert stamp_of(made[0]) is not None, "уборка по сроку видит эту копию"
 
 
+def test_backup_cli_and_startup_migration_share_the_configured_limit(
+    shared_app, settings_env, monkeypatch
+):
+    from app import clock, main
+    from app.backup import _main
+
+    source = settings_env / "teacher.db"
+    dest = settings_env / "share"
+    monkeypatch.setenv("TEACHER_BACKUP_DIR", str(dest))
+    monkeypatch.setenv("TEACHER_BACKUP_MAX_COPIES", "2")
+    monkeypatch.setattr(clock, "now", lambda: STAMP)
+    monkeypatch.setattr("sys.argv", ["app.backup", "--keep-days", "0"])
+    oldest = backup_database(source, dest, STAMP - timedelta(days=2))
+    previous = backup_database(source, dest, STAMP - timedelta(days=1))
+    _main()
+    regular = dest / "teacher-20260820-030000.db"
+    assert set(dest.iterdir()) == {previous, regular}
+    assert not oldest.exists()
+
+    local_migrations = settings_env / "migrations"
+    local_migrations.mkdir()
+    (local_migrations / "999_test.sql").write_text(
+        "CREATE TABLE migration_probe (id INTEGER);", encoding="utf-8"
+    )
+    monkeypatch.setattr(main, "MIGRATIONS", local_migrations)
+    monkeypatch.setattr(clock, "now", lambda: STAMP + timedelta(seconds=1))
+    main.create_app()
+
+    before = dest / "teacher-20260820-030001-before-999_test.db"
+    assert set(dest.iterdir()) == {regular, before}
+    assert verify_backup(before) == len(list(MIGRATIONS.glob("*.sql")))
+    assert not (settings_env / "backups").exists()
+
+
 def test_migration_normalises_logins_written_before_it(tmp_path):
     """Старые строки приводит к одному виду миграция, а не `lower()`.
 
@@ -608,7 +664,9 @@ def test_migration_backups_are_pruned_by_the_same_rule(tmp_path, monkeypatch, ca
     monkeypatch.setattr(app.clock, "now", lambda: STAMP)
     monkeypatch.setattr(
         app.config, "get_settings",
-        lambda: type("S", (), {"db_path": source, "backup_dir": share})(),
+        lambda: type("S", (), {
+            "db_path": source, "backup_dir": share, "backup_max_copies": None,
+        })(),
     )
     monkeypatch.setattr("sys.argv", ["app.backup", "--keep-days", "7"])
     _main()
