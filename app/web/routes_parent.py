@@ -1136,13 +1136,18 @@ def find_book_file(
         "SELECT c.grade FROM child c JOIN subject s ON s.child_id = c.id WHERE s.id = ?",
         (book["subject_id"],),
     ).fetchone()
-    candidates = find(
-        book["title"],
-        book["authors"],
-        grade["grade"] if grade else None,
-        book["kind"],
-        book["isbn"],
-    )
+    try:
+        candidates = find(
+            book["title"],
+            book["authors"],
+            grade["grade"] if grade else None,
+            book["kind"],
+            book["isbn"],
+        )
+    except Exception:
+        note(conn, "catalogue", ok=False, moment=now())
+        raise
+    note(conn, "catalogue", ok=True, moment=now())
 
     # Каждый осмотр — отдельный запрос к каталогу по 15 секунд; трёх довольно,
     # чтобы найти файл, и мало, чтобы родитель успел закрыть вкладку.
@@ -1285,8 +1290,7 @@ def find_companion_for(
         (book["subject_id"],),
     ).fetchone()
     # Исход обращения к каталогу — то, из чего экран «Система» узнаёт, работает
-    # ли поиск книг. Обходов по расписанию сервис не делает, и другого повода
-    # спросить каталог у него нет.
+    # ли поиск книг. Сервис обновляет статус при поиске учебника или спутника.
     try:
         candidates = find_companion(
             about["subject"] if about else book["title"],

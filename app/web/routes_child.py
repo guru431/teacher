@@ -39,6 +39,17 @@ templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 router = APIRouter()
 
 
+def _printed_page(pdf_page: int | None, page_offset: int) -> int | None:
+    """Номер на странице книги по её листу в PDF."""
+    if not pdf_page:
+        return None
+    printed = pdf_page - page_offset
+    return printed if printed > 0 else None
+
+
+templates.env.filters["printed_page"] = _printed_page
+
+
 @router.get("/")
 def home_screen(
     request: Request,

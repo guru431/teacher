@@ -111,7 +111,7 @@ def with_deadline(
 def _database_problem(db_path: Path, migrations_dir: Path) -> str | None:
     try:
         conn = connect(db_path)
-    except sqlite3.Error:
+    except (OSError, sqlite3.Error):
         return "database"
     try:
         conn.execute("SELECT 1").fetchone()

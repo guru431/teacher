@@ -47,11 +47,11 @@
       {% if chapters %}
       <ul class="chapter-list">
         {% for chapter in chapters %}
-        {% set printed = (chapter['page_from'] - (book['page_offset'] or 0)) if chapter['page_from'] else None %}
+        {% set printed = chapter['page_from']|printed_page(book['page_offset']) %}
         <li class="{% if chapter['is_current'] %}is-current{% endif %}">
           {% if chapter['number'] %}<span class="chapter-no">{{ chapter['number'] }}</span>{% endif %}
           <a href="{{ base }}/child/{{ child['id'] }}/chapter/{{ chapter['id'] }}">{{ chapter['title'] }}</a>
-          {% if printed and printed > 0 %}<small>с. {{ printed }}</small>{% endif %}
+          {% if printed %}<small>с. {{ printed }}</small>{% endif %}
         </li>
         {% endfor %}
       </ul>

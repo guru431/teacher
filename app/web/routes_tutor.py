@@ -475,8 +475,6 @@ def _begin(
         except Exception:
             release_new_session(conn, session_id)
             raise
-    else:
-        solve(conn, task_id, moment)
     return _back_to_session(session_id)
 
 

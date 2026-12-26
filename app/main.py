@@ -58,10 +58,28 @@ def _comes_from_elsewhere(request: Request) -> bool:
         return site not in ("same-origin", "none")
 
     origin = request.headers.get("origin")
-    host = request.headers.get("host")
-    if origin is None or host is None:
+    if origin is None:
         return False
-    return urlsplit(origin).netloc.casefold() != host.casefold()
+    try:
+        source = urlsplit(origin)
+        # ASGI уже учитывает схему, переданную доверенным прокси.
+        target = request.url
+        if (
+            source.scheme != target.scheme
+            or source.hostname is None
+            or source.hostname != target.hostname
+            or source.username is not None
+            or source.path
+            or source.query
+            or source.fragment
+        ):
+            return True
+        default_port = {"http": 80, "https": 443}.get(target.scheme)
+        source_port = source.port if source.port is not None else default_port
+        target_port = target.port if target.port is not None else default_port
+        return source_port != target_port
+    except ValueError:
+        return True
 
 
 def _error_page(

@@ -349,6 +349,22 @@ def test_form_from_our_own_page_still_works(client, parent_login):
     assert added.status_code == 303
 
 
+@pytest.mark.parametrize(("origin", "status"), [
+    ("https://testserver", 303),
+    ("http://testserver", 403),
+    ("https://testserver:444", 403),
+])
+def test_origin_fallback_checks_the_scheme_and_port(client, accounts, origin, status):
+    entered = client.post(
+        "https://testserver:443/login",
+        data={"login": "mama", "password": "секрет-родителя"},
+        headers={"origin": origin},
+        follow_redirects=False,
+    )
+
+    assert entered.status_code == status
+
+
 def test_firefox_sends_null_origin_and_must_still_be_let_in(client, accounts):
     """Firefox при `Referrer-Policy: no-referrer` шлёт `Origin: null` со СВОЕЙ страницы.
 

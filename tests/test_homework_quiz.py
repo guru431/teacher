@@ -81,6 +81,12 @@ def test_legacy_uncheckable_quiz_item_can_be_skipped_without_affecting_score(
     assert f"/quiz/item/{item}/discuss" in before
     completed = client.post(f"/quiz/item/{item}/skip", data={"quiz_id": quiz_id})
     assert completed.status_code == 200 and "Верно 1 из 1" in completed.text
+    late = client.post(
+        f"/quiz/item/{item}", data={"quiz_id": quiz_id, "given": "8"},
+        follow_redirects=False,
+    )
+    assert late.status_code == 400
+    assert conn.execute("SELECT correct FROM quiz_item WHERE id = ?", (item,)).fetchone()[0] is None
     assert conn.execute("SELECT COUNT(*) FROM mastery").fetchone()[0] == 0
 
 

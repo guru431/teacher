@@ -435,7 +435,9 @@
     startButton.hidden = true;
     say("Спрашиваю разрешение на микрофон…");
 
+    var microphone = null;
     navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+      microphone = stream;
       chunks = [];
       recorder = new MediaRecorder(stream);
       startedAt = Date.now();
@@ -494,8 +496,9 @@
         say("Идёт запись " + clock(passed) + " из " + clock(MAX_SECONDS));
       }, 1000);
     }).catch(function () {
-      // Отказ в доступе к микрофону — не поломка: возвращаем выбор файла.
-      state = "idle";
+      // Рекордер может не запуститься и после выдачи доступа к микрофону.
+      if (microphone) microphone.getTracks().forEach(function (track) { track.stop(); });
+      finish();
       say("Микрофон недоступен — можно выбрать файл записи");
       if (fallback) fallback.hidden = false;
       startButton.hidden = true;

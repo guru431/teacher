@@ -194,6 +194,22 @@ def test_ready_notices_a_broken_database(client, settings_env, fresh_backup):
     assert "database" in problems
 
 
+def test_ready_degrades_if_the_database_directory_cannot_be_created(
+    client, fresh_backup, monkeypatch,
+):
+    from dataclasses import replace
+
+    blocked = fresh_backup.db_path.parent / "file-instead-of-directory"
+    blocked.touch()
+    settings = replace(fresh_backup, db_path=blocked / "teacher.db")
+    monkeypatch.setattr("app.main.get_settings", lambda: settings)
+
+    response = client.get("/ready")
+
+    assert response.status_code == 503
+    assert response.json() == {"status": "degraded", "problems": ["database"]}
+
+
 def test_ready_notices_missing_migrations(client, settings_env, tmp_path, fresh_backup):
     fresh = tmp_path / "fresh.db"
     conn = connect(fresh)

@@ -6,8 +6,7 @@
    человеку и помощнику называется напечатанный номер. Смещение бывает таким,
    что у первых листов напечатанного номера нет вовсе — тогда его и не
    показываем, а не пишем «с. -1». #}
-{% set printed = (chapter['page_from'] - (chapter['page_offset'] or 0)) if chapter['page_from'] else None %}
-{% if printed is not none and printed < 1 %}{% set printed = None %}{% endif %}
+{% set printed = chapter['page_from']|printed_page(chapter['page_offset']) %}
 <section class="section-block" aria-labelledby="chapter-title">
   <div class="section-heading">
     <div>

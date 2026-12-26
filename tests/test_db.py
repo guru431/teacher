@@ -33,6 +33,28 @@ def test_migrate_creates_child_table(tmp_path):
     assert {"account", "child", "teacher", "subject", "textbook", "chapter"} <= names
 
 
+def test_migration_normalises_ascii_logins_left_by_004(tmp_path):
+    from contextlib import closing
+    from shutil import copyfile
+
+    older = tmp_path / "before"
+    older.mkdir()
+    for path in MIGRATIONS.glob("*.sql"):
+        if path.name < "036":
+            copyfile(path, older / path.name)
+
+    with closing(connect(tmp_path / "old.db")) as conn:
+        migrate(conn, older)
+        with conn:
+            conn.execute(
+                "INSERT INTO account (login, password_hash, role, created_at)"
+                " VALUES ('Masha', 'test-hash', 'parent', ?)",
+                (NOW.isoformat(),),
+            )
+        migrate(conn, MIGRATIONS)
+        assert conn.execute("SELECT id, login FROM account").fetchone()[:] == (1, "masha")
+
+
 def test_deleted_rows_do_not_stay_in_the_file(tmp_path):
     """docs/data-lifecycle.md обещает родителю, что удаление удаляет.
 

@@ -423,6 +423,7 @@ def test_a_page_with_two_parts_offers_both(client, parent_login, conn_factory, m
 
 
 def test_search_finding_nothing_says_so(client, parent_login, conn_factory, monkeypatch):
+    from app.features import states
     from app.profile.store import add_subject
     from app.textbooks.store import add_textbook
 
@@ -436,6 +437,18 @@ def test_search_finding_nothing_says_so(client, parent_login, conn_factory, monk
 
     assert page.status_code == 200
     assert "не нашёл" in page.text.lower()
+
+    def failed(*args):
+        raise Invalid("Каталог не отвечает.")
+
+    def catalogue_state():
+        with conn_factory() as conn:
+            return next(row["state"] for row in states(conn) if row["key"] == "catalogue")
+
+    assert catalogue_state() == "ok"
+    monkeypatch.setattr("app.web.routes_parent.find", failed)
+    assert client.post(f"/parent/books/{book}/find").status_code == 400
+    assert catalogue_state() == "failed"
 
 
 def test_a_workbook_query_is_built_from_the_subject():
@@ -796,6 +809,55 @@ def test_a_page_address_inside_the_house_is_refused(monkeypatch, tmp_path):
             tmp_path / "book.pdf",
             page_url="http://127.0.0.1:18080/book.html",
         )
+
+
+@pytest.mark.parametrize("download", [False, True])
+def test_an_interrupted_catalogue_response_is_reported_as_invalid(
+    monkeypatch, tmp_path, download,
+):
+    from contextlib import nullcontext
+    from http.client import IncompleteRead
+    from types import SimpleNamespace
+
+    from app.books import search
+
+    def read(size=None):
+        if size == 8:
+            return b"%PDF-1.7"
+        raise IncompleteRead(b"partial body")
+
+    response = SimpleNamespace(read=read, headers={"Content-Type": "application/pdf"})
+    opener = SimpleNamespace(open=lambda *args, **kwargs: nullcontext(response))
+    monkeypatch.setattr(search, "_opener", lambda: opener)
+    monkeypatch.setattr(search, "is_public_url", lambda url: True)
+
+    with pytest.raises(Invalid, match="не скачался" if download else "не отвечает"):
+        if download:
+            search.fetch_pdf_to("https://example.org/book.pdf", tmp_path / "book.pdf")
+        else:
+            search.search("Математика")
+
+
+def test_a_truncated_pdf_with_content_length_is_rejected(monkeypatch, tmp_path):
+    from http.client import HTTPResponse
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    from app.books import search
+
+    payload = b"%PDF-1.7" + b"0" * search.MIN_PDF_BYTES
+    headers = (
+        "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\n"
+        f"Content-Length: {len(payload) + 10}\r\n\r\n"
+    )
+    socket = SimpleNamespace(makefile=lambda *args: BytesIO(headers.encode() + payload))
+    response = HTTPResponse(socket)
+    response.begin()
+    monkeypatch.setattr(search, "_opener", lambda: SimpleNamespace(open=lambda *a, **k: response))
+    monkeypatch.setattr(search, "is_public_url", lambda url: True)
+
+    with pytest.raises(Invalid, match="скачался не полностью"):
+        search.fetch_pdf_to("https://example.org/book.pdf", tmp_path / "book.pdf")
 
 
 def test_a_file_is_streamed_to_disk_and_cut_at_the_limit(monkeypatch, tmp_path):

@@ -57,7 +57,9 @@ def test_late_hint_cannot_rewind_a_closed_session(lesson, conn_factory, monkeypa
     assert "Старая подсказка" not in [row["content"] for row in history(lesson["conn"], lesson["session"])]
 
 
-def test_missing_reference_recovers_in_the_existing_session(lesson, monkeypatch, conn_factory):
+def test_missing_reference_recovers_on_request_in_the_existing_session(
+    lesson, client, child_login, monkeypatch, conn_factory,
+):
     from app.web.routes_tutor import _begin
     conn = lesson["conn"]
     conn.execute("UPDATE task SET answer = NULL WHERE id = ?", (lesson["task"],))
@@ -76,6 +78,10 @@ def test_missing_reference_recovers_in_the_existing_session(lesson, monkeypatch,
     _begin(conn, 1, lesson["task"], NOW)
     assert len(history(conn, lesson["session"])) == 1
     _begin(conn, 1, lesson["task"], NOW)
+    assert calls.count("solver") == 1
+    child_login()
+    retried = client.post(f"/session/{lesson['session']}/reference", follow_redirects=False)
+    assert retried.status_code == 303
     assert check_answer(conn, lesson["session"], 1, "15", NOW) is True
     assert calls.count("solver") == 2
     assert conn.execute("SELECT COUNT(*) FROM session WHERE task_id = ?", (lesson["task"],)).fetchone()[0] == 1

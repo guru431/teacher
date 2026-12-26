@@ -930,9 +930,11 @@ def test_the_chapter_screen_offers_the_printed_page(
 
     child_login()
     page = client.get(f"/child/1/chapter/{book_with_two_chapters['second']}").text
+    book = client.get(f"/child/1/book/{book_with_two_chapters['book']}").text
 
     assert "place=с.+14" in page
     assert f"chapter_id={book_with_two_chapters['second']}" in page
+    assert "<small>с. 14</small>" in book
 
 
 def test_discussing_a_quiz_mistake_keeps_the_known_answer(

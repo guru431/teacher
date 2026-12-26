@@ -119,11 +119,15 @@ def about(text: str, query: str, *, limit: int) -> str:
     if not picked:
         return text[:limit]
 
+    return _join_pieces(pieces, sorted(picked))
+
+
+def _join_pieces(pieces: list[str], positions: list[int]) -> str:
     # Соседние абзацы идут подряд и без разрыва: правило часто разорвано на
     # объяснение и пример, и второй без первого не читается.
     chosen: list[str] = []
     previous: int | None = None
-    for position in sorted(picked):
+    for position in positions:
         if previous is not None and position != previous + 1:
             chosen.append("…")
         chosen.append(pieces[position])
@@ -141,24 +145,27 @@ def spread(text: str, *, limit: int) -> str:
     if len(text) <= limit:
         return text
 
-    pieces = [
-        piece for piece in _pieces(text, limit=limit) if len(piece) >= MIN_PARAGRAPH
+    pieces = _pieces(text, limit=limit)
+    available = [
+        position for position, piece in enumerate(pieces) if len(piece) >= MIN_PARAGRAPH
     ]
-    if not pieces:
+    if not available:
         return text[:limit]
 
-    chosen: list[str] = []
+    picked: list[int] = []
     spent = 0
     # Шаг подбирается так, чтобы куски легли по всей главе, а не сгрудились в
     # начале: берётся каждый N-й абзац, где N — длина главы, делённая на бюджет.
     # Не поместившийся кусок пропускается, а не обрывает отбор, как и в
     # `about`: один длинный пример в начале оставлял тест без конца главы.
-    average = max(sum(len(piece) for piece in pieces) // len(pieces), 1)
-    step = max(len(pieces) // max(limit // average, 1), 1)
-    for piece in pieces[::step]:
-        cost = len(piece) + (GLUE if chosen else 0)
+    average = sum(len(pieces[position]) for position in available) // len(available)
+    step = max(len(available) // max(limit // average, 1), 1)
+    for position in available[::step]:
+        cost = len(pieces[position])
+        if picked:
+            cost += len("\n\n") if position == picked[-1] + 1 else GLUE
         if spent + cost > limit:
             continue
-        chosen.append(piece)
+        picked.append(position)
         spent += cost
-    return "\n\n…\n\n".join(chosen) if chosen else text[:limit]
+    return _join_pieces(pieces, picked) if picked else text[:limit]

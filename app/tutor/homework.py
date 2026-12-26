@@ -322,6 +322,9 @@ def quiz_items(conn: sqlite3.Connection, quiz_id: int) -> list[sqlite3.Row]:
     )
 
 
+_UNCHECKABLE_QUIZ_ITEM = "Этот вопрос можно разобрать с помощником или пропустить без штрафа."
+
+
 def answer_quiz_item(
     conn: sqlite3.Connection, item_id: int, child_id: int, given: str, today: date
 ) -> bool:
@@ -347,10 +350,10 @@ def answer_quiz_item(
     ).fetchone()
     if item is None or item["child_id"] != child_id:
         raise NotFound("Такого вопроса нет.")
-    if item["answered_at"] is not None or item["correct"] is not None:
+    if item["correct"] is not None:
         return bool(item["correct"])
-    if not can_check(item["answer"]):
-        raise Invalid("Этот вопрос можно разобрать с помощником или пропустить без штрафа.")
+    if item["answered_at"] is not None or not can_check(item["answer"]):
+        raise Invalid(_UNCHECKABLE_QUIZ_ITEM)
 
     given = clean_multiline_text(given, field="Ответ", max_length=TITLE_MAX)
     correct = numbers.same_answer(given, item["answer"])
@@ -363,17 +366,18 @@ def answer_quiz_item(
             " WHERE id = ? AND answered_at IS NULL AND correct IS NULL",
             (given, int(correct), today.isoformat(), item_id),
         )
-        if recorded.rowcount == 1 and item["topic_id"] is not None:
-            record_mastery(conn, child_id, item["topic_id"], correct=correct, today=today)
-    if recorded.rowcount != 1:
-        # Кто-то успел ответить между чтением и записью: результат уже есть, и
-        # второй раз он не начисляется.
-        return bool(
-            conn.execute(
-                "SELECT correct FROM quiz_item WHERE id = ?", (item_id,)
-            ).fetchone()["correct"]
-        )
-    return correct
+        if recorded.rowcount == 1:
+            if item["topic_id"] is not None:
+                record_mastery(conn, child_id, item["topic_id"], correct=correct, today=today)
+            return correct
+
+        # Между чтением и записью вопрос могли уже оценить или пропустить.
+        saved = conn.execute("SELECT correct FROM quiz_item WHERE id = ?", (item_id,)).fetchone()
+        if saved is None:
+            raise NotFound("Такого вопроса нет.")
+        if saved["correct"] is None:
+            raise Invalid(_UNCHECKABLE_QUIZ_ITEM)
+        return bool(saved["correct"])
 
 
 def skip_uncheckable_item(

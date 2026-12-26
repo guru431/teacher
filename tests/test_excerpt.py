@@ -122,6 +122,15 @@ def test_many_small_pieces_do_not_overflow_the_budget():
     assert len(picked) <= limit
 
 
+def test_spread_marks_only_actual_gaps():
+    paragraphs = ["А" * 50, "Б" * 50, "Заголовок", "В" * 50, "Г" * 50]
+    chapter = "\n\n".join(paragraphs)
+
+    picked = excerpt.spread(chapter, limit=157)
+
+    assert picked == f"{paragraphs[0]}\n\n{paragraphs[1]}\n\n…\n\n{paragraphs[3]}"
+
+
 def test_short_chapters_go_whole():
     """Помещается целиком — и разбирать нечего."""
     assert excerpt.about("Короткое правило.", "правило", limit=100) == "Короткое правило."

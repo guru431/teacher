@@ -22,7 +22,7 @@ function element(tag) {
   };
 }
 
-function setup(files, brokenTransfer = false, microphone = false) {
+function setup(files, brokenTransfer = false, microphone = false, recorderFailure = null) {
   const input = { ...element(), files };
   Object.defineProperty(input, "value", {
     set(value) { if (value === "") this.files = []; },
@@ -47,10 +47,18 @@ function setup(files, brokenTransfer = false, microphone = false) {
   const start = element();
   const stop = element();
   const revoked = [];
+  const track = { stop() { this.stopped = true; } };
+  const fallback = { querySelector: () => otherInput };
   class MediaRecorder {
     events = {};
+    constructor() {
+      if (recorderFailure === "constructor") throw new Error("unsupported");
+    }
     addEventListener(name, callback) { this.events[name] = callback; }
-    start() { this.state = "recording"; }
+    start() {
+      if (recorderFailure === "start") throw new Error("cannot start");
+      this.state = "recording";
+    }
     stop() {
       this.state = "inactive";
       this.events.dataavailable({ data: new Blob(["voice"]) });
@@ -60,7 +68,7 @@ function setup(files, brokenTransfer = false, microphone = false) {
   if (microphone) {
     fields["[data-record-start]"] = start;
     fields["[data-record-stop]"] = stop;
-    fields["[data-record-fallback]"] = { querySelector: () => otherInput };
+    fields["[data-record-fallback]"] = fallback;
     form.classList = { add() {}, remove() {} };
   }
   runInNewContext(source, {
@@ -69,14 +77,14 @@ function setup(files, brokenTransfer = false, microphone = false) {
       querySelectorAll: () => [],
       createElement: element,
     },
-    navigator: { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [] }) } },
+    navigator: { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [track] }) } },
     window: microphone ? { MediaRecorder, DataTransfer } : {},
     MediaRecorder, DataTransfer, Blob, File,
     URL: { createObjectURL: () => "blob:voice", revokeObjectURL: (url) => revoked.push(url) },
     setInterval: () => 1,
     clearInterval: () => {},
   });
-  return { input, otherInput, list, status, form, start, stop, revoked };
+  return { input, otherInput, list, status, form, start, stop, revoked, track, fallback };
 }
 
 const first = { name: "first.jpg", size: 100, lastModified: 1 };
@@ -130,6 +138,16 @@ test("removing the recording stops and revokes its preview", { timeout: 1000 }, 
   assert.equal(preview.removed, true);
   assert.deepEqual(revoked, ["blob:voice"]);
   assert.deepEqual(otherInput.files, [manual]);
+});
+
+test("a recorder startup failure releases the microphone", { timeout: 1000 }, async () => {
+  for (const failure of ["constructor", "start"]) {
+    const { start, track, fallback } = setup([], false, true, failure);
+    start.events.click();
+    await new Promise(setImmediate);
+    assert.equal(track.stopped, true);
+    assert.equal(fallback.hidden, false);
+  }
 });
 
 test("a study form shows progress with or without a recovery link", { timeout: 1000 }, () => {

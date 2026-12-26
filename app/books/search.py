@@ -27,7 +27,6 @@ import re
 import socket
 import sqlite3
 import tempfile
-import urllib.error
 import urllib.parse
 import urllib.request
 from contextlib import contextmanager
@@ -156,7 +155,7 @@ def _fetch_text(url: str, data: bytes | None = None) -> str:
             # Кодировку каталог объявляет не всегда; «сломанные» байты заменяются,
             # а не роняют поиск целиком.
             return answer.read().decode("utf-8", errors="replace")
-    except (urllib.error.URLError, TimeoutError, OSError) as error:
+    except (OSError, http.client.HTTPException) as error:
         log.warning("каталог не ответил (%s)", type(error).__name__)
         raise Invalid(
             "Каталог учебников сейчас не отвечает. Попробуйте позже или"
@@ -538,7 +537,11 @@ def fetch_pdf_to(url: str, target: Path, *, page_url: str | None = None) -> int:
                 if size > MAX_PDF_BYTES:
                     raise Invalid("Файл больше 200 МБ — это не школьный учебник.")
                 file.write(chunk)
-    except (urllib.error.URLError, TimeoutError, OSError) as error:
+            # HTTPResponse.read(n) может вернуть EOF без исключения, хотя
+            # в объявленной длине ответа остались непрочитанные байты.
+            if getattr(answer, "length", None):
+                raise Invalid("Файл скачался не полностью. Попробуйте ещё раз.")
+    except (OSError, http.client.HTTPException) as error:
         log.warning("файл не скачался (%s)", type(error).__name__)
         raise Invalid("Файл по этой ссылке не скачался. Попробуйте другой.") from error
 
