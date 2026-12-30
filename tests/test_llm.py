@@ -72,6 +72,20 @@ def test_spending_is_recorded_against_the_provider_that_counted_it(conn_factory,
     assert row["cost_estimate"] > 0, "цена роли известна — расход не нулевой"
 
 
+def test_truncated_reply_is_paid_but_cannot_be_used(conn_factory, gateway, monkeypatch):
+    from app import llm
+
+    answer = _Answer({
+        "choices": [{"message": {"content": "15"}, "finish_reason": "length"}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 1},
+    })
+    monkeypatch.setattr(llm.urllib.request, "urlopen", lambda *args, **kwargs: answer)
+    with conn_factory() as conn:
+        with pytest.raises(llm.LLMUnavailable, match="закончить ответ"):
+            llm.ask(conn, "solver", [])
+        assert conn.execute("SELECT COUNT(*) FROM llm_usage").fetchone()[0] == 1
+
+
 def test_incomplete_stream_becomes_a_clear_failure_without_retrying(conn_factory, gateway, monkeypatch):
     from app import llm
 

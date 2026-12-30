@@ -25,6 +25,7 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import date, timedelta
 from http.client import HTTPException
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
 from app.clock import day_starts_at, now, today as local_today
@@ -78,6 +79,10 @@ DAILY_LIMIT_USD = 1.0
 
 class LLMUnavailable(RuntimeError):
     """Модель не ответила. Экран остаётся живым, разбор не теряется."""
+
+
+class LLMStop(LLMUnavailable):
+    """Пакетный прогон не продолжится без восстановления доступа или бюджета."""
 
 
 @dataclass(frozen=True)
@@ -155,12 +160,12 @@ def ask(
     """
     model = ROLES.get(role)
     if model is None:
-        raise LLMUnavailable(f"роль «{role}» не описана в ROLES")
+        raise LLMStop(f"роль «{role}» не описана в ROLES")
 
     price = _price(model)
     if price is None:
         # Fail-closed: неизвестная цена — это не «бесплатно», а «неизвестно».
-        raise LLMUnavailable(f"для модели {model} не задана цена — вызов отменён")
+        raise LLMStop(f"для модели {model} не задана цена — вызов отменён")
 
     # Предел — потолок с припуском, а не точная граница: расход известен только
     # после ответа, поэтому одновременные вызовы проходят проверку до того, как
@@ -170,7 +175,7 @@ def ask(
     # их исправление после ответа и уборку тех, на которые ответ не пришёл.
     budget = budget_status(conn, local_today(), chargeable=price != (0.0, 0.0))
     if budget:
-        raise LLMUnavailable(budget)
+        raise LLMStop(budget)
 
     key = os.environ.get(KEY_ENV, "").strip()
     if not key:
@@ -178,13 +183,13 @@ def ask(
         # честнее и не заставляет ребёнка ждать таймаут.
         log.warning("llm: %s не задан — вызов роли %s отменён", KEY_ENV, role)
         note_role(conn, role, ok=False, moment=now())
-        raise LLMUnavailable("помощник сейчас не отвечает")
+        raise LLMStop("помощник сейчас не отвечает")
     try:
         url = gateway_base_url() + "/chat/completions"
     except GatewayConfigurationError as error:
         log.error("llm: %s", error)
         note_role(conn, role, ok=False, moment=now())
-        raise LLMUnavailable("помощник сейчас не настроен") from error
+        raise LLMStop("помощник сейчас не настроен") from error
 
     payload = {
         "model": model,
@@ -215,6 +220,8 @@ def ask(
         # работает ли функция. Опрашивать модель по расписанию нельзя: это
         # секунды ожидания и загрузка модели без повода.
         note_role(conn, role, ok=False, moment=now())
+        if isinstance(error, HTTPError) and error.code in {401, 403, 429}:
+            raise LLMStop("шлюз ограничил доступ к помощнику") from error
         raise LLMUnavailable("помощник сейчас не отвечает") from error
 
     try:
@@ -232,11 +239,16 @@ def ask(
         conn.commit()
         note_role(conn, role, ok=False, moment=now())
         log.warning("llm: роль %s вернула непроверяемый расход", role)
-        raise LLMUnavailable("помощник сейчас не отвечает; расход вызова неизвестен") from error
+        raise LLMStop("помощник сейчас не отвечает; расход вызова неизвестен") from error
     cost = (tokens_in * price[0] + tokens_out * price[1]) / 1_000_000
     _record(conn, model, tokens_in, tokens_out, cost)
     choices = body.get("choices")
-    message = choices[0].get("message") if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
+    choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+    if choice.get("finish_reason") == "length":
+        log.warning("llm: роль %s достигла лимита длины ответа", role)
+        note_role(conn, role, ok=False, moment=now())
+        raise LLMUnavailable("помощник не успел закончить ответ")
+    message = choice.get("message")
     content = message.get("content") if isinstance(message, dict) else None
     text = content.strip() if isinstance(content, str) else ""
     if not text:

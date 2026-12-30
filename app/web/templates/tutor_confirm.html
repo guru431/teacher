@@ -21,7 +21,7 @@
   <p class="task-text">{{ task['text'] }}</p>
   <p class="muted">Подтвердить условие и начать разбор может ребёнок под своим входом.</p>
   {% else %}
-  <form method="post" action="{{ base }}/task/{{ task['id'] }}/start" class="compact-form">
+  <form method="post" action="{{ base }}/task/{{ task['id'] }}/start" class="compact-form" data-busy="Готовлю разбор…">
     <input type="hidden" name="instance_key" value="{{ task['instance_key'] }}">
     <label class="field field-wide">
       <span class="visually-hidden">Условие задачи</span>

@@ -33,7 +33,7 @@
      переходом «Новый учебный год». Прежде он вычислялся как самый поздний год
      справочника, и один предмет будущего года — заведённый заранее или
      созданный опечаткой — скрывал всю действующую программу. #}
-  {% if years|length > 1 %}
+  {% if years|length > 1 or (years and child['active_year'] != current_year) %}
   <form class="inline-form" method="post" action="{{ base }}/parent/child/{{ child['id'] }}/year">
     <label for="active-year">Учебный год</label>
     <select id="active-year" name="year">
@@ -150,6 +150,12 @@
         {% if book['companion']['title'] %}«{{ book['companion']['title'] }}»{% else %}(учебник удалён){% endif %}{% if book['companion']['source'] %} ·
         <a class="link-quiet" href="{{ book['companion']['source'] }}" target="_blank" rel="noopener noreferrer">источник</a>{% endif %}
       </p>
+      {% if book['companion']['stale'] and book['companion']['version'] %}
+      <form method="post" action="{{ base }}/parent/textbooks/{{ textbook['id'] }}/confirm-companion">
+        <input type="hidden" name="stamp" value="{{ book['companion']['version'] }}">
+        <button class="button button-soft button-tiny" type="submit">Подтвердить связь снова</button>
+      </form>
+      {% endif %}
       {% endif %}
 
       {# Оглавление раскрывается отдельно: у распознанного учебника глав
@@ -164,6 +170,7 @@
           <span><strong>Главы</strong><small>{{ book['chapters']|length }} шт.</small></span>
           <span class="summary-arrow" aria-hidden="true">⌄</span>
         </summary>
+        <p><a href="{{ base }}/parent/textbooks/{{ textbook['id'] }}/chapters">Править и объединять главы</a></p>
         <ul class="chapter-list">
           {% for chapter in book['chapters'] %}
           <li class="{% if chapter['is_current'] %}is-current{% endif %}">
@@ -236,12 +243,13 @@
             <span><strong>Файл учебника</strong><small>PDF с текстовым слоем</small></span>
             <span class="summary-arrow" aria-hidden="true">⌄</span>
           </summary>
-          <form class="compact-form" method="post" enctype="multipart/form-data"
+          <form class="compact-form" method="post" enctype="multipart/form-data" data-busy="Читаю PDF…"
                 action="{{ base }}/parent/textbooks/{{ textbook['id'] }}/file">
             <input type="hidden" name="child_id" value="{{ child['id'] }}">
-            <label class="field field-wide">
-              <span class="field-label">PDF <small>разберётся на главы с текстом</small></span>
-              <input name="file" type="file" accept="application/pdf" required>
+            <label class="file-pick">
+              <input class="visually-hidden" name="file" type="file" accept="application/pdf" data-show-file required>
+              <span class="file-button">Выбрать PDF</span>
+              <span class="file-name" data-file-name aria-live="polite"></span>
             </label>
             <button class="button button-soft" type="submit">Загрузить и разобрать</button>
           </form>
@@ -330,6 +338,19 @@
           {% if book['offset_stale'] %}
           <p class="warn-inline">Файл заменили — проверьте смещение на новом издании и сохраните его заново.</p>
           {% endif %}
+          {% set shift = textbook['page_offset'] or 0 %}
+          {% set file_url = base ~ '/child/' ~ child['id'] ~ '/book/' ~ textbook['id'] ~ '/file' %}
+          {% set sample = namespace(pdf_page=none) %}
+          {% for chapter in book['chapters'] %}
+          {% if sample.pdf_page is none and chapter['page_from'] is not none and chapter['page_from'] > shift %}
+          {% set sample.pdf_page = chapter['page_from'] %}
+          {% endif %}
+          {% endfor %}
+          {% set printed = sample.pdf_page - shift if sample.pdf_page is not none else [10, 1 - shift]|max %}
+          <p>
+            <a href="{{ file_url }}{% if sample.pdf_page is not none %}#page={{ sample.pdf_page }}{% endif %}" target="_blank" rel="noopener">Открыть PDF</a>
+            <small>При текущем смещении печатная с. {{ printed }} → лист {{ printed + shift }}.</small>
+          </p>
           <form class="compact-form" method="post" action="{{ base }}/parent/textbooks/{{ textbook['id'] }}/pages">
             <input type="hidden" name="child_id" value="{{ child['id'] }}">
             <label class="field field-small">
@@ -471,7 +492,16 @@
         <input name="year" type="number" min="2020" max="2100" value="{{ school_year }}" required>
       </label>
       <label class="field">
-        <span class="field-label">Учитель <small>можно вписать имя</small></span>
+        <span class="field-label">Учитель</span>
+        <select name="teacher_id">
+          <option value="">Не указан</option>
+          {% for teacher in teachers %}
+          <option value="{{ teacher['id'] }}">{{ teacher['full_name'] }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label class="field">
+        <span class="field-label">Или новый учитель</span>
         <input name="teacher_name" maxlength="160" placeholder="Иванова Мария Петровна">
       </label>
       <button class="button button-primary" type="submit">Добавить предмет</button>
@@ -567,6 +597,14 @@
         </label>
         {% set appearance = child %}
         {% include "appearance_fields.html" %}
+        <label class="field field-small">
+          <span class="field-label">Мотивация</span>
+          <select name="motivation_mode">
+            <option value="calm"{% if child['motivation_mode'] == 'calm' %} selected{% endif %}>Спокойная</option>
+            <option value="game"{% if child['motivation_mode'] == 'game' %} selected{% endif %}>Игровая</option>
+          </select>
+        </label>
+        <label class="field-check"><input type="checkbox" name="tts_enabled" value="true"{% if child['tts_enabled'] %} checked{% endif %}> Озвучка подсказок голосом устройства</label>
         <label class="field-check"><input type="checkbox" name="high_contrast" value="true"{% if child['high_contrast'] %} checked{% endif %}> Высокий контраст</label>
         <label class="field-check"><input type="checkbox" name="reduce_motion" value="true"{% if child['reduce_motion'] %} checked{% endif %}> Меньше движения</label>
         <button class="button button-soft" type="submit">Сохранить</button>

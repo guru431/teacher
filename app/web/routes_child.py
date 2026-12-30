@@ -24,6 +24,7 @@ from app.schedule.store import (
     week_schedule,
 )
 from app.tutor.homework import list_homework
+from app.tutor.motivation import standing
 from app.tutor.preparation import upcoming_tests
 from app.tutor.store import due_topics, unread_parent_replies, waiting_for_an_adult
 from app.textbooks.store import (
@@ -437,7 +438,7 @@ def child_schedule(
 def _lesson_marks(
     marks: dict[tuple[str, int | None], list[sqlite3.Row]], lesson: Lesson, day: date
 ) -> list[sqlite3.Row]:
-    if lesson.slot_id is None:
+    if lesson.slot_id is None or lesson.status == "moved-out":
         return []
     return marks.get((lesson.origin_date or day.isoformat(), lesson.slot_id), [])
 
@@ -582,6 +583,7 @@ def child_card(
             # блока нет вовсе: обещать «здесь появятся темы» на экране ребёнка
             # незачем, это забота родителя.
             "due": due_topics(conn, child_id, today),
+            "standing": standing(conn, child_id, today),
             # Вход ученика — часть карточки, а не отдельная запись в настройках:
             # логин и пароль правит родитель там, где видно, чей это вход.
             # Ребёнку он не показывается: свой логин он и так знает, а форма

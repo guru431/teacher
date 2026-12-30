@@ -407,49 +407,35 @@ def task_for_quiz_item(
     отдельной задачей. Прежде экран после ошибки показывал эталон и на этом
     заканчивался — понять, ПОЧЕМУ сходится именно так, было негде.
 
-    Эталон брать у модели не надо: верный ответ вопроса уже известен.
-
-    Ссылка записывается условно — только на пустое место, как и ответ в
-    `answer_quiz_item`. Два одновременных нажатия оба видели пустую ссылку и
-    оба заводили задачу, а второй `UPDATE` затирал первый: на вопрос
-    приходилось две задачи, и одна из них не была видна нигде. Опоздавший
-    запрос свою задачу убирает и открывает ту, что успела первой.
+    Задача и ссылка на неё появляются атомарно. У старого вопроса с
+    непроверяемым ответом эталон сможет найти solver.
     """
     from app.tutor.store import add_task
 
-    item = conn.execute(
-        "SELECT qi.*, q.child_id, q.subject_id, q.chapter_id"
-        " FROM quiz_item qi JOIN quiz q ON q.id = qi.quiz_id WHERE qi.id = ?",
-        (item_id,),
-    ).fetchone()
-    if item is None or item["child_id"] != child_id:
-        raise NotFound("Такого вопроса нет.")
-    if item["discussion_task_id"] is not None:
-        return int(item["discussion_task_id"])
-
-    task_id = add_task(
-        conn,
-        child_id,
-        item["statement"],
-        moment,
-        subject_id=item["subject_id"],
-        chapter_id=item["chapter_id"],
-        answer=item["answer"] if can_check(item["answer"]) else None,
-    )
     with conn:
-        linked = conn.execute(
-            "UPDATE quiz_item SET discussion_task_id = ?"
-            " WHERE id = ? AND discussion_task_id IS NULL",
+        conn.execute("BEGIN IMMEDIATE")
+        item = conn.execute(
+            "SELECT qi.*, q.child_id, q.subject_id, q.chapter_id"
+            " FROM quiz_item qi JOIN quiz q ON q.id = qi.quiz_id WHERE qi.id = ?",
+            (item_id,),
+        ).fetchone()
+        if item is None or item["child_id"] != child_id:
+            raise NotFound("Такого вопроса нет.")
+        checkable = can_check(item["answer"])
+        if item["correct"] == 1 or (checkable and item["correct"] != 0):
+            raise Invalid("Разбор доступен, если ответ на вопрос теста не сошёлся.")
+        if item["discussion_task_id"] is not None:
+            return int(item["discussion_task_id"])
+        task_id = add_task(
+            conn, child_id, item["statement"], moment,
+            subject_id=item["subject_id"], chapter_id=item["chapter_id"],
+            answer=item["answer"] if checkable else None, commit=False,
+        )
+        conn.execute(
+            "UPDATE quiz_item SET discussion_task_id = ? WHERE id = ?",
             (task_id, item_id),
         )
-        if linked.rowcount == 1:
-            return task_id
-        conn.execute("DELETE FROM task WHERE id = ?", (task_id,))
-    return int(
-        conn.execute(
-            "SELECT discussion_task_id FROM quiz_item WHERE id = ?", (item_id,)
-        ).fetchone()["discussion_task_id"]
-    )
+    return task_id
 
 
 def list_quizzes(

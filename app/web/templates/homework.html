@@ -41,8 +41,8 @@
         <span class="session-meta">
           {% if item['status'] == 'done' %}<span class="badge-ok">сделано</span>
           {% elif item['status'] == 'cancelled' %}<span class="badge-soft">отменено</span>{% endif %}
-          {% if item['status'] == 'open' %}
-          <form method="post" action="{{ base }}/homework/{{ item['id'] }}/discuss">
+          {% if item['status'] == 'open' and not is_parent %}
+          <form method="post" action="{{ base }}/homework/{{ item['id'] }}/discuss" data-busy="Готовлю разбор…">
             <input type="hidden" name="child_id" value="{{ child['id'] }}">
             <button class="button button-primary button-tiny" type="submit">Разобрать</button>
           </form>
@@ -149,13 +149,13 @@
   </ul>
   {% endif %}
 
-  {% if subjects %}
+  {% if subjects and not is_parent %}
   {# Тест составляется по ОДНОЙ главе и по её тексту. Пока глава у предмета
-     одна, выбирать нечего; при двух отмеченных родитель называет её сам —
+     одна, выбирать нечего; при двух отмеченных ученик называет её сам —
      иначе названия склеивались в строку, а результаты всех вопросов
      приписывались первой главе. #}
   {% for subject in subjects %}
-  <form class="compact-form" method="post" action="{{ base }}/child/{{ child['id'] }}/quiz">
+  <form class="compact-form" method="post" action="{{ base }}/child/{{ child['id'] }}/quiz" data-busy="Составляю тест…">
     <input type="hidden" name="subject_id" value="{{ subject['id'] }}">
     <span class="field-label">{{ subject['name'] }}</span>
     {% set chapters = chapters_of.get(subject['id'], []) %}
@@ -177,6 +177,8 @@
   </form>
   {% endfor %}
   <p class="muted">Вопросы — по главе, которую проходите сейчас, а не по всему учебнику.</p>
+  {% elif is_parent %}
+  <p class="muted">Ученик составляет и проходит тесты под своим входом.</p>
   {% endif %}
 </section>
 

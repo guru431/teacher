@@ -1,6 +1,7 @@
 [Unit]
 Description=Teacher database backup and media cleanup
 After=remote-fs.target
+# Для внешнего диска или CIFS добавьте его точку монтирования в RequiresMountsFor=.
 
 [Service]
 Type=oneshot
@@ -16,3 +17,9 @@ ExecStart=/opt/teacher/.venv/bin/python -m app.media --purge
 # Недоступная шара умеет висеть бесконечно: лучше отказ в журнале, чем
 # висящая ночная задача, про которую все думают, что копии делаются.
 TimeoutStartSec=600
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+# При других путях к БД, файлам и копиям настройте список в drop-in.
+ReadWritePaths=/var/lib/teacher /var/backups/teacher

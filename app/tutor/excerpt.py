@@ -74,8 +74,8 @@ def _pieces(text: str, *, limit: int) -> list[str]:
 
 def _words(text: str) -> set[str]:
     return {
-        word
-        for word in re.split(r"[^\w-]+", (text or "").casefold())
+        word.rstrip("ьи")[:6] if re.fullmatch(r"[а-я]+", word) else word
+        for word in re.split(r"[^\w-]+", (text or "").casefold().replace("ё", "е"))
         if len(word) >= MIN_WORD
     }
 

@@ -25,6 +25,7 @@
   <div class="confirm-actions">
     <form method="post" action="{{ base }}/parent/delete/{{ kind }}/{{ record_id }}">
       <input type="hidden" name="stamp" value="{{ stamp }}">
+      {% if kind in ('child', 'account') %}{% include "current_password.html" %}{% endif %}
       <button class="button button-danger" type="submit">Да, удалить</button>
     </form>
     <a class="button button-soft" href="{{ base }}/parent/children">Отмена</a>

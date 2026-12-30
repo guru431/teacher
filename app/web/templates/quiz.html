@@ -37,7 +37,7 @@
       {% if is_parent %}
       <span class="muted">Режим просмотра: разобрать вопрос может ребёнок под своим входом.</span>
       {% else %}
-      <form class="inline-form" method="post" action="{{ base }}/quiz/item/{{ item['id'] }}/discuss">
+      <form class="inline-form" method="post" action="{{ base }}/quiz/item/{{ item['id'] }}/discuss" data-busy="Готовлю разбор…">
         <input type="hidden" name="quiz_id" value="{{ quiz['id'] }}">
         <button class="button button-soft button-tiny" type="submit">Разобрать с помощником</button>
       </form>
@@ -64,7 +64,7 @@
       {% elif item['correct'] is none and not can_check(item['answer']) %}
       <p class="muted">Этот вопрос нельзя проверить автоматически.</p>
       {% if not is_parent %}
-      <form class="inline-form" method="post" action="{{ base }}/quiz/item/{{ item['id'] }}/discuss">
+      <form class="inline-form" method="post" action="{{ base }}/quiz/item/{{ item['id'] }}/discuss" data-busy="Готовлю разбор…">
         <input type="hidden" name="quiz_id" value="{{ quiz['id'] }}">
         <button class="button button-soft button-tiny" type="submit">Разобрать с помощником</button>
       </form>

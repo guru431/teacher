@@ -15,8 +15,8 @@ def _main() -> None:
     from app.clock import now, today
     from app.config import get_settings
     from app.db import connect
-    from app.deletion import erase_pending, pending_erasures
-    from app.vision.store import purge_media
+    from app.deletion import drain_pending, pending_erasures
+    from app.vision.store import compact, purge_media
 
     if "--purge" not in sys.argv:
         raise SystemExit("использование: python -m app.media --purge")
@@ -24,16 +24,17 @@ def _main() -> None:
     moment = now()
     conn = connect(get_settings().db_path)
     try:
-        purged = purge_media(conn, today(), moment)
-        # Файлы, которые не стёрлись вместе со своими записями (не было прав,
-        # отваливалась шара). Путь лежит в очереди, и ночная уборка — как раз то
-        # место, где её надо разгребать: в запросном пути ждать шару нельзя.
-        erased = erase_pending(conn, moment)
+        purged = purge_media(conn, today(), moment, erase=False)
+        # У таймера 600 секунд на копию и уборку вместе. Очередь может быть
+        # длиннее одной пачки, даже если сегодня не истёк срок ни у одного фото.
+        erased = drain_pending(conn, moment, budget=180)
         left = pending_erasures(conn)
+        compact(conn)
     except sqlite3.OperationalError as error:
-        # Схема ещё старая: сервис не перезапускался после выкладки. Это не
-        # поломка уборки — она подождёт до следующего запуска.
-        raise SystemExit(f"схема не готова, уборка пропущена: {error}") from None
+        detail = str(error)
+        if detail.startswith(("no such table:", "no such column:")):
+            raise SystemExit(f"схема не готова, уборка пропущена: {detail}") from None
+        raise SystemExit(f"не удалось завершить уборку: {detail}") from None
     finally:
         conn.close()
     print(f"удалено снимков по сроку хранения: {purged}")

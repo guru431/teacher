@@ -6,6 +6,7 @@ import pytest
 from app.accounts import authenticate, create_account, hash_password, verify_password
 from app.db import connect, migrate
 from app.profile.store import add_child
+from tests.conftest import api_routes
 
 MIGRATIONS = Path(__file__).resolve().parent.parent / "migrations"
 NOW = datetime(2026, 8, 19, 12, 0, tzinfo=UTC)
@@ -128,9 +129,8 @@ def test_a_failed_login_leaves_no_half_written_child(conn):
     assert [row["name"] for row in conn.execute("SELECT name FROM child")] == ["Старший"]
 
 
-def test_all_routes_require_login(client):
+def test_all_routes_require_login(shared_app):
     """Ни одного анонимного экрана: сервис доступен из интернета."""
-    from app.main import create_app
     from app.web.auth import current_account, require_parent
 
     # /ready анонимен намеренно: его опрашивает монитор, а отдаёт он только
@@ -138,10 +138,8 @@ def test_all_routes_require_login(client):
     public = {"/login", "/logout", "/health", "/ready"}
     routes = [
         route
-        for route in create_app().routes
-        if getattr(route, "path", "").startswith("/")
-        and route.path not in public
-        and not route.path.startswith("/static")
+        for route in api_routes(shared_app.routes)
+        if route.path not in public
     ]
     assert routes, "роуты не найдены — тест бессмысленен"
 
@@ -271,7 +269,8 @@ def test_parent_stays_signed_in_after_changing_own_password(client, parent_login
     parent_login()
 
     changed = client.post(
-        "/parent/accounts/password", data={"account_id": "1", "password": "новый пароль"}
+        "/parent/accounts/password",
+        data={"account_id": "1", "password": "новый пароль", "current_password": "секрет-родителя"},
     )
 
     assert changed.status_code == 200
@@ -284,7 +283,8 @@ def test_changing_someone_elses_password_ends_their_session(client, parent_login
     child = client.cookies.get("teacher_session")
 
     parent_login()
-    client.post("/parent/accounts/password", data={"account_id": "2", "password": "новый пароль"})
+    client.post("/parent/accounts/password",
+                data={"account_id": "2", "password": "новый пароль", "current_password": "секрет-родителя"})
 
     client.cookies.clear()
     client.cookies.set("teacher_session", child)
@@ -320,7 +320,6 @@ def test_ending_own_sessions_keeps_the_current_one(client, parent_login):
 
 
 def test_form_from_a_foreign_page_is_rejected(client, parent_login):
-    """SameSite=Lax — единственный барьер, и он целиком на совести браузера."""
     parent_login()
     form = {"name": "Чужой", "grade": "5", "login": "chuzhoy", "password": "пароль"}
 
@@ -333,6 +332,60 @@ def test_form_from_a_foreign_page_is_rejected(client, parent_login):
 
     assert from_outside.status_code == 403
     assert by_fetch_metadata.status_code == 403
+
+
+@pytest.mark.parametrize("origin", [None, "http://testserver"])
+def test_same_site_fetch_metadata_cannot_change_state(client, parent_login, origin):
+    parent_login()
+    headers = {"sec-fetch-site": "same-site"}
+    if origin is not None:
+        headers["origin"] = origin
+    result = client.post("/parent/children", headers=headers,
+                         data={"name": "Ученик", "grade": 5, "login": "new", "password": "пароль"})
+    assert result.status_code == 403
+
+
+def test_throttle_caps_keys_and_commits_only_an_admitted_attempt():
+    from app.web.auth import Throttle
+
+    address = Throttle(1, 60, max_keys=3, monotonic=lambda: 0)
+    global_limit = Throttle(1, 60, max_keys=1, monotonic=lambda: 0)
+    assert global_limit.take("all")
+    assert not Throttle.take_together((global_limit, "all"), (address, "new"))
+    assert not address._buckets
+    for key in ["one", "two", "three", "four"]:
+        assert address.take(key)
+    assert list(address._buckets) == ["two", "three", "four"]
+    global_limit.reset("all")
+    assert not Throttle.take_together((global_limit, "all"), (address, "four"))
+    assert global_limit.take("all")
+
+
+def test_forwarded_address_uses_last_header_and_groups_ipv6():
+    from starlette.requests import Request
+
+    from app.web.auth import client_address
+
+    request = Request({"type": "http", "headers": [
+        (b"x-forwarded-for", b"203.0.113.1"),
+        (b"x-forwarded-for", b"198.51.100.1, 2001:db8:0:1::123"),
+    ]})
+    assert client_address(request) == "2001:db8:0:1::/64"
+
+
+def test_critical_parent_actions_require_the_current_password(client, parent_login):
+    parent_login()
+    for path, data in [
+        ("/parent/accounts", {"role": "parent", "login": "adults", "password": "новый пароль"}),
+        ("/parent/accounts/password", {"account_id": 1, "password": "новый пароль"}),
+        ("/parent/delete/account/2", {}),
+        ("/parent/delete/child/1", {}),
+    ]:
+        assert client.post(path, data=data).status_code == 400
+    assert client.post("/parent/accounts/password", data={
+        "account_id": 1, "password": "новый пароль", "current_password": "не тот пароль",
+    }).status_code == 403
+    assert parent_login().status_code == 200
 
 
 def test_form_from_our_own_page_still_works(client, parent_login):

@@ -13,14 +13,15 @@ FastAPI исполняет `async def` прямо в цикле событий, 
 
 import inspect
 
-from app.web import auth, routes_child, routes_parent, routes_tutor
+from app.web import routes_tutor
+from tests.conftest import api_routes
 
 
-def test_no_route_handler_runs_in_the_event_loop():
+def test_no_route_handler_runs_in_the_event_loop(shared_app):
+    routes = list(api_routes(shared_app.routes))
+    assert {"/health", "/ready", "/parent/", "/login"} <= {route.path for route in routes}
     offenders = [
-        f"{module.__name__}.{route.endpoint.__name__}"
-        for module in (auth, routes_child, routes_parent, routes_tutor)
-        for route in module.router.routes
+        route.path for route in routes
         if inspect.iscoroutinefunction(route.endpoint)
     ]
 

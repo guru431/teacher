@@ -40,7 +40,9 @@
       <h3>{{ chapter['title'] }}</h3>
       <p>{% if chapter['reviewed_at'] %}Повторяли{% else %}Ещё повторить{% endif %} · завершено тестов: {{ chapter['tests_done'] }}</p>
       {% if chapter['level'] and chapter['level'] != 'known' %}<p class="warn-inline">Этой теме стоит уделить пять минут до контрольной.</p>{% endif %}
-      {% if chapter['outline_blocked'] %}
+      {% if chapter['chapter_missing'] %}
+      <p class="muted">Главы нет в новом оглавлении. Попросите родителя выбрать главу для подготовки.</p>
+      {% elif chapter['outline_blocked'] %}
       <p class="muted">Сначала родителю нужно сверить оглавление нового издания.</p>
       {% else %}
       <a class="button button-soft" href="{{ base }}/child/{{ child['id'] }}/chapter/{{ chapter['id'] }}">Прочитать правило</a>
@@ -50,11 +52,13 @@
       {% if chapter['resume_quiz'] %}
       <a class="button button-soft" href="{{ base }}/quiz/{{ chapter['resume_quiz'] }}">Продолжить · {{ chapter['resume_answered'] }} из {{ chapter['resume_questions'] }}</a>
       {% endif %}
+      {% if not is_parent %}
       <form method="post" class="inline-form" action="{{ base }}/child/{{ child['id'] }}/quiz" data-busy="Составляю тест…">
         <input type="hidden" name="subject_id" value="{{ plan['subject_id'] }}"><input type="hidden" name="chapter_id" value="{{ chapter['id'] }}">
         <input type="hidden" name="preparation_mark_id" value="{{ mark['id'] }}">
         <button class="button button-soft" type="submit">{% if chapter['resume_quiz'] %}Составить новый тест{% else %}Тест по этой главе{% endif %}</button>
       </form>
+      {% endif %}
       {% endif %}
     </li>{% endfor %}
   </ul>

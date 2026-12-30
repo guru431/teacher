@@ -17,7 +17,9 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Lock
 
+from app.db import checkpoint_deleted_data
 from app.errors import Conflict, NotFound
 
 log = logging.getLogger("teacher.deletion")
@@ -30,6 +32,7 @@ log = logging.getLogger("teacher.deletion")
 # никогда. Десять минут — с большим запасом на самое тяжёлое вложение (25 МБ)
 # по медленной CIFS; всё это время задание просто ждёт следующей уборки.
 FILE_MAY_APPEAR = timedelta(minutes=10)
+FILE_STAGING_LEASE = timedelta(hours=1)
 
 
 class LastParent(Conflict):
@@ -441,6 +444,8 @@ def delete_record(
         _remember_to_erase(conn, doomed, moment)
 
     erase_pending(conn, moment)
+    if kind in {"account", "child", "session"}:
+        checkpoint_deleted_data(conn)
 
 
 def _files_of(
@@ -490,9 +495,33 @@ def _remember_to_erase(
     for path in paths:
         conn.execute(
             "INSERT INTO pending_file_delete (path, created_at) VALUES (?, ?)"
-            " ON CONFLICT(path) DO UPDATE SET available_at = NULL",
+            " ON CONFLICT(path) DO UPDATE SET"
+            " created_at = excluded.created_at, available_at = NULL",
             (path, moment.isoformat()),
         )
+
+
+def register_file_lease(conn: sqlite3.Connection, path: Path, moment: datetime) -> None:
+    """Записать путь до копирования, чтобы уборка знала о нём после сбоя."""
+    with conn:
+        conn.execute(
+            "INSERT INTO pending_file_delete (path, created_at, available_at) VALUES (?, ?, ?)",
+            (str(path), moment.isoformat(), (moment + FILE_STAGING_LEASE).isoformat()),
+        )
+
+
+def publish_file_lease(
+    conn: sqlite3.Connection, path: str | Path, *, moment: datetime | None = None,
+) -> None:
+    """Снять регистрацию в транзакции, которая прикрепляет файл."""
+    stamp = moment.isoformat() if moment is not None else None
+    published = conn.execute(
+        "DELETE FROM pending_file_delete WHERE path = ? AND available_at IS NOT NULL"
+        " AND (? IS NULL OR available_at > ?)",
+        (str(path), stamp, stamp),
+    )
+    if moment is not None and published.rowcount != 1:
+        raise Conflict("Время загрузки файла истекло. Приложите его ещё раз.")
 
 
 def pending_erasures(conn: sqlite3.Connection, moment: datetime | None = None) -> int:
@@ -519,63 +548,70 @@ def _task_left_alone(conn: sqlite3.Connection, session_id: int) -> int | None:
 def erase_pending(
     conn: sqlite3.Connection, moment: datetime, *, limit: int = 200
 ) -> int:
-    """Стереть файлы из очереди. Возвращает число стёртых. Шара — с дедлайном.
+    """Стереть файлы из очереди с коротким дедлайном в запросном пути."""
+    removed, _ = _erase_batch(conn, moment, limit=limit)
+    return removed
 
-    Файлы лежат на CIFS, а это запросный путь: недоступная шара висит
-    бесконечно, и родитель, нажавший «удалить», ждал бы вместе с ней. Не
-    успели — задания остаются в очереди, и их подберёт ночная уборка
-    (`python -m app.media --purge`) или следующее удаление.
 
-    Имя пробы — по первому заданию очереди, а не общее «delete-files». С общим
-    вторая одновременная уборка молча пропускалась целиком, пока висела первая,
-    и её файлы не стирались даже при живой шаре. С именем по заданию блокируется
-    ровно повторный заход на ту же зависшую пачку — чего и хотели, — а список
-    имён не растёт без границы: успешные задания из очереди уходят.
+def drain_pending(conn: sqlite3.Connection, moment: datetime, *, budget: float) -> int:
+    """За ночной прогон попробовать каждое доступное задание один раз."""
+    from time import monotonic
 
-    Отсутствие файла закрывает задание не сразу (`FILE_MAY_APPEAR`). Пропущенный
-    дедлайн переноса оставляет поток, который допишет файл ПОСЛЕ того, как
-    очередь его не нашла: `missing_ok=True` считал это успехом, задание
-    исчезало, и оригинал появлялся на шаре уже ничьим.
-    """
+    due = monotonic() + budget
+    removed = 0
+    while (left := due - monotonic()) > 0:
+        count, complete = _erase_batch(conn, moment, timeout=left / 2, skip_tried=True)
+        removed += count
+        if not complete:
+            break
+    return removed
+
+
+def _erase_batch(
+    conn: sqlite3.Connection, moment: datetime, *, limit: int = 200,
+    timeout: float | None = None, skip_tried: bool = False,
+) -> tuple[int, bool]:
+    """Вернуть число удалённых записей и признак завершённой пачки."""
     from app.health import with_deadline
 
+    stamp = moment.isoformat()
     jobs = list(
         conn.execute(
             "SELECT id, path, created_at FROM pending_file_delete"
-            " WHERE available_at IS NULL OR available_at <= ?"
+            " WHERE (available_at IS NULL OR available_at <= ?)"
+            " AND (? = 0 OR last_try_at IS NULL OR last_try_at < ?)"
             " ORDER BY last_try_at IS NOT NULL, last_try_at, attempts, id LIMIT ?",
-            (moment.isoformat(), limit),
+            (stamp, skip_tried, stamp, limit),
         )
     )
     if not jobs:
-        return 0
+        return 0, False
     settled = (moment if moment.tzinfo else moment.replace(tzinfo=UTC)).astimezone(UTC) - FILE_MAY_APPEAR
+    done: set[int] = set()
+    attempted: set[int] = set()
+    stopped = False
+    lock = Lock()
 
-    def unlink_all() -> list[int]:
-        done: list[int] = []
+    def unlink_all() -> bool:
         for job in jobs:
-            # Каждый файл отдельно: один недоступный (права, полпути на мёртвой
-            # шаре) не должен оставить нетронутыми все следующие.
-            try:
-                Path(job["path"]).unlink()
-                done.append(job["id"])
-            except FileNotFoundError:
-                # Свежее задание оставляем: файла может ещё не быть.
-                try:
-                    created = datetime.fromisoformat(job["created_at"])
-                except ValueError:
-                    log.warning("неизвестная дата задания на стирание %s, оно останется в очереди", job["id"])
-                    continue
-                # Исторические метки SQLite хранят UTC без смещения.
-                if created.tzinfo is None:
-                    created = created.replace(tzinfo=UTC)
-                if created < settled:
-                    done.append(job["id"])
-            except OSError:
-                log.warning("файл удалённой записи не стёрся, останется в очереди")
-        return done
+            with lock:
+                if stopped:
+                    return False
+                attempted.add(job["id"])
+            if _erase_file(job, settled):
+                with lock:
+                    done.add(job["id"])
+        return True
 
-    erased = with_deadline(f"delete-files-{jobs[0]['id']}", unlink_all, [])
+    # При зависшем unlink не запускаем другой поток с тем же назначением.
+    if timeout is None:
+        complete = with_deadline("delete-files", unlink_all, False)
+    else:
+        complete = with_deadline("delete-files", unlink_all, False, timeout=timeout)
+    with lock:
+        stopped = True
+        erased = sorted(done)
+        left = sorted(attempted - done)
     removed = 0
     with conn:
         if erased:
@@ -583,16 +619,32 @@ def erase_pending(
             removed = conn.execute(
                 f"DELETE FROM pending_file_delete WHERE id IN ({marks})", erased
             ).rowcount
-        done = set(erased)
-        left = [job["id"] for job in jobs if job["id"] not in done]
         if left:
             marks = ", ".join("?" * len(left))
             conn.execute(
                 f"UPDATE pending_file_delete SET attempts = attempts + 1,"
                 f" last_try_at = ? WHERE id IN ({marks})",
-                (moment.isoformat(), *left),
+                (stamp, *left),
             )
-    return removed
+    return removed, complete
+
+
+def _erase_file(job: sqlite3.Row, settled: datetime) -> bool:
+    try:
+        Path(job["path"]).unlink()
+    except FileNotFoundError:
+        # У переноса мог закончиться срок ожидания, пока поток ещё работает.
+        try:
+            created = datetime.fromisoformat(job["created_at"])
+        except ValueError:
+            log.warning("неизвестная дата задания на стирание %s", job["id"])
+            return False
+        # Исторические метки SQLite хранят UTC без смещения.
+        return (created if created.tzinfo else created.replace(tzinfo=UTC)) < settled
+    except OSError:
+        log.warning("файл удалённой записи не стёрся, останется в очереди")
+        return False
+    return True
 
 
 def _is_child_account(conn: sqlite3.Connection, account_id: int) -> bool:

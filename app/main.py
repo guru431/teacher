@@ -260,7 +260,8 @@ def create_app() -> FastAPI:
         framed_by = "'self'" if BOOK_FILE.search(request.url.path) else "'none'"
         response.headers.setdefault(
             "Content-Security-Policy",
-            f"default-src 'self'; media-src 'self' blob:; frame-ancestors {framed_by}",
+            f"default-src 'self'; media-src 'self' blob:; frame-ancestors {framed_by}; "
+            "base-uri 'none'; form-action 'self'",
         )
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Referrer-Policy", "no-referrer")

@@ -559,15 +559,15 @@ def test_editing_the_statement_detaches_the_old_discussion(school):
     assert conn.execute("SELECT text FROM task WHERE id = ?", (task,)).fetchone()["text"] == "2+2"
 
 
-def test_two_requests_to_discuss_a_quiz_item_share_one_task(school, monkeypatch):
+def test_two_requests_to_discuss_a_quiz_item_share_one_task(school, conn_factory, monkeypatch):
     """Два одновременных «Разобрать» заводили две задачи на один вопрос.
 
     Оба запроса видели пустую ссылку, оба звали `add_task`, и второй `UPDATE`
     затирал первый: в базе оставалась задача, на которую не ссылалось ничего.
-    Гонка воспроизводится так: пока первый запрос заводит задачу, второй
-    успевает завести свою и записать ссылку.
     """
-    import app.tutor.store as tutor_store
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
     from app.tutor.homework import task_for_quiz_item
 
     conn, subject = school["conn"], school["subject"]
@@ -578,20 +578,17 @@ def test_two_requests_to_discuss_a_quiz_item_share_one_task(school, monkeypatch)
     )
     [item] = quiz_items(conn, make_quiz(conn, 1, subject, NOW))
 
-    original = tutor_store.add_task
-    rival = {}
+    with pytest.raises(Invalid):
+        task_for_quiz_item(conn, item["id"], 1, NOW)
+    assert answer_quiz_item(conn, item["id"], 1, "5", TODAY) is False
+    ready = Barrier(2, timeout=1)
 
-    def racing_add_task(*args, **kwargs):
-        if not rival:
-            rival["task"] = original(*args, **kwargs)
-            conn.execute(
-                "UPDATE quiz_item SET discussion_task_id = ? WHERE id = ?",
-                (rival["task"], item["id"]),
-            )
-            conn.commit()
-        return original(*args, **kwargs)
+    def discuss(_):
+        with conn_factory() as other:
+            ready.wait()
+            return task_for_quiz_item(other, item["id"], 1, NOW)
 
-    monkeypatch.setattr(tutor_store, "add_task", racing_add_task)
-
-    assert task_for_quiz_item(conn, item["id"], 1, NOW) == rival["task"]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.map(discuss, range(2))
+    assert first == second
     assert conn.execute("SELECT COUNT(*) FROM task").fetchone()[0] == 1

@@ -127,8 +127,9 @@ def standing(conn: sqlite3.Connection, child_id: int, today: date) -> Standing:
     # Граница недели — момент местной полуночи понедельника.
     monday = today - timedelta(days=today.isoweekday() - 1)
     family_done = conn.execute(
-        "SELECT COUNT(*) FROM session WHERE outcome = 'solved' AND ended_at >= ?",
-        (day_starts_at(monday),),
+        "SELECT COUNT(*) FROM session WHERE outcome = 'solved'"
+        " AND outcome_source IN ('checked', 'self_report') AND ended_at >= ? AND ended_at < ?",
+        (day_starts_at(monday), day_starts_at(monday + timedelta(days=7))),
     ).fetchone()[0]
 
     points = (

@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}Сверка оглавления · {{ book['title'] }}{% endblock %}
 {% macro chapter_label(chapter) -%}
-  {% if chapter['number'] %}§ {{ chapter['number'] }} · {% endif %}{{ chapter['title'] }}
+  {% if chapter['number'] %}{% if chapter['number'].isdigit() %}§ {% endif %}{{ chapter['number'] }} · {% endif %}{{ chapter['title'] }}
   {%- if chapter['page_from'] is not none %} · листы {{ chapter['page_from'] }}{% if chapter['page_to'] and chapter['page_to'] != chapter['page_from'] %}–{{ chapter['page_to'] }}{% endif %}{% endif %}
 {%- endmacro %}
 {% block content %}
@@ -21,9 +21,12 @@
     <li>
       <p><strong>{{ chapter_label(row.old) }}</strong>{% if row.old['is_current'] %} · была текущей{% endif %}</p>
       {% if row.match %}
-      <p>В новом оглавлении · {{ chapter_label(row.match) }}{% if row.match['is_current'] %} · текущая{% endif %}</p>
+      <p>{{ 'Связана с главой' if row.linked else 'Предложенное соответствие' }} · {{ chapter_label(row.match) }}{% if row.match['is_current'] %} · текущая{% endif %}</p>
       {% elif book['parse_status'] == 'done' %}
       <p class="warn-inline">Соответствие не найдено</p>
+      {% if row.plans or row.old['is_current'] or row.old['chapter_id'] == book['last_chapter_id'] and book['last_chapter_id'] is not none %}
+      <p class="warn-inline">Выберите соответствие, чтобы сохранить планы, закладку и текущую отметку этой главы.</p>
+      {% endif %}
       {% endif %}
       {% if row.plans %}
       <ul>
@@ -46,7 +49,7 @@
   {% endif %}
   {% if review.comparisons and review.candidates %}
   <h2>Сопоставить главы вручную</h2>
-  <p>Планы, закладка и текущая отметка перейдут на выбранную главу. История занятий останется связана с прежней главой.</p>
+  <p>При подтверждении оглавления планы, закладка и текущая отметка перейдут на выбранную главу. История занятий останется связана с прежней главой.</p>
   <form class="compact-form" method="post" action="{{ base }}/parent/textbooks/{{ book['id'] }}/outline-review/map">
     <input type="hidden" name="stamp" value="{{ review.stamp }}">
     <label class="field field-wide">
@@ -72,6 +75,9 @@
   {% endif %}
   <form method="post" action="{{ base }}/parent/textbooks/{{ book['id'] }}/confirm-outline">
     <input type="hidden" name="stamp" value="{{ review.stamp }}">
+    {% if review.comparisons|selectattr('match')|rejectattr('linked')|list %}
+    <p class="muted">Подтверждение применит предложенные соответствия. Перед сохранением проверьте главы.</p>
+    {% endif %}
     <button class="button button-primary" type="submit">Оглавление и текущая глава проверены</button>
   </form>
 </section>

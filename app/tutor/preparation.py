@@ -77,6 +77,7 @@ def preparation(conn: sqlite3.Connection, child_id: int, mark_id: int) -> tuple:
         ")"
         " SELECT ch.id, ch.title, b.title AS book_title, pc.reviewed_at, m.level, m.due_date,"
         " b.outline_needs_review OR ch.outline_retired AS outline_blocked,"
+        " ch.outline_retired AND NOT b.outline_needs_review AS chapter_missing,"
         " r.id AS resume_quiz, r.answered AS resume_answered, r.questions AS resume_questions,"
         " (SELECT COUNT(*) FROM results WHERE chapter_id = ch.id AND answered = questions) AS tests_done"
         " FROM preparation_chapter pc JOIN chapter ch ON ch.id = pc.chapter_id"

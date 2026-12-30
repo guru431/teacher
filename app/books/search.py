@@ -27,11 +27,13 @@ import re
 import socket
 import sqlite3
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from io import BytesIO
 from pathlib import Path
 from typing import Iterator
 
@@ -51,6 +53,9 @@ DOWNLOAD_TIMEOUT = 60
 # Без User-Agent каталог отвечает отказом.
 AGENT = "Mozilla/5.0 (compatible; teacher/1.0)"
 MAX_CANDIDATES = 10
+MAX_HTML_BYTES = 2 * 1024 * 1024
+MAX_COMPANION_PARTS = 6
+COMPANION_TIMEOUT = 120
 # Пустышка в килобайт и подменённый архив на гигабайт одинаково не учебник.
 MIN_PDF_BYTES = 100 * 1024
 MAX_PDF_BYTES = 200 * 1024 * 1024
@@ -135,12 +140,7 @@ def direct_files(page: str) -> list[str]:
     Порядок важен: у издания в двух частях первая кнопка — первая часть, и
     родитель выбирает по этому порядку.
     """
-    seen: list[str] = []
-    for found in _FILE.findall(page):
-        url = html.unescape(found)
-        if url not in seen:
-            seen.append(url)
-    return seen
+    return list(dict.fromkeys(html.unescape(found) for found in _FILE.findall(page)))
 
 
 def _fetch_text(url: str, data: bytes | None = None) -> str:
@@ -154,7 +154,10 @@ def _fetch_text(url: str, data: bytes | None = None) -> str:
         with _opener().open(request, timeout=SEARCH_TIMEOUT) as answer:
             # Кодировку каталог объявляет не всегда; «сломанные» байты заменяются,
             # а не роняют поиск целиком.
-            return answer.read().decode("utf-8", errors="replace")
+            page = answer.read(MAX_HTML_BYTES + 1)
+            if len(page) > MAX_HTML_BYTES:
+                raise Invalid("Страница каталога слишком большая. Приложите файл сами.")
+            return page.decode("utf-8", errors="replace")
     except (OSError, http.client.HTTPException) as error:
         log.warning("каталог не ответил (%s)", type(error).__name__)
         raise Invalid(
@@ -293,6 +296,20 @@ class Look:
     isbn_matches: bool
 
 
+def _web_url(url: str) -> urllib.parse.ParseResult | None:
+    try:
+        parsed = urllib.parse.urlparse(url)
+        port = parsed.port
+    except ValueError:
+        return None
+    if (
+        parsed.scheme not in ("http", "https") or not parsed.hostname
+        or parsed.username is not None or parsed.password is not None or port == 0
+    ):
+        return None
+    return parsed
+
+
 def from_catalogue(url: str) -> bool:
     """Адрес принадлежит каталогу — ему самому или его зеркалу файлов.
 
@@ -305,7 +322,10 @@ def from_catalogue(url: str) -> bool:
     Окно между проверкой имени и соединением этот список больше не закрывает —
     его закрывает `_connect_public`, проверяющий адрес в момент подключения.
     """
-    host = (urllib.parse.urlparse(url).hostname or "").casefold()
+    parsed = _web_url(url)
+    if parsed is None:
+        return False
+    host = parsed.hostname.casefold()
     return any(host == known or host.endswith(f".{known}") for known in CATALOGUE_HOSTS)
 
 
@@ -342,11 +362,9 @@ def _mentions_isbn(page: str, isbn: str) -> bool:
 def _public_address(text: str) -> bool:
     """Адрес смотрит наружу. Приватный, петлевой, link-local, зарезервированный — нет."""
     address = ipaddress.ip_address(text)
-    return not (
-        address.is_private
-        or address.is_loopback
-        or address.is_link_local
-        or address.is_reserved
+    address = getattr(address, "ipv4_mapped", None) or address
+    return address.is_global and not (
+        address.is_multicast or address.is_reserved or getattr(address, "is_site_local", False)
     )
 
 
@@ -360,14 +378,14 @@ def is_public_url(url: str) -> bool:
     `_connect_public` — там адрес и проверяется, и используется. Здесь остаётся
     понятный отказ родителю до всякой сети.
     """
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+    parsed = _web_url(url)
+    if parsed is None:
         return False
     try:
         infos = socket.getaddrinfo(parsed.hostname, None)
     except (socket.gaierror, UnicodeError):
         return False
-    return all(_public_address(info[4][0]) for info in infos)
+    return bool(infos) and all(_public_address(info[4][0]) for info in infos)
 
 
 def _connect_public(address, *args, **kwargs) -> socket.socket:
@@ -379,10 +397,10 @@ def _connect_public(address, *args, **kwargs) -> socket.socket:
     """
     host, port = address[0], address[1]
     failure: OSError | None = None
-    for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM):
-        found = info[4][0]
-        if not _public_address(found):
-            raise Invalid("Ссылка ведёт на адрес внутри дома — такой файл не скачиваем.")
+    addresses = [info[4][0] for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
+    if any(not _public_address(found) for found in addresses):
+        raise Invalid("Ссылка ведёт на адрес внутри дома — такой файл не скачиваем.")
+    for found in addresses:
         try:
             return socket.create_connection((found, port), *args, **kwargs)
         except OSError as error:
@@ -419,6 +437,19 @@ class _PublicHTTPSHandler(urllib.request.HTTPSHandler):
 class PublicOnlyRedirects(urllib.request.HTTPRedirectHandler):
     """Проверяет адрес на каждом переходе."""
 
+    max_redirections = 5
+
+    def http_error_302(self, request, fp, code, msg, headers):
+        # urllib дочитывает тело целиком перед переходом. На каждое
+        # соединение здесь отдельный запрос, поэтому достаточно закрыть его.
+        fp.close()
+        try:
+            return super().http_error_302(request, BytesIO(), code, msg, headers)
+        except ValueError as error:
+            raise Invalid("Ссылка перенаправляет на некорректный адрес.") from error
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
     def redirect_request(self, request, fp, code, msg, headers, newurl):
         if not is_public_url(newurl):
             raise Invalid(
@@ -451,22 +482,26 @@ def _opener() -> urllib.request.OpenerDirector:
     открывавшей страницу книги. Редирект проверяется по ссылке, а соединение
     использует проверенный адрес.
     """
-    opener = urllib.request.build_opener(
+    opener = urllib.request.OpenerDirector()
+    for handler in (
         urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
-        PublicOnlyRedirects,
-        _PublicHTTPHandler,
-        _PublicHTTPSHandler,
-        # Прямое подключение сохраняет контроль над адресом назначения.
-        urllib.request.ProxyHandler({}),
-    )
+        PublicOnlyRedirects(),
+        _PublicHTTPHandler(),
+        _PublicHTTPSHandler(),
+        urllib.request.HTTPDefaultErrorHandler(),
+        urllib.request.HTTPErrorProcessor(),
+    ):
+        opener.add_handler(handler)
     opener.addheaders = [("User-Agent", AGENT)]
     return opener
 
 
 def _same_site(first: str, second: str) -> bool:
     """Оба адреса принадлежат одному из известных доменов каталога."""
-    first_host = (urllib.parse.urlparse(first).hostname or "").casefold()
-    second_host = (urllib.parse.urlparse(second).hostname or "").casefold()
+    first_url, second_url = _web_url(first), _web_url(second)
+    if first_url is None or second_url is None:
+        return False
+    first_host, second_host = first_url.hostname.casefold(), second_url.hostname.casefold()
     return any(
         (first_host == known or first_host.endswith(f".{known}"))
         and (second_host == known or second_host.endswith(f".{known}"))
@@ -496,7 +531,18 @@ def _page_beside(url: str, page_url: str) -> str:
     return page_at._replace(scheme=file_at.scheme, netloc=file_at.netloc).geturl()
 
 
-def fetch_pdf_to(url: str, target: Path, *, page_url: str | None = None) -> int:
+def _remaining(deadline: float | None, limit: float) -> float:
+    if deadline is None:
+        return limit
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise Invalid("Истекло время скачивания частей. Выберите нужную часть отдельно.")
+    return min(limit, remaining)
+
+
+def fetch_pdf_to(
+    url: str, target: Path, *, page_url: str | None = None, deadline: float | None = None,
+) -> int:
     """Скачать PDF по ссылке в файл. Возвращает размер. Сетевой вызов.
 
     `page_url` — страница книги, с которой взята ссылка. Каталог отдаёт файл
@@ -521,18 +567,27 @@ def fetch_pdf_to(url: str, target: Path, *, page_url: str | None = None) -> int:
         if page_url:
             # Открываем страницу книги ровно за cookie: тело не нужно.
             with opener.open(
-                urllib.request.Request(page_url, headers=headers), timeout=SEARCH_TIMEOUT
+                urllib.request.Request(page_url, headers=headers),
+                timeout=_remaining(deadline, SEARCH_TIMEOUT),
             ):
                 pass
             headers["Referer"] = page_url
 
         request = urllib.request.Request(url, headers=headers)
-        with opener.open(request, timeout=DOWNLOAD_TIMEOUT) as answer, target.open("wb") as file:
+        with (
+            opener.open(request, timeout=_remaining(deadline, DOWNLOAD_TIMEOUT)) as answer,
+            target.open("wb") as file,
+        ):
             head = answer.read(8)
             check_pdf(head, answer.headers.get("Content-Type", ""))
             file.write(head)
             size = len(head)
-            while chunk := answer.read(1 << 20):
+            read = getattr(answer, "read1", answer.read)
+            while True:
+                _remaining(deadline, DOWNLOAD_TIMEOUT)
+                chunk = read(1 << 20)
+                if not chunk:
+                    break
                 size += len(chunk)
                 if size > MAX_PDF_BYTES:
                     raise Invalid("Файл больше 200 МБ — это не школьный учебник.")
@@ -541,6 +596,7 @@ def fetch_pdf_to(url: str, target: Path, *, page_url: str | None = None) -> int:
             # в объявленной длине ответа остались непрочитанные байты.
             if getattr(answer, "length", None):
                 raise Invalid("Файл скачался не полностью. Попробуйте ещё раз.")
+            _remaining(deadline, DOWNLOAD_TIMEOUT)
     except (OSError, http.client.HTTPException) as error:
         log.warning("файл не скачался (%s)", type(error).__name__)
         raise Invalid("Файл по этой ссылке не скачался. Попробуйте другой.") from error
@@ -585,11 +641,13 @@ def attach_from_url(
 
 
 @contextmanager
-def _staged_pdf(conn: sqlite3.Connection, url: str, page_url: str | None) -> Iterator[Path]:
+def _staged_pdf(
+    conn: sqlite3.Connection, url: str, page_url: str | None, *, deadline: float | None = None,
+) -> Iterator[Path]:
     database = Path(conn.execute("PRAGMA database_list").fetchone()["file"])
     with tempfile.TemporaryDirectory(prefix="book-download-", dir=database.parent) as temp:
         staged = Path(temp) / "download.pdf"
-        fetch_pdf_to(url, staged, page_url=page_url)
+        fetch_pdf_to(url, staged, page_url=page_url, deadline=deadline)
         yield staged
 
 
@@ -599,8 +657,12 @@ def attach_companion_parts(
     *, kind: str, page_url: str, companion_of: int | None,
 ) -> None:
     """Опубликовать все части только после проверки, разбора и копирования PDF."""
+    from app.clock import now
+    from app.deletion import publish_file_lease
     from app.textbooks.store import add_textbook, copy_pdf, discard_files, identity_of, read_pdf, save_pdf_text
 
+    if not 1 <= len(parts) <= MAX_COMPANION_PARTS:
+        raise Invalid(f"За раз можно приложить до {MAX_COMPANION_PARTS} частей. Выберите нужную часть.")
     subject_identity = record_identity(conn, "subject", subject_id)
     companion_identity = None
     companion_version = None
@@ -615,13 +677,15 @@ def attach_companion_parts(
 
     prepared = []
     copied = []
+    deadline = time.monotonic() + COMPANION_TIMEOUT
     try:
         for title, url in parts:
-            with _staged_pdf(conn, url, page_url) as staged:
+            with _staged_pdf(conn, url, page_url, deadline=deadline) as staged:
                 target, pages = copy_pdf(conn, staged, files_root, moment, prefix="companion")
                 copied.append(target)
                 prepared.append((title, target, pages, read_pdf(staged)))
 
+        _remaining(deadline, COMPANION_TIMEOUT)
         with conn:
             conn.execute("BEGIN IMMEDIATE")
             if subject_identity != record_identity(conn, "subject", subject_id):
@@ -635,6 +699,7 @@ def attach_companion_parts(
                 ):
                     raise Conflict("Учебник изменился. Подберите тетрадь для нового издания.")
             for title, target, pages, parsed in prepared:
+                publish_file_lease(conn, target, moment=now())
                 book_id = add_textbook(conn, subject_id, title, kind=kind, commit=False)
                 conn.execute(
                     "UPDATE textbook SET file_path = ?, page_count = ?, companion_of = ?,"
@@ -644,5 +709,5 @@ def attach_companion_parts(
                 )
                 save_pdf_text(conn, book_id, parsed, moment)
     except BaseException:
-        discard_files(conn, copied, moment)
+        discard_files(conn, copied)
         raise

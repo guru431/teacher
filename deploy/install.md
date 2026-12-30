@@ -19,16 +19,20 @@ python3 -m venv /opt/teacher/.venv
 
 ## Службы и первый вход
 
+Подготовьте `TEACHER_BACKUP_DIR` заранее. Если копии лежат на отдельном диске или сетевой шаре, задайте его точку монтирования в `TEACHER_BACKUP_MOUNT`. В drop-in обоих юнитов укажите `RequiresMountsFor=` для используемых монтирований. При изменении путей добавьте каталоги БД, файлов и копий в `ReadWritePaths=`. Если стандартные каталоги отсутствуют, сбросьте стандартный список пустой строкой `ReadWritePaths=` и перечислите фактические пути следующей строкой.
+
 ```sh
 sudo install -m 0644 /opt/teacher/deploy/teacher-web.service /opt/teacher/deploy/teacher-backup.service /opt/teacher/deploy/teacher-backup.timer /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now teacher-web.service teacher-backup.timer
 ```
 
-При старте веб-служба применяет миграции. После запуска создайте первого взрослого. Оболочка с правами root читает файл настроек и передаёт переменные процессу учётной записи сервиса.
+При старте веб-служба применяет миграции. После запуска создайте первого взрослого. Временный юнит читает тот же файл настроек и запускает команду от имени службы.
 
 ```sh
-sudo sh -c 'set -a; . /etc/teacher/teacher.env; set +a; exec runuser -u teacher -g www-data -- /opt/teacher/.venv/bin/python -m app.accounts --add-parent parent'
+sudo systemd-run --quiet --wait --pty --collect --uid=teacher --gid=www-data \
+  --property=EnvironmentFile=/etc/teacher/teacher.env --working-directory=/opt/teacher \
+  /opt/teacher/.venv/bin/python -m app.accounts --add-parent parent
 sudo systemctl start teacher-backup.service
 ```
 

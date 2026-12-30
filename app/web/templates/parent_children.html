@@ -132,6 +132,7 @@
       </summary>
       <form class="compact-form" method="post" action="{{ base }}/parent/accounts">
         <input type="hidden" name="role" value="parent">
+        {% include "current_password.html" %}
         <label class="field">
           <span class="field-label">Логин</span>
           <input name="login" autocomplete="off" maxlength="64" required>
@@ -166,6 +167,7 @@
               <summary class="link-quiet">Пароль</summary>
               <form class="compact-form" method="post" action="{{ base }}/parent/accounts/password">
                 <input type="hidden" name="account_id" value="{{ account['id'] }}">
+                {% include "current_password.html" %}
                 <label class="field">
                   <span class="field-label">Новый пароль</span>
                   <input name="password" type="password" autocomplete="new-password" required>
@@ -185,6 +187,24 @@
     </table>
   </div>
 </section>
+
+<details class="section-block">
+  <summary>Учителя</summary>
+  {% for teacher in teachers %}
+  <form class="inline-form" method="post" action="{{ base }}/parent/teachers/edit">
+    <input type="hidden" name="teacher_id" value="{{ teacher['id'] }}">
+    <label class="field">Полное имя <input name="full_name" value="{{ teacher['full_name'] }}" maxlength="160" required></label>
+    <label class="field">Короткая подпись <input name="short_name" value="{{ teacher['short_name'] or '' }}" maxlength="80"></label>
+    <button class="button button-soft button-tiny" type="submit">Сохранить</button>
+    <a class="link-quiet" href="{{ base }}/parent/delete/teacher/{{ teacher['id'] }}">Удалить</a>
+  </form>
+  {% endfor %}
+  <form class="inline-form" method="post" action="{{ base }}/parent/teachers">
+    <label class="field">Полное имя <input name="full_name" maxlength="160" required></label>
+    <label class="field">Короткая подпись <input name="short_name" maxlength="80"></label>
+    <button class="button button-soft button-tiny" type="submit">Добавить учителя</button>
+  </form>
+</details>
 
 <section class="section-block" aria-labelledby="service-title">
   <div class="section-heading">

@@ -1,6 +1,9 @@
 """Эксплуатация: кэш страниц, готовность и резервные копии."""
 
+import os
 import re
+import sqlite3
+import stat
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from shutil import copyfile
@@ -88,6 +91,8 @@ def test_pages_carry_the_security_headers(client):
 
     assert "default-src 'self'" in headers["content-security-policy"]
     assert "frame-ancestors 'none'" in headers["content-security-policy"]
+    assert "base-uri 'none'" in headers["content-security-policy"]
+    assert "form-action 'self'" in headers["content-security-policy"]
     assert headers["x-content-type-options"] == "nosniff"
     # То же значение, что уже ставит vhost: два источника не должны спорить.
     assert headers["referrer-policy"] == "no-referrer"
@@ -159,6 +164,7 @@ def fresh_backup(client):
     from app.config import get_settings
 
     settings = get_settings()
+    settings.backup_dir.mkdir(parents=True)
     backup_database(settings.db_path, settings.backup_dir, now())
     return settings
 
@@ -221,6 +227,28 @@ def test_ready_notices_missing_migrations(client, settings_env, tmp_path, fresh_
     problems = _problems(settings_env, fresh, backup_dir=fresh_backup.backup_dir)
 
     assert "migrations" in problems
+
+
+def test_ready_does_not_create_a_database(tmp_path):
+    from app.health import _database_problem
+
+    missing = tmp_path / "missing" / "teacher.db"
+    assert _database_problem(missing, MIGRATIONS) == "database"
+    assert not missing.parent.exists()
+
+
+def test_ready_rejects_read_only_database(tmp_path, migrated_template):
+    from app.health import _database_problem
+
+    readonly = tmp_path / "readonly.db"
+    copyfile(migrated_template, readonly)
+    readonly.chmod(stat.S_IREAD)
+    try:
+        if os.name == "posix" and os.geteuid() == 0:
+            pytest.skip("root пишет в файл с только читаемыми битами режима")
+        assert _database_problem(readonly, MIGRATIONS) == "database"
+    finally:
+        readonly.chmod(stat.S_IREAD | stat.S_IWRITE)
 
 
 def test_readiness_rejects_an_empty_migration_set_and_a_newer_db(client, tmp_path):
@@ -384,7 +412,9 @@ def test_backup_is_a_readable_copy_with_the_same_data(tmp_path):
     add_child(conn, "Миша", grade=5, login="uch34", password="пароль-ученика", now=NOW)
     conn.close()
 
-    copy_path = backup_database(source, tmp_path / "backups", STAMP)
+    dest = tmp_path / "backups"
+    dest.mkdir()
+    copy_path = backup_database(source, dest, STAMP)
 
     assert copy_path.name == "teacher-20260820-030000.db"
     assert verify_backup(copy_path) == len(list(MIGRATIONS.glob("*.sql")))
@@ -399,6 +429,7 @@ def test_backup_keeps_only_recent_copies(tmp_path):
     migrate(conn, MIGRATIONS)
     conn.close()
     dest = tmp_path / "backups"
+    dest.mkdir()
 
     for day in range(1, 6):
         backup_database(source, dest, STAMP.replace(day=day), keep_days=3)
@@ -422,6 +453,7 @@ def test_a_failed_cleanup_does_not_fail_a_finished_backup(tmp_path, monkeypatch)
     migrate(conn, MIGRATIONS)
     conn.close()
     dest = tmp_path / "backups"
+    dest.mkdir()
     old = backup_database(source, dest, STAMP.replace(day=1), keep_days=3)
 
     real_unlink = Path.unlink
@@ -445,6 +477,7 @@ def test_failed_backup_transfer_preserves_both_existing_copies(
     source = tmp_path / "teacher.db"
     copyfile(migrated_template, source)
     dest = tmp_path / "backups"
+    dest.mkdir()
     retained = {
         backup_database(source, dest, STAMP - timedelta(days=1)),
         backup_database(source, dest, STAMP),
@@ -496,6 +529,7 @@ def test_backup_never_opens_sqlite_in_the_destination(tmp_path, monkeypatch):
     migrate(conn, MIGRATIONS)
     conn.close()
     dest = tmp_path / "share"
+    dest.mkdir()
     opened: list[str] = []
     real_connect = sqlite_module.connect
 
@@ -524,6 +558,7 @@ def test_two_copies_of_the_same_second_do_not_share_a_working_file(tmp_path, mon
     migrate(conn, MIGRATIONS)
     conn.close()
     dest = tmp_path / "backups"
+    dest.mkdir()
     working: list[str] = []
     real_copyfile = shutil.copyfile
 
@@ -550,6 +585,85 @@ def test_unreadable_copy_is_rejected(tmp_path):
         verify_backup(fake)
 
 
+def test_backup_requires_a_provisioned_destination(tmp_path, migrated_template, monkeypatch):
+    dest = tmp_path / "remote-mount" / "backups"
+    with pytest.raises(FileNotFoundError):
+        backup_database(migrated_template, dest, STAMP)
+    assert not dest.parent.exists()
+
+    dest.mkdir(parents=True)
+    monkeypatch.setenv("TEACHER_BACKUP_MOUNT", str(dest.parent))
+    with pytest.raises(OSError, match="не смонтировано"):
+        backup_database(migrated_template, dest, STAMP)
+    assert not list(dest.iterdir())
+
+
+def test_copied_pdf_has_a_fresh_unpublished_lease(tmp_path, migrated_template, monkeypatch):
+    from contextlib import closing
+
+    from app.deletion import FILE_STAGING_LEASE, erase_pending
+    from app.textbooks import store as textbooks
+    from conftest import PDF_BYTES
+
+    db_path = tmp_path / "teacher.db"
+    copyfile(migrated_template, db_path)
+    source = tmp_path / "input.pdf"
+    source.write_bytes(PDF_BYTES)
+    monkeypatch.setattr(textbooks, "now", lambda: NOW)
+
+    with closing(connect(db_path)) as conn:
+        path, pages = textbooks.copy_pdf(
+            conn, source, tmp_path / "files", NOW - timedelta(minutes=12), prefix="test",
+        )
+        lease = conn.execute("SELECT * FROM pending_file_delete WHERE path = ?", (str(path),)).fetchone()
+        assert pages == 1
+        assert lease["created_at"] == NOW.isoformat()
+        assert lease["available_at"] == (NOW + FILE_STAGING_LEASE).isoformat()
+        assert erase_pending(conn, NOW) == 0
+        assert erase_pending(conn, NOW + FILE_STAGING_LEASE) == 1
+    assert not path.exists()
+
+
+def test_backup_removes_only_abandoned_work(tmp_path, migrated_template):
+    source = tmp_path / "teacher.db"
+    copyfile(migrated_template, source)
+    dest = tmp_path / "backups"
+    dest.mkdir()
+    staging = tmp_path / ".backup-a1235678"
+    staging.mkdir()
+    old = STAMP - timedelta(hours=2)
+    os.utime(staging, (old.timestamp(), old.timestamp()))
+    partial = dest / "teacher-20260820-010000.db.a1b2c3d4.part"
+    other = dest / "teacher-20260820-010000.db.notes.part"
+    recent = dest / "teacher-20260820-025900.db.a1b2c3d4.part"
+    for path in (partial, other, recent):
+        path.touch()
+
+    backup_database(source, dest, STAMP)
+
+    assert not staging.exists() and not partial.exists()
+    assert other.is_file() and recent.is_file()
+
+
+def test_backup_diagnostics_detect_dangling_fk_and_stale_external_index(tmp_path, caplog):
+    path = tmp_path / "backup.db"
+    with sqlite3.connect(path) as conn:
+        conn.executescript(
+            "CREATE TABLE schema_migrations (name TEXT);"
+            "INSERT INTO schema_migrations VALUES ('001');"
+            "CREATE TABLE chapter (id INTEGER PRIMARY KEY, text TEXT);"
+            "CREATE VIRTUAL TABLE chapter_fts USING fts5(text, content='chapter', content_rowid='id');"
+            "CREATE TABLE topic (chapter_id INTEGER REFERENCES chapter(id));"
+            "INSERT INTO chapter VALUES (1, 'source text');"
+            "INSERT INTO topic VALUES (2);"
+        )
+    conn.close()
+    assert verify_backup(path) == 1
+    assert "внешние ключи" in caplog.text and "chapter_fts" in caplog.text
+    with pytest.raises(BackupBroken):
+        verify_backup(path, strict=True)
+
+
 def test_migration_makes_a_copy_before_touching_a_filled_database(tmp_path):
     database = tmp_path / "teacher.db"
     conn = connect(database)
@@ -562,7 +676,9 @@ def test_migration_makes_a_copy_before_touching_a_filled_database(tmp_path):
     conn.commit()
     add_child(conn, "Миша", grade=5, login="uch35", password="пароль-ученика", now=NOW)
 
-    fresh = migrate(conn, MIGRATIONS, backup_dir=tmp_path / "backups")
+    dest = tmp_path / "backups"
+    dest.mkdir()
+    fresh = migrate(conn, MIGRATIONS, backup_dir=dest)
 
     # Список не зашит: он растёт с каждой новой миграцией, а проверяется здесь
     # именно копия, сделанная до первой применяемой.
@@ -585,6 +701,7 @@ def test_backup_cli_and_startup_migration_share_the_configured_limit(
 
     source = settings_env / "teacher.db"
     dest = settings_env / "share"
+    dest.mkdir()
     monkeypatch.setenv("TEACHER_BACKUP_DIR", str(dest))
     monkeypatch.setenv("TEACHER_BACKUP_MAX_COPIES", "2")
     monkeypatch.setattr(clock, "now", lambda: STAMP)
@@ -652,6 +769,33 @@ def test_failed_migration_leaves_no_half_applied_schema(tmp_path):
     assert applied == {"001_ok.sql"}
 
 
+def test_failed_migration_retry_preserves_recovery_copies(tmp_path, migrated_template, monkeypatch):
+    from app import clock
+
+    source = tmp_path / "teacher.db"
+    copyfile(migrated_template, source)
+    dest = tmp_path / "backups"
+    dest.mkdir()
+    healthy = backup_database(source, dest, STAMP - timedelta(days=1))
+    pending = tmp_path / "pending"
+    pending.mkdir()
+    (pending / "999_first.sql").write_text("CREATE TABLE probe (id INTEGER);", encoding="utf-8")
+    (pending / "999_second.sql").write_text("SELECT * FROM missing_table;", encoding="utf-8")
+
+    for retry in range(5):
+        monkeypatch.setattr(clock, "now", lambda: STAMP + timedelta(seconds=retry))
+        conn = connect(source)
+        try:
+            with pytest.raises(sqlite3.OperationalError, match="missing_table"):
+                migrate(conn, pending, backup_dir=dest, backup_max_copies=2)
+        finally:
+            conn.close()
+
+    assert healthy.is_file()
+    assert len(list(dest.glob("teacher-*.db"))) == 3
+    assert len(list(dest.glob("*-999_second.db"))) == 1
+
+
 def test_migration_backups_are_pruned_by_the_same_rule(tmp_path, monkeypatch, capsys):
     """Страховочные копии перед миграциями лежат НЕ в каталоге назначения.
 
@@ -674,6 +818,8 @@ def test_migration_backups_are_pruned_by_the_same_rule(tmp_path, monkeypatch, ca
 
     local = data / "backups"
     share = tmp_path / "share"
+    local.mkdir()
+    share.mkdir()
     for day in (1, 2, 3):
         backup_database(source, local, STAMP.replace(day=day), label="before-014")
 

@@ -15,6 +15,7 @@
 """
 
 import logging
+import os
 import sqlite3
 import threading
 from collections.abc import Callable
@@ -23,8 +24,7 @@ from pathlib import Path
 from time import monotonic
 from typing import TypeAlias, TypeVar
 
-from app.backup import stamp_of
-from app.db import connect
+from app.backup import check_backup_directory, stamp_of
 
 # (сколько копий, возраст свежайшей в часах)
 BackupState: TypeAlias = tuple[int, float | None]
@@ -110,12 +110,15 @@ def with_deadline(
 
 def _database_problem(db_path: Path, migrations_dir: Path) -> str | None:
     try:
-        conn = connect(db_path)
+        # mode=rw не создаёт БД. SQLite может всё же открыть файлы WAL в
+        # read-only режиме, поэтому проверяем запись на обоих уровнях.
+        os.close(os.open(db_path, os.O_RDWR))
+        conn = sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=rw", uri=True, timeout=0.25)
     except (OSError, sqlite3.Error):
         return "database"
     try:
-        conn.execute("SELECT 1").fetchone()
-        applied = {row["name"] for row in conn.execute("SELECT name FROM schema_migrations")}
+        applied = {row[0] for row in conn.execute("SELECT name FROM schema_migrations")}
+        conn.execute("UPDATE schema_migrations SET name = name WHERE 0")
     except sqlite3.Error:
         return "database"
     finally:
@@ -166,10 +169,11 @@ def _read_backup_state(backup_dir: Path, moment: datetime) -> BackupState:
     каталог.
     """
     try:
+        check_backup_directory(backup_dir)
         found = list(backup_dir.iterdir())
     except FileNotFoundError:
         return 0, None
-    stamps = sorted(stamp for path in found if (stamp := stamp_of(path)) is not None)
+    stamps = sorted(stamp for path in found if (stamp := stamp_of(path)) is not None and path.is_file())
     if not stamps:
         return 0, None
     return len(stamps), (moment - stamps[-1]).total_seconds() / 3600

@@ -723,7 +723,11 @@ def _refuse_occupied(
         lesson
         for lesson in day_schedule(conn, child_id, date.fromisoformat(day), with_cancelled=False)
         if lesson.lesson_no == lesson_no
-        and not (moving is not None and lesson.slot_id == moving and day == origin_day)
+        and not (
+            moving is not None
+            and lesson.slot_id == moving
+            and (lesson.origin_date or day) == origin_day
+        )
     ]
     if occupied:
         raise Conflict(

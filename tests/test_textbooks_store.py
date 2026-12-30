@@ -61,6 +61,89 @@ def test_current_chapter_is_unique_per_textbook(conn, subject_id):
     assert marked["n"] == 1
 
 
+def test_numbered_paragraph_reuses_manual_chapter_and_keeps_repeated_pages(conn, subject_id):
+    from app.textbooks.pdf import Piece
+    from app.textbooks.store import _store_pieces, import_outline
+
+    book = add_textbook(conn, subject_id, "Математика")
+    chapter = add_chapter(conn, book, "Дроби", "12")
+    assert import_outline(conn, book, [("§ 12", "Дроби")]) == 0
+    pieces = [
+        Piece("§ 12", "Дроби", "Первая страница", 2, 2),
+        Piece("§ 12", "Дроби", "Вторая страница", 3, 3),
+    ]
+    for _ in range(2):
+        with conn:
+            _store_pieces(conn, book, pieces, complete=True)
+    [stored] = list_chapters(conn, book)
+    assert stored["id"] == chapter
+    assert (stored["page_from"], stored["page_to"]) == (2, 3)
+    assert stored["text"] == "Первая страница\nВторая страница"
+
+
+def test_merge_keeps_references_and_refreshes_chapter_search(conn, subject_id):
+    from app.schedule.store import add_mark
+    from app.textbooks.pdf import Piece
+    from app.textbooks.store import _store_pieces, merge_chapter
+    from app.tutor.preparation import preparation, save_preparation
+    from app.tutor.store import add_task, ensure_topic, update_mastery
+
+    book = add_textbook(conn, subject_id, "Математика")
+    with conn:
+        _store_pieces(conn, book, [
+            Piece("1", "Дроби", "Правило", 2, 3),
+            Piece("2", "Лишняя граница", "Текст упражнения", 4, 5),
+        ])
+    first, fragment = [row["id"] for row in list_chapters(conn, book)]
+    subchapter = add_chapter(conn, book, "Пример", parent_id=fragment)
+    set_current_chapter(conn, book, fragment)
+    child_id = conn.execute("SELECT child_id FROM subject WHERE id = ?", (subject_id,)).fetchone()[0]
+    with conn:
+        conn.execute("UPDATE textbook SET last_chapter_id = ? WHERE id = ?", (fragment, book))
+    mark = add_mark(conn, child_id, NOW.date().isoformat(), "test", text="Контрольная", moment=NOW)
+    save_preparation(conn, child_id, mark, subject_id, [first, fragment], NOW)
+    task = add_task(conn, child_id, "Дроби", NOW, subject_id=subject_id, chapter_id=fragment)
+    topic = ensure_topic(conn, subject_id, fragment)
+    update_mastery(conn, child_id, topic, correct=True, today=NOW.date())
+
+    merge_chapter(conn, book, fragment, first)
+
+    result, child_chapter = list_chapters(conn, book)
+    assert (result["id"], result["text"], result["page_from"], result["page_to"]) == (
+        first, "Правило\n\nТекст упражнения", 2, 5,
+    )
+    assert result["is_current"] == 1
+    assert (child_chapter["id"], child_chapter["parent_id"]) == (subchapter, first)
+    assert conn.execute("SELECT chapter_id FROM topic WHERE id = ?", (topic,)).fetchone()[0] == first
+    assert conn.execute("SELECT chapter_id FROM task WHERE id = ?", (task,)).fetchone()[0] == first
+    assert conn.execute("SELECT last_chapter_id FROM textbook WHERE id = ?", (book,)).fetchone()[0] == first
+    _, [planned] = preparation(conn, child_id, mark)
+    assert planned["id"] == first and planned["level"] == "shaky"
+    assert [row[0] for row in conn.execute(
+        "SELECT rowid FROM chapter_fts WHERE chapter_fts MATCH 'упражнения'",
+    )] == [first]
+    assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_pdf_with_empty_aes_open_password_is_readable(tmp_path):
+    from pypdf import PdfWriter
+
+    from app.textbooks.pdf import NotAPdf, read_pages, verify_pdf
+
+    for password in ("", "required-password"):
+        path = tmp_path / "edition.pdf"
+        writer = PdfWriter()
+        writer.add_blank_page(width=100, height=100)
+        writer.encrypt(password, owner_password="publisher", algorithm="AES-256")
+        writer.write(path)
+        if password:
+            with pytest.raises(NotAPdf, match="файл защищён паролем"):
+                verify_pdf(path)
+        else:
+            assert verify_pdf(path) == 1
+            assert read_pages(path) == [""]
+
+
 def test_marking_the_current_chapter_leaves_the_search_index_alone(conn, subject_id):
     """Триггер индекса срабатывал на правку любой колонки главы.
 
@@ -435,6 +518,40 @@ def test_ocr_of_a_missing_file_names_the_reason(conn, subject_id, tmp_path):
 
     with pytest.raises(Invalid, match="не читается"):
         ocr.recognise(conn, book)
+
+
+@pytest.mark.parametrize(("stop", "expected_code", "renders"), [
+    ("daily", "budget", 0), ("run", "budget", 0), ("outage", "model", 5),
+])
+def test_ocr_preserves_previous_pages_when_no_new_page_is_read(
+    conn, subject_id, tmp_path, monkeypatch, stop, expected_code, renders,
+):
+    from app.errors import Invalid
+    from app.textbooks import ocr
+
+    book = add_textbook(conn, subject_id, "Математика")
+    file = tmp_path / "scan.pdf"
+    conn.execute("UPDATE textbook SET file_path = ? WHERE id = ?", (str(file), book))
+    conn.execute(
+        "INSERT INTO book_page (textbook_id, number, text, read_at) VALUES (?, 1, 'Глава', ?)",
+        (book, NOW.isoformat()),
+    )
+    conn.commit()
+    rendered = []
+    monkeypatch.setattr(ocr, "total_pages", lambda path: 30)
+    monkeypatch.setattr(ocr, "render_page", lambda pdf, number, workdir: (
+        rendered.append(number) or workdir / f"p{number}.jpg"
+    ))
+    monkeypatch.setattr(ocr, "read_page", lambda *args: None)
+    if stop == "daily":
+        monkeypatch.setattr(ocr, "spent_today", lambda *args: 0.7)
+    with pytest.raises(Invalid, match="Ни одной страницы"):
+        ocr.recognise(conn, book, max_usd=0 if stop == "run" else None)
+    result = conn.execute(
+        "SELECT parse_status, parse_error, pages_read FROM textbook WHERE id = ?", (book,),
+    ).fetchone()
+    assert tuple(result) == ("partial", expected_code, 1)
+    assert len(rendered) == renders
 
 
 @pytest.mark.parametrize("first, last", [(None, 0), (0, None), (-1, None), (3, 2)])

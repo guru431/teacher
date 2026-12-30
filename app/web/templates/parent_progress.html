@@ -37,6 +37,7 @@
       <span>из них убрано стражем ({{ guard['redacted'] or 0 }})</span>
     </div>
     <div><strong>{{ guard['errors'] or 0 }}</strong><span>модель не ответила</span></div>
+    {% if guard['retried'] %}<div><strong>{{ guard['retried'] }}</strong><span>повторно сформировано после проверки</span></div>{% endif %}
   </div>
   <p class="muted">
     Страж сверяет реплику модели с эталонным ответом и убирает похожую на готовое

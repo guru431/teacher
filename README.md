@@ -92,7 +92,7 @@ $env:TEACHER_FILES_ROOT = "$PWD\data\local\files"
 $env:TEACHER_SESSION_SECRET = python -c "import secrets; print(secrets.token_urlsafe(32))"
 $env:TEACHER_BASE_PATH = ""
 $env:TEACHER_SECURE_COOKIES = "0"
-New-Item -ItemType Directory -Force -Path $env:TEACHER_FILES_ROOT | Out-Null
+New-Item -ItemType Directory -Force -Path "$env:TEACHER_FILES_ROOT\backups" | Out-Null
 ```
 
 ### Bash on Linux or macOS
@@ -105,7 +105,7 @@ export TEACHER_FILES_ROOT="$PWD/data/local/files"
 export TEACHER_SESSION_SECRET="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
 export TEACHER_BASE_PATH=""
 export TEACHER_SECURE_COOKIES=0
-mkdir -p "$TEACHER_FILES_ROOT"
+mkdir -p "$TEACHER_FILES_ROOT/backups"
 ```
 
 ### First run
@@ -127,7 +127,7 @@ On subsequent runs, restore the environment and start Uvicorn. The commands abov
 ### Models and tests
 
 - For hints, quizzes and recognition, set `LLM_GATEWAY_URL` (ending in `/v1`) and `GATEWAY_KEY_TEACHER` before starting the server. The gateway provides `chat`, `local-vision` for homework photos, `vision` for textbook scans and `/speech/lite/transcriptions` for dictation.
-- The [configuration example](.env.example) shows the server settings. The CLI reads environment variables. To load a configured `.env` in Bash, run `set -a && . ./.env && set +a`.
+- The [configuration example](.env.example) lists settings for the server and CLI. Set local overrides in your shell. For a service installation, configure systemd as described in the [Debian guide](deploy/install.md).
 - Run `python -m pytest` in the project virtual environment for the fast suite. Network tests run separately with `python -m pytest -m integration` and require configured services and credentials.
 
 ## Architecture

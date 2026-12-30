@@ -457,7 +457,7 @@
     {% endfor %}
   </details>
 
-  {% if entry['overrides'] %}
+  {% macro override_table(changes) %}
   <div class="table-scroll">
     <table class="grid-table">
       <caption class="visually-hidden">Изменения в расписании</caption>
@@ -465,7 +465,7 @@
         <tr><th scope="col">День</th><th scope="col">Урок</th><th scope="col">Изменение</th><th scope="col">Заметка</th><th scope="col"><span class="visually-hidden">Действия</span></th></tr>
       </thead>
       <tbody>
-      {% for change in entry['overrides'] %}
+      {% for change in changes %}
         <tr>
           <td>{{ change['date'] }}</td>
           <td>
@@ -493,6 +493,13 @@
       </tbody>
     </table>
   </div>
+  {% endmacro %}
+  {% if entry['overrides'] %}{{ override_table(entry['overrides']) }}{% endif %}
+  {% if entry['past_overrides'] %}
+  <details class="inline-edit">
+    <summary>Прошедшие изменения · {{ entry['past_overrides']|length }}</summary>
+    {{ override_table(entry['past_overrides']) }}
+  </details>
   {% endif %}
 </section>
 {% endfor %}

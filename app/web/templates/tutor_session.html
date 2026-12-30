@@ -43,6 +43,9 @@
     <li class="bubble bubble-{{ message['role'] }}{% if message['guard_verdict'] == 'error' %} bubble-error{% endif %}"{% if loop.last %} id="latest-message" tabindex="-1"{% endif %}>
       <span class="bubble-who">{% if message['role'] == 'child' %}Я{% elif message['role'] == 'parent' %}Взрослый{% else %}Помощник{% endif %}</span>
       <p>{{ message['content'] }}</p>
+      {% if child['tts_enabled'] and not is_parent and message['role'] == 'helper' %}
+      <button class="button button-soft button-tiny" type="button" data-speak hidden>Прочитать вслух</button>
+      {% endif %}
       {% if message['guard_verdict'] == 'redacted' %}
       <small class="bubble-note">Подсказку заменил страж: она была слишком близка к ответу.</small>
       {% endif %}
@@ -70,17 +73,22 @@
      поле уходит в разговор, на сверку или к просьбе объяснить иначе — решает кнопка
      (`formaction`), и никакого JavaScript для этого не нужно. #}
   <form id="study-note" method="post" action="{{ base }}/session/{{ session['id'] }}/say" class="compact-form"
-        data-busy="Готовлю подсказку…">
+        data-busy="Готовлю подсказку…" data-recorder
+        data-dictation="{{ base }}/session/{{ session['id'] }}/dictate"
+        data-max-seconds="{{ dictation_seconds }}" data-max-bytes="{{ dictation_max_bytes }}">
     <label class="field field-wide">
       <span class="field-label">Что напишешь <small>мысль, вопрос — или готовый ответ</small></span>
       <textarea name="note" rows="2" maxlength="1000" required
-                placeholder="Например: я не понял, что такое знаменатель"></textarea>
+                placeholder="{% if session['grade'] <= 4 %}Например: я запутался, что считать сначала{% else %}Например: я не понял, что такое знаменатель{% endif %}"></textarea>
     </label>
     <div class="button-row">
+      <button class="button button-soft" type="button" data-record-start hidden>Записать голосом</button>
+      <button class="button button-soft" type="button" data-record-stop hidden>Закончить запись</button>
       <button class="button button-primary" type="submit">Рассказать помощнику</button>
       <button class="button button-soft" type="submit"
               formaction="{{ base }}/session/{{ session['id'] }}/answer">Это мой ответ — проверить</button>
     </div>
+    <p class="muted" role="status" data-record-status></p>
   </form>
 
   <p role="status" data-study-status hidden></p>
@@ -119,7 +127,7 @@
 <section class="section-block">
   <div class="empty-state">
     <span class="empty-icon" aria-hidden="true">{% if session['outcome'] == 'solved' %}★{% else %}✦{% endif %}</span>
-    <h3>{% if session['outcome'] == 'solved' %}Решено — сам!{% else %}Разбор отложен{% endif %}</h3>
+    <h3>{% if session['outcome_source'] == 'parent' %}Решено вместе со взрослым{% elif session['outcome'] == 'solved' %}Решено — сам!{% else %}Разбор отложен{% endif %}</h3>
     {% if session['outcome'] == 'gave_up' %}
     <p>Позови взрослого: он увидит весь разбор и поможет с того места, где ты остановился.</p>
     {% endif %}
@@ -143,9 +151,24 @@
       <textarea name="note" rows="2" maxlength="1000" required
                 placeholder="Например: посмотри на первое действие ещё раз, мы это делали вчера"></textarea>
     </label>
-    <p class="muted">При следующем обращении ребёнка за подсказкой в облачную модель могут уйти условие, отрывки учебника и тетради и до шести последних реплик, включая вашу. Снимки и голос обрабатываются локально.</p>
-    <button class="button button-primary" type="submit">Написать и открыть разбор</button>
+    <p class="muted">При следующей подсказке в облачную модель могут уйти условие, отрывки книги и до шести реплик диалога, включая последнее сообщение взрослого. Снимки и голос обрабатываются локально.</p>
+    <button class="button button-primary" type="submit">{% if session['outcome_source'] in ('checked', 'parent') %}Добавить комментарий{% else %}Написать и открыть разбор{% endif %}</button>
   </form>
+  {% if not session['ended_at'] or session['outcome'] == 'gave_up' %}
+  <form method="post" action="{{ base }}/session/{{ session['id'] }}/confirm-parent" class="inline-form">
+    <button class="button button-soft" type="submit">Подтвердить решение</button>
+  </form>
+  {% endif %}
+  <details>
+    <summary>Задать или поправить эталон</summary>
+    <form method="post" action="{{ base }}/session/{{ session['id'] }}/reference-override" class="compact-form">
+      <label class="field">
+        <span class="field-label">Эталон для проверки</span>
+        <input name="answer" maxlength="200" required autocomplete="off">
+      </label>
+      <button class="button button-soft" type="submit">Сохранить эталон</button>
+    </form>
+  </details>
 </section>
 {% endif %}
 
@@ -185,7 +208,7 @@
          появлялась только после исчерпания попыток, а попытки здесь не
          тратятся никогда: штатным интерфейсом до этого задания было не дойти. #}
       <p class="muted">Ответа на это задание у меня нет — сверить не с чем, зато разобрать можно.</p>
-      <form class="inline-form" method="post" action="{{ base }}/practice/{{ item['id'] }}/discuss">
+      <form class="inline-form" method="post" action="{{ base }}/practice/{{ item['id'] }}/discuss" data-busy="Готовлю разбор…">
         <input type="hidden" name="session_id" value="{{ session['id'] }}">
         <button class="button button-primary button-tiny" type="submit">Разобрать это задание</button>
       </form>
@@ -203,7 +226,7 @@
       {# Не надпись, а переход: раньше здесь было «разбери это задание с
          помощником», а открытый диалог относился к исходной задаче —
          перепечатывать условие значило терять связь с практикой. #}
-      <form class="inline-form" method="post" action="{{ base }}/practice/{{ item['id'] }}/discuss">
+      <form class="inline-form" method="post" action="{{ base }}/practice/{{ item['id'] }}/discuss" data-busy="Готовлю разбор…">
         <input type="hidden" name="session_id" value="{{ session['id'] }}">
         <button class="button button-primary button-tiny" type="submit">Разобрать это задание</button>
       </form>

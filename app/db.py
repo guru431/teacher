@@ -1,5 +1,8 @@
+import logging
 import sqlite3
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 
 def connect(db_path: Path) -> sqlite3.Connection:
@@ -20,6 +23,20 @@ def connect(db_path: Path) -> sqlite3.Connection:
     # перезапись страниц ничего не стоит, а обещание становится правдой.
     conn.execute("PRAGMA secure_delete = ON")
     return conn
+
+
+def checkpoint_deleted_data(conn: sqlite3.Connection) -> None:
+    """По возможности обрезать WAL после удаления, не задерживая запрос."""
+    timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+    try:
+        conn.execute("PRAGMA busy_timeout = 0")
+        busy, _, _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        if busy:
+            log.info("активное соединение отложило очистку WAL до следующей попытки")
+    except sqlite3.OperationalError:
+        log.warning("не удалось очистить WAL после удаления", exc_info=True)
+    finally:
+        conn.execute(f"PRAGMA busy_timeout = {timeout}")
 
 
 def migrate(
@@ -58,7 +75,7 @@ def migrate(
         return []
 
     if backup_dir is not None and applied:
-        from app.backup import backup_database
+        from app.backup import backup_database, prune_migration_backups
         from app.clock import now
 
         backup_database(
@@ -67,6 +84,7 @@ def migrate(
             now(),
             max_copies=backup_max_copies,
             label=f"before-{pending[0].stem}",
+            migration_attempt=True,
         )
 
     fresh: list[str] = []
@@ -84,4 +102,6 @@ def migrate(
             conn.rollback()
             raise
         fresh.append(path.name)
+    if backup_dir is not None and applied:
+        prune_migration_backups(backup_dir, now(), backup_max_copies)
     return fresh

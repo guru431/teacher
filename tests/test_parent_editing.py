@@ -33,6 +33,36 @@ def filled(client, parent_login, conn_factory):
     return client
 
 
+def test_new_subject_reuses_teacher_and_failed_subject_keeps_the_directory(filled, conn_factory):
+    base = {"child_id": 1, "year": 2026}
+    assert filled.post("/parent/subjects", data={
+        **base, "name": "Русский язык", "teacher_name": "Иванова Мария Петровна",
+    }, follow_redirects=False).status_code == 303
+    assert filled.post("/parent/subjects", data={
+        **base, "name": " ", "teacher_name": "Новая запись",
+    }).status_code == 400
+    with conn_factory() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM teacher").fetchone()[0] == 1
+        assert conn.execute("SELECT teacher_id FROM subject WHERE name = 'Русский язык'").fetchone()[0] == 1
+
+
+def test_parent_can_switch_back_to_the_only_year_and_set_accessibility(filled, conn_factory):
+    with conn_factory() as conn:
+        conn.execute("UPDATE child SET active_year = 2027 WHERE id = 1")
+        conn.commit()
+    page = filled.get("/parent/child/1").text
+    assert 'action="/parent/child/1/year"' in page and 'value="2026" selected' in page
+    assert filled.post("/parent/child/1/year", data={"year": 2026}, follow_redirects=False).status_code == 303
+    assert filled.post("/parent/children/view", data={
+        "child_id": 1, "motivation_mode": "game", "tts_enabled": "true",
+    }, follow_redirects=False).status_code == 303
+    assert "Семейная цель недели" in filled.get("/child/1").text
+    with conn_factory() as conn:
+        assert conn.execute("SELECT active_year, motivation_mode, tts_enabled FROM child WHERE id = 1").fetchone()[:] == (
+            2026, "game", 1,
+        )
+
+
 def test_child_name_and_grade_are_editable(filled, conn_factory):
     """Опечатка в имени и неверный класс — самое частое, и лечилось только SQL."""
     answer = filled.post(
@@ -182,7 +212,7 @@ def test_deleting_a_teacher_leaves_subjects_without_one(filled, conn_factory):
 def test_the_last_parent_login_cannot_be_deleted(filled):
     """Первая родительская запись заводится только командой на сервере."""
     warning = filled.get("/parent/delete/account/1")
-    refused = filled.post("/parent/delete/account/1")
+    refused = filled.post("/parent/delete/account/1", data={"current_password": "секрет-родителя"})
 
     assert "единственный родительский вход" in warning.text
     assert refused.status_code == 409
@@ -192,7 +222,8 @@ def test_the_last_parent_login_cannot_be_deleted(filled):
 def test_a_second_parent_login_can_be_deleted(filled):
     filled.post(
         "/parent/accounts",
-        data={"login": "papa", "password": "пароль-папы", "role": "parent"},
+        data={"login": "papa", "password": "пароль-папы", "role": "parent",
+              "current_password": "секрет-родителя"},
     )
 
     path = "/parent/delete/account/3"
@@ -225,7 +256,8 @@ def test_parent_can_add_a_second_parent_login(filled):
     """Второй родитель или бабушка заводились только по ssh."""
     created = filled.post(
         "/parent/accounts",
-        data={"login": "babushka", "password": "пароль-бабушки", "role": "parent"},
+        data={"login": "babushka", "password": "пароль-бабушки", "role": "parent",
+              "current_password": "секрет-родителя"},
     )
 
     filled.post("/logout")
@@ -239,7 +271,8 @@ def test_parent_can_add_a_second_parent_login(filled):
 def test_a_parent_login_needs_the_longer_password(filled):
     """Под родительским входом виден весь семейный контур — отсюда 8 знаков."""
     short = filled.post(
-        "/parent/accounts", data={"login": "babushka", "password": "1234", "role": "parent"}
+        "/parent/accounts", data={"login": "babushka", "password": "1234", "role": "parent",
+                                  "current_password": "секрет-родителя"}
     )
 
     assert short.status_code == 400

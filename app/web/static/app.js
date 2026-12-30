@@ -13,6 +13,22 @@
   "use strict";
 
   var study = document.querySelector("[data-study-session]");
+  var pendingForms = new Map();
+  var busyButtons = [];
+  window.addEventListener("pageshow", function () {
+    pendingForms.clear();
+    busyButtons.forEach(function (saved) {
+      saved.button.disabled = false;
+      if (saved.label !== null) saved.button.textContent = saved.label;
+    });
+    busyButtons.length = 0;
+    if (study) {
+      ["[data-study-status]", "[data-study-recover]"].forEach(function (selector) {
+        var element = study.querySelector(selector);
+        if (element) element.hidden = true;
+      });
+    }
+  });
   if (study) {
     var studyKey = "teacher-study:" + study.getAttribute("data-study-session");
     var draftKey = studyKey + ":draft";
@@ -126,6 +142,11 @@
       waiting.addEventListener("submit", function (event) {
         // Нажатая кнопка, а не первая в форме: у поля ответа их две
         // (`formaction`), и «идёт работа» появлялось не на той, что нажали.
+        var previous = pendingForms.get(waiting);
+        if (previous && !previous.defaultPrevented) {
+          event.preventDefault();
+          return;
+        }
         var button =
           event.submitter ||
           waiting.querySelector('button[type="submit"], button:not([type])');
@@ -133,6 +154,7 @@
         var said = waiting.getAttribute("data-busy");
         // Кнопку блокируем ПОСЛЕ отправки: disabled в момент submit убирает
         // её значение из тела запроса, а на нём держится выбор действия.
+        pendingForms.set(waiting, event);
         window.setTimeout(function () {
           // И только если отправка состоялась. Запись голоса отменяет её
           // своим `preventDefault`, пока ждёт разрешения на микрофон, а
@@ -140,13 +162,73 @@
           // разбор…» при неотправленной форме, и вернуть её было нечем —
           // ни разрешение, ни отказ на неё уже не влияли. К моменту таймера
           // все обработчики отработали, поэтому флаг здесь окончательный.
-          if (event.defaultPrevented) return;
-          button.disabled = true;
+          if (pendingForms.get(waiting) !== event) return;
+          if (event.defaultPrevented) {
+            pendingForms.delete(waiting);
+            return;
+          }
+          Array.prototype.forEach.call(waiting.elements, function (control) {
+            if ((control.type !== "submit" && control.type !== "image") || control.disabled) return;
+            busyButtons.push({ button: control, label: control === button ? control.textContent : null });
+            control.disabled = true;
+          });
           button.textContent = said;
         }, 0);
       });
     }
   );
+
+  document.querySelectorAll("[data-show-file]").forEach(function (input) {
+    var fileName = input.parentNode.querySelector("[data-file-name]");
+    input.addEventListener("change", function () {
+      fileName.textContent = input.files.length ? input.files[0].name : "";
+    });
+  });
+
+  if (window.speechSynthesis && window.SpeechSynthesisUtterance) {
+    var speech = window.speechSynthesis;
+    var speakButtons = document.querySelectorAll("[data-speak]");
+    var playing = null;
+    var activeSpeech = null;
+    function stopSpeech() {
+      if (playing) playing.textContent = "Прочитать вслух";
+      playing = null;
+      activeSpeech = null;
+      speech.cancel();
+    }
+    function russianVoice() {
+      return speech.getVoices().find(function (voice) {
+        return voice.localService && /^ru(?:-|$)/i.test(voice.lang);
+      });
+    }
+    function showSpeakButtons() {
+      var available = !!russianVoice();
+      speakButtons.forEach(function (button) { button.hidden = !available; });
+    }
+    speakButtons.forEach(function (button) {
+      button.addEventListener("click", function () {
+        var same = playing === button;
+        stopSpeech();
+        var voice = russianVoice();
+        if (same || !voice) return;
+        var utterance = new window.SpeechSynthesisUtterance(button.previousElementSibling.textContent);
+        utterance.voice = voice;
+        utterance.lang = voice.lang;
+        function resetLabel() {
+          if (activeSpeech === utterance) stopSpeech();
+        }
+        utterance.onend = resetLabel;
+        utterance.onerror = resetLabel;
+        playing = button;
+        activeSpeech = utterance;
+        button.textContent = "Остановить чтение";
+        speech.speak(utterance);
+      });
+    });
+    speech.addEventListener("voiceschanged", showSpeakButtons);
+    window.addEventListener("pagehide", stopSpeech);
+    showSpeakButtons();
+  }
 
   // --- книга рядом с оглавлением ------------------------------------------
   // Кадр заводится здесь, а не разметкой: планшет и телефон PDF в кадре
@@ -155,12 +237,23 @@
   // а не палец. Остальным остаётся вкладка «Открыть книгу».
   var viewer = document.querySelector("[data-book-frame]");
   if (viewer && navigator.pdfViewerEnabled && window.matchMedia("(pointer: fine)").matches) {
+    var fileUrl = viewer.getAttribute("data-book-frame");
     var frame = document.createElement("iframe");
-    frame.src = viewer.getAttribute("data-book-frame");
+    frame.src = fileUrl;
     frame.title = viewer.getAttribute("data-book-title");
     viewer.appendChild(frame);
     viewer.hidden = false;
     viewer.parentNode.classList.add("has-viewer");
+    viewer.parentNode.querySelectorAll("[data-pdf-page]").forEach(function (button) {
+      button.hidden = false;
+      button.addEventListener("click", function () {
+        var next = document.createElement("iframe");
+        next.title = frame.title;
+        next.src = fileUrl + "#page=" + button.getAttribute("data-pdf-page");
+        viewer.replaceChild(next, frame);
+        frame = next;
+      });
+    });
   }
 
   var form = document.querySelector("[data-recorder]");
@@ -173,6 +266,8 @@
   var status = form.querySelector("[data-record-status]");
   var fallback = form.querySelector("[data-record-fallback]");
   var note = form.querySelector("[data-attachments-note]");
+  var dictation = form.getAttribute("data-dictation");
+  var selectedFiles = new Map();
 
   // Пределы приходят разметкой, а не переписываются здесь числами: сервер всё
   // равно проверяет их сам, и два разных значения расходились бы молча.
@@ -180,7 +275,7 @@
   var maxBytes = parseInt(form.getAttribute("data-max-bytes"), 10) || 0;
   // Дольше этого запись не идёт: у службы диктовки есть предел ожидания, и длинная
   // запись всё равно не помещается в отведённое запросу.
-  var MAX_SECONDS = 180;
+  var maxSeconds = parseInt(form.getAttribute("data-max-seconds"), 10) || 180;
 
   function say(text) {
     if (status) status.textContent = text || "";
@@ -191,6 +286,9 @@
   // хранит свой набор. Список собирается по всем — ребёнок должен видеть,
   // что именно уедет, одним перечнем.
   function refresh() {
+    inputs.forEach(function (input) {
+      selectedFiles.set(input, Array.prototype.slice.call(input.files || []));
+    });
     if (recorded && !Array.prototype.some.call(voiceInput.files || [], isRecorded)) {
       recorded = null;
       dropPreview();
@@ -287,7 +385,20 @@
   }
 
   inputs.forEach(function (input) {
-    input.addEventListener("change", refresh);
+    input.addEventListener("change", function () {
+      var added = Array.prototype.slice.call(input.files || []);
+      var previous = selectedFiles.get(input);
+      if (previous.length) {
+        try {
+          var carrier = new DataTransfer();
+          previous.concat(added).forEach(function (file) { carrier.items.add(file); });
+          input.files = carrier.files;
+        } catch (_) {
+          say("В этом браузере новый выбор заменяет прежний.");
+        }
+      }
+      refresh();
+    });
   });
   refresh();
 
@@ -295,7 +406,7 @@
   var canRecord = window.MediaRecorder
     && navigator.mediaDevices
     && navigator.mediaDevices.getUserMedia
-    && window.DataTransfer;
+    && (dictation || window.DataTransfer);
 
   if (!canRecord || !startButton) {
     // Старый браузер или незащищённое соединение: остаётся выбор файла.
@@ -303,13 +414,15 @@
   }
 
   var voiceInput = fallback ? fallback.querySelector("[data-files]") : null;
-  if (!voiceInput) return;
+  if (!voiceInput && !dictation) return;
 
   if (fallback) fallback.hidden = true;
   startButton.hidden = false;
 
   var recorder = null;
-  var chunks = [];
+  var microphone = null;
+  var recordingId = 0;
+  var dictationRequest = null;
   var startedAt = 0;
   var ticker = null;
   var preview = null;
@@ -317,7 +430,7 @@
   // Три состояния, а не «идёт запись / не идёт». Разрешения микрофона можно
   // ждать секундами, и всё это время прежний код показывал кнопку «записать»
   // активной: второе нажатие открывало второй запрос и вторую запись.
-  var state = "idle"; // idle | asking | recording
+  var state = "idle"; // idle | asking | recording | transcribing
   // Ребёнок нажал «Разобрать», не остановив запись. Форму отправляем не
   // сейчас, а когда файл ляжет во вход: до события `stop` его нет вовсе, и
   // прежняя форма уезжала без голоса, ради которого её и заполняли.
@@ -329,6 +442,10 @@
   function extensionFor(type) {
     if (type.indexOf("mp4") >= 0) return ".mp4";
     if (type.indexOf("ogg") >= 0) return ".ogg";
+    if (type.indexOf("aac") >= 0) return ".aac";
+    if (type.indexOf("m4a") >= 0) return ".m4a";
+    if (type.indexOf("wav") >= 0) return ".wav";
+    if (type.indexOf("mpeg") >= 0) return ".mp3";
     return ".webm";
   }
 
@@ -427,6 +544,65 @@
     form.classList.remove("is-recording");
   }
 
+  function releaseMicrophone() {
+    if (microphone) microphone.getTracks().forEach(function (track) { track.stop(); });
+    microphone = null;
+  }
+
+  function cancelRecording() {
+    recordingId++;
+    sendWhenReady = false;
+    sendWith = null;
+    releaseMicrophone();
+    if (recorder && recorder.state === "recording") recorder.stop();
+    recorder = null;
+    if (dictationRequest) dictationRequest.abort();
+    dictationRequest = null;
+    finish();
+  }
+
+  window.addEventListener("pagehide", function () {
+    if (state !== "idle") {
+      cancelRecording();
+      say("");
+    }
+  });
+
+  function transcribeFile(file, id) {
+    state = "transcribing";
+    stopButton.hidden = true;
+    say("Распознаю запись…");
+    var body = new FormData();
+    body.append("file", file);
+    dictationRequest = new AbortController();
+    fetch(dictation, { method: "POST", body: body, signal: dictationRequest.signal })
+      .then(function (response) {
+        if (!response.ok) throw new Error("dictation failed");
+        return response.json();
+      })
+      .then(function (result) {
+        if (id !== recordingId) return;
+        var field = form.elements.note;
+        var combined = field.value.trim() ? field.value.trimEnd() + "\n" + result.text : result.text;
+        if (combined.length > field.maxLength) {
+          say("Запись не помещается в поле. Сократи текст и запиши ещё раз.");
+          return;
+        }
+        field.value = combined;
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+        field.focus();
+        say("Запись добавлена. Проверь текст.");
+      })
+      .catch(function () {
+        if (id === recordingId) say("Не удалось распознать запись. Попробуй ещё раз.");
+      })
+      .finally(function () {
+        if (id !== recordingId) return;
+        dictationRequest = null;
+        finish();
+      });
+  }
+
   startButton.addEventListener("click", function () {
     if (state !== "idle") return;
     // Кнопка прячется СРАЗУ, до ответа на запрос разрешения: иначе второе
@@ -435,11 +611,16 @@
     startButton.hidden = true;
     say("Спрашиваю разрешение на микрофон…");
 
-    var microphone = null;
+    var id = ++recordingId;
     navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+      if (id !== recordingId) {
+        stream.getTracks().forEach(function (track) { track.stop(); });
+        return;
+      }
       microphone = stream;
-      chunks = [];
+      var chunks = [];
       recorder = new MediaRecorder(stream);
+      var current = recorder;
       startedAt = Date.now();
       dropPreview();
 
@@ -447,23 +628,47 @@
         if (event.data && event.data.size) chunks.push(event.data);
       });
 
-      recorder.addEventListener("stop", function () {
+      current.addEventListener("error", function () {
+        if (id !== recordingId) return;
+        cancelRecording();
+        say("Запись прервалась. Попробуй ещё раз.");
+      });
+
+      current.addEventListener("stop", function () {
+        if (id !== recordingId) return;
         // Микрофон отпускаем сразу: индикатор записи в браузере не должен
         // гореть после того, как ребёнок закончил говорить.
-        stream.getTracks().forEach(function (track) { track.stop(); });
-
-        var type = recorder.mimeType || "audio/webm";
-        var file = new File(
-          [new Blob(chunks, { type: type })],
-          "zapis" + extensionFor(type),
-          { type: type }
-        );
+        releaseMicrophone();
+        recorder = null;
+        var type = current.mimeType || (chunks[0] && chunks[0].type) || "audio/webm";
+        var blob = new Blob(chunks, { type: type });
+        if (!blob.size || (dictation && maxBytes && blob.size > maxBytes)) {
+          cancelRecording();
+          say(blob.size ? "Запись слишком большая. Попробуй записать короче." :
+            "Запись пустая. Проверь микрофон и попробуй ещё раз.");
+          return;
+        }
+        var file = new File([blob], "zapis" + extensionFor(type), { type: type });
+        if (dictation) {
+          clearInterval(ticker);
+          ticker = null;
+          transcribeFile(file, id);
+          return;
+        }
 
         // Запись становится обычным вложением: форма уходит тем же POST, и
         // сервер не знает разницы между ней и выбранным файлом.
-        var carrier = withoutRecording();
-        carrier.items.add(file);
-        voiceInput.files = carrier.files;
+        try {
+          var carrier = withoutRecording();
+          carrier.items.add(file);
+          voiceInput.files = carrier.files;
+        } catch (_) {
+          cancelRecording();
+          fallback.hidden = false;
+          startButton.hidden = true;
+          say("Не удалось прикрепить запись. Можно выбрать файл записи.");
+          return;
+        }
         recorded = file;
 
         say("Записано " + clock(seconds()) + " — послушай, прежде чем отправлять");
@@ -483,25 +688,27 @@
 
       recorder.start();
       state = "recording";
-      say("Идёт запись 0:00 — говори задачу");
+      say("Идёт запись 0:00");
       stopButton.hidden = false;
       form.classList.add("is-recording");
       ticker = setInterval(function () {
         var passed = seconds();
-        if (passed >= MAX_SECONDS) {
-          say("Дольше " + clock(MAX_SECONDS) + " записывать нельзя — останавливаю");
+        if (passed >= maxSeconds) {
+          say("Дольше " + clock(maxSeconds) + " записывать нельзя — останавливаю");
           if (recorder && recorder.state !== "inactive") recorder.stop();
           return;
         }
-        say("Идёт запись " + clock(passed) + " из " + clock(MAX_SECONDS));
+        say("Идёт запись " + clock(passed) + " из " + clock(maxSeconds));
       }, 1000);
     }).catch(function () {
       // Рекордер может не запуститься и после выдачи доступа к микрофону.
-      if (microphone) microphone.getTracks().forEach(function (track) { track.stop(); });
-      finish();
-      say("Микрофон недоступен — можно выбрать файл записи");
-      if (fallback) fallback.hidden = false;
-      startButton.hidden = true;
+      if (id !== recordingId) return;
+      cancelRecording();
+      say(fallback ? "Микрофон недоступен — можно выбрать файл записи" : "Микрофон недоступен.");
+      if (fallback) {
+        fallback.hidden = false;
+        startButton.hidden = true;
+      }
     });
   });
 
@@ -513,6 +720,11 @@
   // Прежде обработчика не было вовсе, и «Разобрать» уводило форму без голоса —
   // ребёнок получал разбор пустой задачи или отказ «расскажи задачу».
   form.addEventListener("submit", function (event) {
+    if (dictation && state !== "idle") {
+      event.preventDefault();
+      if (state === "recording" && recorder && recorder.state !== "inactive") recorder.stop();
+      return;
+    }
     if (state === "recording") {
       event.preventDefault();
       sendWhenReady = true;

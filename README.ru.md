@@ -92,7 +92,7 @@ $env:TEACHER_FILES_ROOT = "$PWD\data\local\files"
 $env:TEACHER_SESSION_SECRET = python -c "import secrets; print(secrets.token_urlsafe(32))"
 $env:TEACHER_BASE_PATH = ""
 $env:TEACHER_SECURE_COOKIES = "0"
-New-Item -ItemType Directory -Force -Path $env:TEACHER_FILES_ROOT | Out-Null
+New-Item -ItemType Directory -Force -Path "$env:TEACHER_FILES_ROOT\backups" | Out-Null
 ```
 
 ### Bash в Linux или macOS
@@ -105,7 +105,7 @@ export TEACHER_FILES_ROOT="$PWD/data/local/files"
 export TEACHER_SESSION_SECRET="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
 export TEACHER_BASE_PATH=""
 export TEACHER_SECURE_COOKIES=0
-mkdir -p "$TEACHER_FILES_ROOT"
+mkdir -p "$TEACHER_FILES_ROOT/backups"
 ```
 
 ### Первый запуск
@@ -127,8 +127,10 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ### Модели и тесты
 
 - Для подсказок, тестов по главам и распознавания до запуска сервера задайте `LLM_GATEWAY_URL` с окончанием `/v1` и `GATEWAY_KEY_TEACHER`. Шлюз обслуживает диалоги через `chat`, фото задач через `local-vision`, сканы учебников через `vision`, диктовку через `/speech/lite/transcriptions`.
-- Параметры сервера собраны в [примере настроек](.env.example). Команды читают переменные окружения. Если вы заполнили `.env`, загрузите его в Bash командой `set -a && . ./.env && set +a`.
+- Переменные окружения сервера и консольных команд перечислены в [примере настроек](.env.example). При локальном запуске задайте нужные переменные в своём терминале. Настройка systemd описана в [руководстве по установке на Debian](deploy/install.md).
 - Быстрый набор проверок запускается командой `python -m pytest` из виртуального окружения проекта. Для сетевых проверок нужны настроенные сервисы, ключи и команда `python -m pytest -m integration`.
+- Для ручной проверки стража запустите `python -m app.tutor.eval`. Команда покажет размер синтетического корпуса. Отчёт с ответами шлюза создаёт `python -m app.tutor.eval --live --limit 4 --max-usd 0.05 --out eval.md`. Укажите отдельный ключ шлюза в `TEACHER_EVAL_GATEWAY_KEY`. Учёт ведётся в памяти и ограничивает прогон по оценке стоимости очередного вызова.
+- Пакетное OCR скана запускается командой `python -m app.textbooks.ocr --textbook N --max-usd 0.15`. По мере распознавания сохраняются страницы, а при остановке по лимиту или сбое собираются уже прочитанные главы. Перед каждой страницей проверяется оценка расходов и резерв $0,30 дневного бюджета для учебных запросов.
 
 ## Архитектура
 

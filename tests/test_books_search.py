@@ -18,7 +18,7 @@ from app.errors import Invalid
 from tests.conftest import PDF_BYTES
 
 
-def _download_test_pdf(url, target, *, page_url=None):
+def _download_test_pdf(url, target, *, page_url=None, deadline=None):
     return target.write_bytes(PDF_BYTES)
 
 SEARCH_PAGE = """
@@ -319,10 +319,10 @@ def test_isbn_on_the_page_is_matched_whatever_the_hyphens(client):
     assert _mentions_isbn(page, None) is False
 
 
-def test_file_behind_registration_is_offered_as_a_link(
+def test_candidate_without_direct_files_keeps_its_page_link(
     client, parent_login, conn_factory, monkeypatch
 ):
-    """Так устроен so.11klasov.net: страницу нашли, файл — за логином."""
+    """Страница без прямого файла остаётся доступной родителю."""
     from app.profile.store import add_subject
     from app.textbooks.store import add_textbook
 
@@ -348,7 +348,7 @@ def test_file_behind_registration_is_offered_as_a_link(
     assert page.status_code == 200
     assert "https://example.org/1.html" in page.text
     assert "Математика. 5 класс" in page.text
-    assert "за регистрацией" in page.text
+    assert "не найдено ссылки на файл" in page.text
 
 
 def test_a_candidate_page_that_did_not_open_keeps_the_others(
@@ -558,7 +558,7 @@ def test_a_workbook_is_created_from_the_catalogue(client, parent_login, conn_fac
     )
     attached = []
 
-    def fake_fetch(url, target, *, page_url=None):
+    def fake_fetch(url, target, *, page_url=None, deadline=None):
         attached.append((url, page_url))
         return _download_test_pdf(url, target)
 
@@ -634,7 +634,7 @@ def test_failed_second_part_leaves_no_companion_and_can_be_retried(
     files = ("https://example.org/p1.pdf", "https://example.org/p2.pdf")
     monkeypatch.setattr("app.web.routes_parent.look_at", lambda *args: Look(files, False))
 
-    def download_with_failure(url, target, *, page_url=None):
+    def download_with_failure(url, target, *, page_url=None, deadline=None):
         with conn_factory() as conn:
             assert conn.execute("SELECT COUNT(*) FROM textbook").fetchone()[0] == 0
         if url == files[1]:
@@ -723,6 +723,64 @@ def test_a_catalogue_serving_octet_stream_is_not_refused():
         check_pdf(b"<!doctype html>", "application/octet-stream")
 
 
+@pytest.mark.parametrize("address", ["100.64.0.1", "224.0.0.1", "ff02::1", "::ffff:100.64.0.1"])
+def test_non_public_resolutions_are_refused(address, monkeypatch):
+    from app.books import search
+
+    monkeypatch.setattr(search.socket, "getaddrinfo", lambda *a, **k: [(None,) * 4 + ((address, 0),)])
+    assert not search.is_public_url("https://example.org/book.pdf")
+    assert not search.is_public_url("http://[::1")
+
+
+def test_catalogue_reads_only_http_and_https_and_limits_html(monkeypatch):
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    from app.books import search
+
+    opener = search._opener()
+    assert set(opener.handle_open) == {"http", "https"}
+    monkeypatch.setattr(search, "MAX_HTML_BYTES", 10)
+    sample = BytesIO(b"123456789012345")
+
+    class OpenPage(BytesIO):
+        def read(self, size=-1):
+            assert size == 11
+            return super().read(size)
+
+    monkeypatch.setattr(search, "_opener", lambda: SimpleNamespace(
+        open=lambda *a, **k: OpenPage(sample.getvalue()),
+    ))
+    with pytest.raises(Invalid, match="слишком большая"):
+        search._fetch_text("https://example.org/book.html")
+
+
+def test_catalogue_redirect_closes_body_without_reading(monkeypatch):
+    from email.message import Message
+    from types import SimpleNamespace
+
+    from app.books import search
+
+    monkeypatch.setattr(search, "is_public_url", lambda url: True)
+    closed = []
+
+    def denied():
+        pytest.fail("redirect body must not be read")
+
+    handler = search.PublicOnlyRedirects()
+    handler.parent = SimpleNamespace(open=lambda request, timeout: request.full_url)
+    request = search.urllib.request.Request("https://example.org/book.html")
+    request.timeout = 1
+    headers = Message()
+    headers["Location"] = "/book.pdf"
+    response = handler.http_error_308(
+        request, SimpleNamespace(close=lambda: closed.append(True), read=denied),
+        308, "Redirect", headers,
+    )
+    assert response == "https://example.org/book.pdf"
+    assert closed
+
+
 def test_the_book_page_is_opened_before_the_file(monkeypatch, tmp_path):
     """Каталог отдаёт файл только сессии, открывавшей страницу книги.
 
@@ -757,7 +815,7 @@ def test_the_book_page_is_opened_before_the_file(monkeypatch, tmp_path):
             return FakeAnswer(b"%PDF-1.4" + b"0" * search.MIN_PDF_BYTES)
 
     monkeypatch.setattr(search, "is_public_url", lambda url: True)
-    monkeypatch.setattr(search.urllib.request, "build_opener", lambda *handlers: FakeOpener())
+    monkeypatch.setattr(search, "_opener", FakeOpener)
 
     size = search.fetch_pdf_to(
         "https://example.org/index.php?do=download&id=1",
@@ -886,8 +944,8 @@ def test_a_file_is_streamed_to_disk_and_cut_at_the_limit(monkeypatch, tmp_path):
 
     monkeypatch.setattr(search, "is_public_url", lambda url: True)
     monkeypatch.setattr(
-        search.urllib.request, "build_opener",
-        lambda *handlers: type("O", (), {"open": lambda self, r, timeout=None: FakeAnswer()})(),
+        search, "_opener",
+        lambda: type("O", (), {"open": lambda self, r, timeout=None: FakeAnswer()})(),
     )
 
     target = tmp_path / "book.pdf"

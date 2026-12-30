@@ -102,6 +102,28 @@ def test_parent_screen_lists_the_grid(client, parent_login, week, frozen_monday)
     assert "Действует сейчас" in page.text
 
 
+def test_parent_can_find_past_overrides_and_child_sees_marks_only_at_destination(
+    client, parent_login, child_login, week, conn_factory, frozen_monday,
+):
+    from app.schedule.store import add_mark, cancel_lesson, move_lesson
+
+    with conn_factory() as conn:
+        old = cancel_lesson(conn, 1, week["slot"], "2026-09-07")
+        add_mark(conn, 1, "2026-09-14", "test", slot_id=week["slot"], text="Неповторимая метка", moment=NOW)
+        move_lesson(conn, 1, week["slot"], "2026-09-14", new_date="2026-09-16")
+    parent_login()
+    # Тестовая дата в фикстуре — 7 сентября. Сдвигаем только экран родителя.
+    from unittest.mock import patch
+    with patch("app.web.routes_parent.local_today", return_value=date(2026, 9, 14)):
+        schedule = client.get("/parent/schedule").text
+    assert "Прошедшие изменения" in schedule
+    assert f"/parent/delete/override/{old}" in schedule
+    child_login()
+    page = client.get("/child/1/schedule?week=2026-09-14").text
+    assert page.count("Неповторимая метка") == 1
+    assert page.count("Подготовиться") == 1
+
+
 def test_parent_edits_an_existing_slot_from_the_grid(client, parent_login, week, frozen_monday):
     parent_login()
     edit = f"/parent/schedule?lesson={week['slot']}"

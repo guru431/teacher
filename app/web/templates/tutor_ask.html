@@ -25,6 +25,9 @@
   {# Пределы пакета приходят разметкой: скрипт предупреждает о переборе до
      отправки, а сервер всё равно проверяет их сам — два разных числа в двух
      местах расходились бы молча. #}
+  {% if is_parent %}
+  <p class="muted">Новый разбор может начать ученик под своим входом.</p>
+  {% else %}
   <form class="composer-form" method="post" enctype="multipart/form-data"
         action="{{ base }}/child/{{ child['id'] }}/ask" data-recorder
         data-max-files="{{ max_attachments }}" data-max-bytes="{{ max_attachment_bytes }}"
@@ -116,6 +119,7 @@
     {% if keep_originals %}Снимки и документы сохраняются на {{ media_days }} дней, запись голоса удаляется всегда.
     {% else %}Оригиналы удаляются сразу после распознавания — остаётся только текст.{% endif %}
   </p>
+  {% endif %}
 </section>
 
 {% if drafts %}

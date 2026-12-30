@@ -16,8 +16,13 @@
 """
 
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+
+from pypdf import PasswordType, PdfReader
+from pypdf.errors import DependencyError, FileNotDecryptedError
 
 # «§ 3», «Глава II», «§3.» и голая нумерация пункта в начале строки: «14. Деление
 # с остатком». Последняя форма самая частая и самая опасная — она же совпадает с
@@ -56,6 +61,30 @@ class NotAPdf(RuntimeError):
 MAX_PDF_BYTES = 200 * 1024 * 1024
 
 
+@contextmanager
+def open_pdf(path: Path) -> Iterator[PdfReader]:
+    """Читайте PDF с диска; для изданий без пароля открытия допустим пустой пароль."""
+    try:
+        with path.open("rb") as file:
+            if file.read(5) != b"%PDF-":
+                raise NotAPdf("файл не открывается как PDF")
+            file.seek(0)
+            reader = PdfReader(file)
+            if reader.is_encrypted and reader.decrypt("") != PasswordType.USER_PASSWORD:
+                raise FileNotDecryptedError("требуется пароль открытия")
+            yield reader
+    except FileNotDecryptedError as error:
+        raise NotAPdf("файл защищён паролем") from error
+    except DependencyError as error:
+        raise NotAPdf("шифрование PDF не поддерживается") from error
+    except OSError as error:
+        raise NotAPdf("файл не читается") from error
+    except NotAPdf:
+        raise
+    except Exception as error:
+        raise NotAPdf(f"файл повреждён ({type(error).__name__})") from error
+
+
 def verify_pdf(path: Path) -> int:
     """Проверить файл до того, как он заменит прежний. Возвращает число страниц.
 
@@ -75,19 +104,8 @@ def verify_pdf(path: Path) -> int:
         raise NotAPdf("файл не читается") from error
     if size > MAX_PDF_BYTES:
         raise NotAPdf("файл больше 200 МБ — это не школьный учебник")
-    with path.open("rb") as file:
-        if not file.read(5).startswith(b"%PDF"):
-            raise NotAPdf("файл не открывается как PDF")
-
-    try:
-        from pypdf import PdfReader
-
-        pages = len(PdfReader(str(path)).pages)
-    except Exception as error:
-        # Разборщик роняет своё исключение на обрезанном или повреждённом
-        # файле; наружу это должно уходить понятной ошибкой ввода, а не
-        # пятисоткой.
-        raise NotAPdf(f"файл повреждён ({type(error).__name__})") from error
+    with open_pdf(path) as reader:
+        pages = len(reader.pages)
     if not pages:
         raise NotAPdf("в файле нет ни одной страницы")
     return pages
@@ -105,13 +123,8 @@ class Piece:
 def read_pages(path: Path) -> list[str]:
     """Текст постранично. Пустые страницы остаются пустыми строками —
     нумерация страниц должна совпадать с бумажной книгой."""
-    try:
-        from pypdf import PdfReader
-    except ImportError as error:  # pragma: no cover — зависимость в pyproject
-        raise NoTextLayer("не установлен pypdf") from error
-
-    reader = PdfReader(str(path))
-    return [(page.extract_text() or "").strip() for page in reader.pages]
+    with open_pdf(path) as reader:
+        return [(page.extract_text() or "").strip() for page in reader.pages]
 
 
 def has_text_layer(pages: list[str]) -> bool:

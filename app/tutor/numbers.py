@@ -46,14 +46,21 @@ from dataclasses import dataclass
 # за цифрой — не знак, а вычитание, диапазон или дата: «20-15» читалось как 20
 # и −15, хотя та же запись с пробелами («20 - 15») давала 20 и 15, и страж не
 # узнавал эталон «15» в «20-15».
-_SIGN = r"(?:(?<!\d)-)?"
-_NUMBER = re.compile(_SIGN + r"\d+(?:[.,]\d+)?")
+# Цифра в имени величины («x1=2») не образует отдельного числа.
+_SCALAR_START = r"(?:(?<!\d)-|(?<!\w))"
+_NUMBER = re.compile(_SCALAR_START + r"\d+(?:[.,]\d+)?")
 # Обыкновенная дробь: «2/3», «-1/2». Пробелы вокруг косой черты школьник ставит.
-_FRACTION = re.compile(r"(" + _SIGN + r"\d+(?:[.,]\d+)?)\s*/\s*(\d+(?:[.,]\d+)?)")
+_FRACTION = re.compile(
+    r"(?:(?P<whole>" + _SCALAR_START + r"\d+)[ \t]+)?"
+    r"(?P<numerator>" + _SCALAR_START + r"\d+(?:[.,]\d+)?)\s*/\s*"
+    r"(?P<denominator>\d+(?:[.,]\d+)?)"
+)
 # Процент сразу за числом — и знаком, и словом в любом падеже.
 _PERCENT = re.compile(r"^\s*(?:%|процент(?:а|ов|ы)?\b)", re.IGNORECASE)
 # Обозначение величины перед числом: «x = 3», «S=12».
-_LABEL = re.compile(r"(?<!\w)([а-яёa-z]\w{0,11})\s*=\s*$", re.IGNORECASE)
+_LABEL_NAME = r"[а-яёa-z]\w{0,11}"
+_LABEL = re.compile(r"(?<!\w)(" + _LABEL_NAME + r")\s*=\s*$", re.IGNORECASE)
+_VARIABLES = str.maketrans("хуасрое", "xyacpoe")
 
 _UNITS_NUMERALS = {
     "ноль": 0, "нуль": 0,
@@ -81,8 +88,22 @@ _PARTS = {
     "четверть": (0.25, True), "четверти": (0.25, True),
     "треть": (1 / 3, False), "трети": (1 / 3, False),
 }
+for _denominator, _ordinal in {
+    2: "втор", 3: "треть", 4: "четвёрт", 5: "пят", 6: "шест",
+    7: "седьм", 8: "восьм", 9: "девят", 10: "десят", 11: "одиннадцат",
+    12: "двенадцат", 13: "тринадцат", 14: "четырнадцат", 15: "пятнадцат",
+    16: "шестнадцат", 17: "семнадцат", 18: "восемнадцат", 19: "девятнадцат",
+    20: "двадцат", 100: "сот", 1000: "тысячн",
+}.items():
+    endings = ("я", "их") if _denominator == 3 else ("ая", "ых")
+    for ending in endings:
+        _PARTS[_ordinal.replace("ё", "е") + ending] = (
+            1 / _denominator, _denominator in {2, 4, 5, 8, 10, 20, 100, 1000},
+        )
+_COUNT_SCALES = dict.fromkeys(("десяток", "десятка", "десятков", "десятки"), 10)
+_COUNT_SCALES.update(dict.fromkeys(("сотня", "сотни", "сотен", "сотню"), 100))
 NUMERAL_WORDS = (frozenset(_UNITS_NUMERALS) | frozenset(_TENS) | frozenset(_PARTS)
-                 | frozenset(_HUNDREDS) | _THOUSANDS)
+                 | frozenset(_HUNDREDS) | _THOUSANDS | _COUNT_SCALES.keys())
 
 
 def _cardinal(words: list[str]) -> int | None:
@@ -198,6 +219,21 @@ def _decimals(token: str) -> int:
     return len(tail)
 
 
+def _notation(text: str) -> str:
+    """Привести типографские и простые LaTeX-записи к школьным."""
+    source = (text or "").replace("−", "-").replace("ё", "е").replace("Ё", "Е")
+    source = re.sub(r"[–—](?=\d)", "-", source)
+    source = re.sub(
+        r"(?<![\w.,])\d{1,3}(?:[ \u00a0\u202f]\d{3})+(?!\d|[ \t]*/)",
+        lambda match: re.sub(r"[ \u00a0\u202f]", "", match.group()), source,
+    )
+    source = source.replace("\u00a0", " ").replace("\u202f", " ")
+    source = re.sub(
+        r"\\(?:d|t)?frac\s*\{(-?\d+)\}\s*\{(\d+)\}", r"\1/\2", source,
+    )
+    return source.replace(r"\%", "%").replace(r"\(", "").replace(r"\)", "").replace("$", "")
+
+
 def _unit_after(tail: str) -> str | None:
     """Единица измерения сразу за числом. Обычное существительное — не единица."""
     found = _UNIT_AFTER.match(tail)
@@ -207,6 +243,8 @@ def _unit_after(tail: str) -> str | None:
     base = _MEASURES.get(word.casefold())
     if found[2]:
         return _RATES.get((base, _MEASURES.get(found[2].casefold())))
+    if word.casefold() == "с" and re.match(r"[ \t]+[а-яёa-z]", tail[found.end():], re.IGNORECASE):
+        return None  # «15 с остатком» — предлог, а не секунды.
     if word.endswith(("²", "³")):
         base = _MEASURES.get(word[:-1].casefold())
         return f"{base}{word[-1]}" if base else None
@@ -236,7 +274,14 @@ def _label_before(text: str, position: int) -> str | None:
     """Обозначение величины слева от числа: «x = 3» → «x»."""
     prefix = re.sub(r"\bминус\s*$", "", text[:position], flags=re.IGNORECASE)
     found = _LABEL.search(prefix)
-    return found[1].casefold() if found else None
+    if found is None:
+        return None
+    label = found[1].casefold()
+    if label in {"ответ", "результат", "итог"}:
+        return None
+    if len(label) == 1 or label[1:].isdigit():
+        return label[0].translate(_VARIABLES) + label[1:]
+    return label
 
 
 def _negated_before(text: str, position: int) -> bool:
@@ -270,10 +315,7 @@ def _attributes(source: str, position: int) -> tuple[str | None, str | None]:
 def readings(text: str) -> list[Reading]:
     """Числа текста по порядку, вместе с точностью, единицей и обозначением."""
     found: list[Reading] = []
-    # Типографский минус (U+2212) ставят учебники, распознанный текст и сами
-    # модели; регулярки знают только дефис, и «−5» читалось как 5. Замена
-    # один знак на один — позиции в строке не сдвигаются.
-    rest = (text or "").replace("−", "-")
+    rest = _notation(text)
     consumed = 0
 
     while consumed < len(rest):
@@ -283,10 +325,12 @@ def readings(text: str) -> list[Reading]:
         # отдельных числа. Прежде она проглатывалась целиком вместе с числителем.
         if (
             fraction is not None
-            and _as_float(fraction[2])
+            and _as_float(fraction["denominator"])
             and (number is None or fraction.start() <= number.start())
         ):
-            value = _as_float(fraction[1]) / _as_float(fraction[2])
+            value = _as_float(fraction["numerator"]) / _as_float(fraction["denominator"])
+            if whole := fraction["whole"]:
+                value = (-1 if whole.startswith("-") else 1) * (abs(_as_float(whole)) + abs(value))
             if value > 0 and _negated_before(rest, fraction.start()):
                 value = -value
             # Дробь точна, когда делится нацело либо конечной дробью:
@@ -403,6 +447,16 @@ def _worded(text: str) -> list[Reading]:
             flush()
             place(-amount if signed else amount, match.end(), start=start, digits=4, exact=exact)
             continue
+        if word in _COUNT_SCALES:
+            amount = (running if running is not None else 1) * _COUNT_SCALES[word]
+            start = running_start if running is not None else match.start()
+            signed = negative
+            valid = _cardinal(words) is not None
+            running = None
+            flush()
+            if valid:
+                place(-amount if signed else amount, match.end(), start=start, digits=0, exact=True)
+            continue
         # «пол-литра», «пол-яблока»: половина того, что за дефисом. Одно «пол»
         # числом не считается — это чаще пол комнаты, чем половина.
         if word.startswith("пол-"):
@@ -428,7 +482,7 @@ def _worded(text: str) -> list[Reading]:
     return found
 
 
-def _match(mine: Reading, theirs: Reading, *, with_noun: bool = False) -> bool:
+def _match(mine: Reading, theirs: Reading, *, with_noun: bool = False, with_label: bool = True) -> bool:
     """Два места — про одно и то же число?
 
     Точное совпадение либо — когда хотя бы одна запись приблизительная —
@@ -442,7 +496,7 @@ def _match(mine: Reading, theirs: Reading, *, with_noun: bool = False) -> bool:
     """
     if mine.unit and theirs.unit and mine.unit != theirs.unit:
         return False
-    if mine.label and theirs.label and mine.label != theirs.label:
+    if with_label and mine.label and theirs.label and mine.label != theirs.label:
         return False
     if with_noun and mine.noun and theirs.noun and mine.noun != theirs.noun:
         return False
@@ -461,7 +515,10 @@ def _match(mine: Reading, theirs: Reading, *, with_noun: bool = False) -> bool:
 def share_a_number(text: str, other: str) -> bool:
     """Хоть одно число из `other` встречается в `text`. Это и ищет страж."""
     mine = readings(text)
-    return any(_match(place, expected) for expected in readings(other) for place in mine)
+    return any(
+        _match(place, expected, with_label=False)
+        for expected in readings(other) for place in mine
+    )
 
 
 def same_answer(given: str, expected: str) -> bool | None:
@@ -495,20 +552,30 @@ def same_answer(given: str, expected: str) -> bool | None:
     # ответы. При одном числе он не уточняет ничего, а отвергнуть верное «15»
     # из-за того, что ребёнок назвал предмет не тем словом, что учебник, легко.
     by_noun = len(theirs) > 1
-    unused = list(mine)
-    for place in theirs:
-        found = next(
-            (other for other in unused if _match(other, place, with_noun=by_noun)), None
-        )
-        if found is None:
-            return False
-        unused.remove(found)
-    return True
+    options = [
+        [index for index, other in enumerate(mine) if _match(other, place, with_noun=by_noun)]
+        for place in theirs
+    ]
+    # У записи без единицы может быть несколько пар. При необходимости
+    # переносим её на другую пару, чтобы сохранить совпадение с явной единицей.
+    assigned: dict[int, int] = {}
+
+    def assign(expected_index: int, seen: set[int]) -> bool:
+        for index in options[expected_index]:
+            if index in seen:
+                continue
+            seen.add(index)
+            if index not in assigned or assign(assigned[index], seen):
+                assigned[index] = expected_index
+                return True
+        return False
+
+    return all(assign(index, set()) for index in range(len(theirs)))
 
 
 def _words(text: str) -> list[str]:
     """Слова ответа без регистра и знаков — «Подлежащее» и «подлежащее» едины."""
-    return [word for word in re.split(r"[^\w-]+", (text or "").casefold()) if word]
+    return [word for word in re.split(r"[^\w-]+", (text or "").casefold().replace("ё", "е")) if word]
 
 
 def _supported_answer(text: str) -> bool:
@@ -517,7 +584,7 @@ def _supported_answer(text: str) -> bool:
     Выражения, отношения, отрицание и частичный разбор не сверяем. Извлечение
     чисел из произвольной реплики остаётся только у стража.
     """
-    source = (text or "").casefold().replace("−", "-").strip()
+    source = _notation(text).casefold().strip()
     if source.rstrip(".!") == "нет":
         return True
     if re.search(r"\b(?:не|нет|кроме|миллион\w*|миллиард\w*)\b", source):
@@ -530,20 +597,22 @@ def _supported_answer(text: str) -> bool:
     # Сначала разделяем список, затем читаем каждый атом: вложенная регулярка
     # списка позволяла бы экспоненциальный перебор десятичных запятых.
     atoms = re.split(r"\s+(?:и|или)\s+|\s*;\s*|,\s+|,(?=[а-яёa-z])", source)
-    return all(_short_scalar(atom.strip()) for atom in atoms)
+    return all(_short_scalar(atom.strip().rstrip(".")) for atom in atoms)
 
 
 def _short_scalar(source: str) -> bool:
-    source = re.sub(r"^[а-яёa-z]{1,12}\s*=\s*", "", source)
+    source = re.sub(r"^" + _LABEL_NAME + r"\s*=\s*", "", source)
     source = re.sub(r"^минус\s+", "-", source)
     if "/" in source:
-        amount, _, unit = source.partition(" ")
-        if re.fullmatch(r"-?\d+(?:[.,]\d+)?", amount) and _unit_after(unit) in _RATES.values():
-            if re.fullmatch(r"[а-яёa-z]+\s*/\s*[а-яёa-z]+", unit.strip()):
-                return True
+        rate = re.fullmatch(r"-?\d+(?:[.,]\d+)?\s*([а-яёa-z]+\s*/\s*[а-яёa-z]+)", source)
+        if rate and _unit_after(rate[1]) in _RATES.values():
+            return True
+        mixed = re.fullmatch(r"-?\d+[ \t]+(\d+)\s*/\s*(\d+)(?:\s*[%°а-яёa-z]+)?", source)
+        if mixed:
+            return 0 < int(mixed[1]) < int(mixed[2])
     numeric = re.fullmatch(
         r"-?\d+(?:[.,]\d+)?(?:\s*/\s*(\d+(?:[.,]\d+)?))?"
-        r"(?:\s*[%°]|\s+([а-яёa-z]+[²³]?))?", source,
+        r"(?:\s*[%°]|\s*([а-яёa-z]+[²³]?))?", source,
     )
     if numeric:
         return (numeric[1] is None or _as_float(numeric[1]) != 0) and numeric[2] not in NUMERAL_WORDS
@@ -559,4 +628,6 @@ def _short_scalar(source: str) -> bool:
         return False
     if words[-1] in _PARTS:
         return len(words) == 1 or (_PARTS[words[-1]][0] < 1 and _cardinal(words[:-1]) is not None)
+    if words[-1] in _COUNT_SCALES:
+        return _cardinal(words[:-1]) is not None
     return _cardinal(words) is not None

@@ -27,6 +27,7 @@ def test_system_screen_shows_a_fresh_backup(client, parent_login, conn_factory):
 
     parent_login()
     settings = get_settings()
+    settings.backup_dir.mkdir(parents=True)
     backup_database(settings.db_path, settings.backup_dir, now())
 
     page = client.get("/parent/system")
@@ -54,6 +55,7 @@ def test_backup_staleness_matches_readiness_at_the_exact_boundary(
 
     parent_login()
     settings = get_settings()
+    settings.backup_dir.mkdir(parents=True)
     backup_database(settings.db_path, settings.backup_dir, NOW)
     moment = NOW + timedelta(hours=48)
     monkeypatch.setattr(app.main, "now", lambda: moment)

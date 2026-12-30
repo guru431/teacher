@@ -2,6 +2,9 @@
 Description=Teacher web service
 After=network-online.target remote-fs.target
 Wants=network-online.target remote-fs.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+# Для внешнего диска или CIFS добавьте его точку монтирования в RequiresMountsFor=.
 
 [Service]
 Type=simple
@@ -16,8 +19,14 @@ WorkingDirectory=/opt/teacher
 # комментарии только на отдельной строке. Значение с пробелами — в кавычках.
 EnvironmentFile=/etc/teacher/teacher.env
 ExecStart=/opt/teacher/.venv/bin/python -m app.serve
-Restart=always
+Restart=on-failure
 RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+# При других путях к БД, файлам и копиям настройте список в drop-in.
+ReadWritePaths=/var/lib/teacher /var/backups/teacher
 
 [Install]
 WantedBy=multi-user.target

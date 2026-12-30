@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block title %}Главы · {{ book['title'] }}{% endblock %}
+{% block content %}
+<section class="section-block">
+  <h1>Главы: {{ book['title'] }}</h1>
+  {% if book['outline_needs_review'] %}
+  <p><a href="{{ base }}/parent/textbooks/{{ book['id'] }}/outline-review">Сверить оглавление нового издания</a></p>
+  {% elif chapters %}
+  <p>Если заголовок задания стал отдельной главой, объедините её с предыдущей. Текст и связанные задания сохранятся.</p>
+  {% endif %}
+  {% if chapters %}
+  <div class="table-scroll">
+    <table>
+      <thead><tr><th scope="col">Глава</th><th scope="col">Листы PDF</th><th scope="col">Объём</th><th scope="col">Объединение</th></tr></thead>
+      <tbody>
+      {% for chapter in chapters %}
+        {% set count = (chapter['text'] or '')|length %}
+        <tr id="chapter-{{ chapter['id'] }}">
+          <td>
+            <form class="compact-form" method="post" action="{{ base }}/parent/chapters/edit">
+              <input type="hidden" name="chapter_id" value="{{ chapter['id'] }}">
+              <input type="hidden" name="return_to_chapters" value="true">
+              <label class="field field-small"><span class="field-label">Номер</span>
+                <input name="number" maxlength="30" value="{{ chapter['number'] or '' }}">
+              </label>
+              <label class="field field-wide"><span class="field-label">Название</span>
+                <input name="title" maxlength="200" value="{{ chapter['title'] }}" required>
+              </label>
+              <button type="submit" class="button button-soft button-tiny">Сохранить</button>
+            </form>
+          </td>
+          <td>{% if chapter['page_from'] is not none %}{{ chapter['page_from'] }}{% if chapter['page_to'] and chapter['page_to'] != chapter['page_from'] %}–{{ chapter['page_to'] }}{% endif %}{% else %}—{% endif %}</td>
+          <td>{{ count }} зн.{% if chapter['from_file'] and (count < 350 or chapter['page_from'] == chapter['page_to']) %} · <small class="muted">короткий фрагмент</small>{% endif %}</td>
+          <td>
+            {% if not loop.first and not book['outline_needs_review'] %}
+            <form method="post" action="{{ base }}/parent/textbooks/{{ book['id'] }}/chapters/{{ chapter['id'] }}/merge">
+              <input type="hidden" name="previous_id" value="{{ loop.previtem['id'] }}">
+              <button type="submit" class="button button-soft button-tiny">Объединить с предыдущей</button>
+              <small>{{ loop.previtem['title'] }}</small>
+            </form>
+            {% endif %}
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p>Глав пока нет.</p>
+  {% endif %}
+</section>
+<a class="back-link" href="{{ base }}/parent/child/{{ book['child_id'] }}?open={{ book['subject_id'] }}">← К настройке ученика</a>
+{% endblock %}

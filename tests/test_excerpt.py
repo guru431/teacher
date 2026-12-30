@@ -19,6 +19,12 @@ def test_a_short_matching_rule_is_selected_on_its_own():
     assert excerpt.about(chapter, "обратного числа", limit=100) == rule
 
 
+def test_excerpt_matches_case_endings_and_yo():
+    rule = "Дробь и её числитель записаны по-разному."
+    chapter = "\n\n".join([FILLER, FILLER, rule])
+    assert excerpt.about(chapter, "счёт дроби и ее числителя", limit=100) == rule
+
+
 def test_a_precise_piece_at_the_end_wins_over_a_weak_one_at_the_start():
     """Бюджет тратился в порядке текста, а не по совпадениям.
 

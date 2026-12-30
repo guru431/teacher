@@ -104,17 +104,23 @@ def set_child_view(
     reduce_motion: bool,
     theme: str = "light",
     density: str = "comfortable",
+    motivation_mode: str | None = None,
+    tts_enabled: bool | None = None,
 ) -> None:
     """Как выглядит экран этого ребёнка. Настройка на ребёнка, а не на устройство."""
     if ui_profile not in UI_PROFILES:
         raise Invalid("Неизвестный вид экрана.")
     if text_scale not in TEXT_SCALES:
         raise Invalid("Неизвестный размер текста.")
+    if motivation_mode is not None and motivation_mode not in MOTIVATION_MODES:
+        raise Invalid("Неизвестный режим мотивации.")
     validate_appearance(theme, density)
     updated = conn.execute(
         "UPDATE child SET ui_profile = ?, text_scale = ?, high_contrast = ?,"
-        " reduce_motion = ?, theme = ?, density = ? WHERE id = ?",
-        (ui_profile, text_scale, int(high_contrast), int(reduce_motion), theme, density, child_id),
+        " reduce_motion = ?, theme = ?, density = ?, motivation_mode = COALESCE(?, motivation_mode),"
+        " tts_enabled = COALESCE(?, tts_enabled) WHERE id = ?",
+        (ui_profile, text_scale, int(high_contrast), int(reduce_motion), theme, density,
+         motivation_mode, tts_enabled, child_id),
     )
     conn.commit()
     if updated.rowcount != 1:
@@ -164,6 +170,8 @@ def add_teacher(
     full_name: str,
     short_name: str | None = None,
     contact: str | None = None,
+    *,
+    commit: bool = True,
 ) -> int:
     cursor = conn.execute(
         "INSERT INTO teacher (full_name, short_name, contact) VALUES (?, ?, ?)",
@@ -173,7 +181,8 @@ def add_teacher(
             clean_optional_text(contact, field="Контакт", max_length=FULL_NAME_MAX),
         ),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
     return int(cursor.lastrowid)
 
 
@@ -302,26 +311,31 @@ def add_subject(
     name: str,
     year: int,
     teacher_id: int | None = None,
+    *,
+    teacher_name: str | None = None,
 ) -> int:
     chosen = clean_school_year(year)
-    cursor = conn.execute(
-        "INSERT INTO subject (child_id, name, year, teacher_id) VALUES (?, ?, ?, ?)",
-        (
-            child_id,
-            clean_text(name, field="Название предмета", max_length=SUBJECT_MAX),
-            chosen,
-            teacher_id,
-        ),
-    )
-    # Первый предмет закрепляет за ребёнком учебный год; дальше его меняет
-    # только явный переход. `WHERE active_year IS NULL` — это seed, а не
-    # перезапись: предмет, заведённый на будущий год заранее, не должен
-    # переключать действующую программу.
-    conn.execute(
-        "UPDATE child SET active_year = ? WHERE id = ? AND active_year IS NULL",
-        (chosen, child_id),
-    )
-    conn.commit()
+    name = clean_text(name, field="Название предмета", max_length=SUBJECT_MAX)
+    if teacher_id is not None and teacher_name and teacher_name.strip():
+        raise Invalid("Выберите учителя из списка или введите новое имя.")
+    with conn:
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        if teacher_name and teacher_name.strip():
+            full_name = clean_text(teacher_name, field="Полное имя", max_length=FULL_NAME_MAX)
+            existing = conn.execute(
+                "SELECT id FROM teacher WHERE full_name = ? ORDER BY id LIMIT 1", (full_name,)
+            ).fetchone()
+            teacher_id = existing["id"] if existing else add_teacher(conn, full_name, commit=False)
+        cursor = conn.execute(
+            "INSERT INTO subject (child_id, name, year, teacher_id) VALUES (?, ?, ?, ?)",
+            (child_id, name, chosen, teacher_id),
+        )
+        # Первый предмет закрепляет учебный год; дальше его меняет явный переход.
+        conn.execute(
+            "UPDATE child SET active_year = ? WHERE id = ? AND active_year IS NULL",
+            (chosen, child_id),
+        )
     return int(cursor.lastrowid)
 
 

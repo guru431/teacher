@@ -13,8 +13,17 @@
                 {% if book['file_path'] %}<small class="book-has-file">файл есть</small>{% endif %}
                 {% if current[book['id']] %}
                 <span class="current-chapter"><span aria-hidden="true">●</span> Сейчас: {{ current[book['id']]['title'] }}</span>
+                {% if is_parent %}
+                <form class="inline-form" method="post" action="{{ base }}/parent/chapters/current/clear">
+                  <input type="hidden" name="textbook_id" value="{{ book['id'] }}">
+                  <input type="hidden" name="child_id" value="{{ child['id'] }}">
+                  <button class="button button-soft button-tiny" type="submit">Снять отметку</button>
+                </form>
                 {% endif %}
-                {% if with_chapter_form and is_parent and chapters[book['id']] %}
+                {% endif %}
+                {% if with_chapter_form and is_parent and book['outline_needs_review'] %}
+                <a href="{{ base }}/parent/textbooks/{{ book['id'] }}/outline-review">Сверить оглавление</a>
+                {% elif with_chapter_form and is_parent and chapters[book['id']] %}
                 <form class="chapter-pick" method="post" action="{{ base }}/parent/chapters/current">
                   <input type="hidden" name="textbook_id" value="{{ book['id'] }}">
                   <input type="hidden" name="child_id" value="{{ child['id'] }}">
@@ -37,19 +46,20 @@
     <h1>{{ child['name'] }}</h1>
     <span class="grade-pill"><span aria-hidden="true">★</span> {{ child['grade'] }} класс</span>
   </div>
-  <div class="profile-message">
-    <span aria-hidden="true">✦</span>
-    <p><strong>Не получается задача?</strong><br>Разберём вместе — ответ ты найдёшь сам.</p>
+  {% if not is_parent %}
+  <div class="button-row">
     <a class="button button-primary" href="{{ base }}/child/{{ child['id'] }}/ask">Спросить помощника</a>
   </div>
+  {% endif %}
 </section>
 
 <nav class="week-switch" aria-label="Разделы ученика">
-  <a class="button button-soft button-tiny" href="{{ base }}/child/{{ child['id'] }}/ask">Разобрать задачу</a>
+  {% if is_parent %}<a class="button button-soft button-tiny" href="{{ base }}/child/{{ child['id'] }}/ask">Разборы</a>{% endif %}
   <a class="button button-soft button-tiny" href="{{ base }}/child/{{ child['id'] }}/homework">Что задано</a>
   <a class="button button-soft button-tiny" href="{{ base }}/child/{{ child['id'] }}/schedule">Расписание</a>
   <a class="button button-soft button-tiny" href="{{ base }}/child/{{ child['id'] }}/search">Поиск в учебниках</a>
 </nav>
+<p class="muted">Серия: {{ standing.streak }} {{ plural(standing.streak, 'день', 'дня', 'дней') }} · Семейная цель недели: {{ standing.family_done }}/{{ standing.family_goal }}</p>
 
 {% if answered %}
 {# Взрослый ответил, пока вкладка была закрыта. Без этой метки ответ
@@ -126,7 +136,7 @@
   <form class="compact-form" method="get" action="{{ base }}/child/{{ child['id'] }}/search">
     <label class="field">
       <span class="field-label">Что ищем</span>
-      <input name="q" maxlength="100" placeholder="например, площадь прямоугольника" required>
+      <input name="q" maxlength="100" placeholder="{% if child['grade'] <= 4 %}например, как сложить числа{% else %}например, площадь прямоугольника{% endif %}" required>
     </label>
     <button class="button button-soft" type="submit">Искать в учебниках</button>
   </form>
@@ -217,9 +227,9 @@
       <small>Нужно восстановить главу темы</small>
       {% elif row['repeat_blocked'] == 'outline' %}
       <small>Сначала нужно сверить оглавление</small>
-      {% else %}
+      {% elif not is_parent %}
       <form class="inline-form" method="post"
-            action="{{ base }}/child/{{ child['id'] }}/repeat/{{ row['topic_id'] }}">
+            action="{{ base }}/child/{{ child['id'] }}/repeat/{{ row['topic_id'] }}" data-busy="Составляю тест…">
         <button class="button button-soft button-tiny" type="submit">Повторить</button>
       </form>
       {% endif %}
@@ -353,6 +363,7 @@
       <form class="compact-form" method="post" action="{{ base }}/parent/accounts/password">
         <input type="hidden" name="account_id" value="{{ login_row['id'] }}">
         <input type="hidden" name="child_id" value="{{ child['id'] }}">
+        {% include "current_password.html" %}
         <label class="field">
           <span class="field-label">Новый пароль <small>от 4 знаков</small></span>
           <input name="password" type="password" autocomplete="new-password" maxlength="256" required>

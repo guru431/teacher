@@ -30,6 +30,30 @@ TODAY = date(2026, 9, 7)
 JPEG = b"\xff\xd8\xff\xe0" + b"0" * 200
 
 
+def test_document_extracts_only_the_beginning_and_cleans_controls(monkeypatch, tmp_path):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from app.vision.store import DOCUMENT_TEXT_MAX, read_document
+
+    txt = tmp_path / "exercise.txt"
+    txt.write_text("Задача 1.\fРеши 2\x00 + 2.", encoding="utf-8")
+    assert read_document(txt) == "Задача 1.\nРеши 2 + 2."
+
+    seen = []
+
+    def pages():
+        for i in range(100):
+            seen.append(i)
+            yield SimpleNamespace(extract_text=lambda: "Правило\f" * DOCUMENT_TEXT_MAX)
+
+    monkeypatch.setattr("app.textbooks.pdf.open_pdf", lambda path: nullcontext(SimpleNamespace(pages=pages())))
+    text = read_document(tmp_path / "exercise.pdf")
+    assert len(text) == DOCUMENT_TEXT_MAX
+    assert text.startswith("Правило\n")
+    assert seen == [0]
+
+
 def test_document_upload_has_its_own_size_limit(monkeypatch, tmp_path):
     from app.vision import store
 
@@ -377,6 +401,94 @@ def test_untried_files_pass_the_failed_batch(conn_factory, tmp_path, monkeypatch
         assert erase_pending(conn, NOW, limit=1) == 0
         assert erase_pending(conn, NOW, limit=1) == 1
     assert stuck.exists() and not good.exists()
+
+
+def test_timed_out_file_batch_records_progress_and_stops_before_next_job(
+    conn_factory, tmp_path, monkeypatch,
+):
+    from threading import Event
+
+    from app import health
+    from app.deletion import _remember_to_erase, erase_pending
+
+    slow_started = Event()
+    release = Event()
+    paths = [tmp_path / name for name in ("first", "slow", "last")]
+    for path in paths:
+        path.touch()
+    real_unlink = Path.unlink
+
+    def unlink(path, *args, **kwargs):
+        if path == paths[1]:
+            slow_started.set()
+            release.wait(5)
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(health, "SHARE_TIMEOUT", 0.1)
+    monkeypatch.setattr(Path, "unlink", unlink)
+    try:
+        with conn_factory() as conn:
+            with conn:
+                _remember_to_erase(conn, [str(path) for path in paths], NOW)
+            assert erase_pending(conn, NOW) == 1
+            assert slow_started.is_set()
+            assert erase_pending(conn, NOW) == 0
+            assert [
+                (row["path"], row["attempts"])
+                for row in conn.execute("SELECT path, attempts FROM pending_file_delete ORDER BY id")
+            ] == [(str(paths[1]), 1), (str(paths[2]), 0)]
+    finally:
+        release.set()
+        with health._probes_lock:
+            running = health._probes_in_flight.get("delete-files")
+        if running is not None:
+            running[0].join(1)
+    assert paths[2].exists()
+
+
+def test_nightly_drain_crosses_batch_boundary_even_with_a_failed_file(
+    conn_factory, tmp_path, monkeypatch,
+):
+    from app.deletion import _remember_to_erase, drain_pending, pending_erasures
+
+    stuck = tmp_path / "failed"
+    stuck.touch()
+    paths = [tmp_path / f"expired-{index}" for index in range(201)]
+    for path in paths:
+        path.touch()
+    real_unlink = Path.unlink
+
+    def unlink(path, *args, **kwargs):
+        if path == stuck:
+            raise PermissionError()
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    with conn_factory() as conn:
+        with conn:
+            _remember_to_erase(conn, [str(path) for path in (stuck, *paths)], NOW)
+        assert drain_pending(conn, NOW, budget=3) == len(paths)
+        assert pending_erasures(conn) == 1
+    assert stuck.is_file() and not any(path.exists() for path in paths)
+
+
+def test_vacuum_finishes_by_truncating_the_wal(tmp_path):
+    from contextlib import closing
+
+    from app.db import connect
+    from app.vision.store import compact
+
+    path = tmp_path / "teacher.db"
+    with closing(connect(path)) as conn:
+        conn.executescript(
+            "CREATE TABLE data (value TEXT);"
+            "INSERT INTO data VALUES ('removed private text');"
+            "DELETE FROM data;"
+        )
+        wal = path.with_suffix(".db-wal")
+        assert wal.stat().st_size > 0
+        compact(conn)
+        assert wal.stat().st_size == 0
 
 
 def test_export_contains_the_whole_contour(client, conn_factory, accounts):

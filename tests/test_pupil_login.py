@@ -55,7 +55,8 @@ def test_child_login_cannot_be_deleted_on_its_own(client, parent_login, conn_fac
     with conn_factory() as conn:
         account_id = conn.execute("SELECT id FROM account WHERE child_id = 1").fetchone()["id"]
 
-    refused = client.post(f"/parent/delete/account/{account_id}")
+    refused = client.post(f"/parent/delete/account/{account_id}",
+                          data={"current_password": "секрет-родителя"})
 
     assert refused.status_code == 409
     assert "вместе с самим учеником" in refused.text
@@ -79,7 +80,8 @@ def test_parent_login_is_still_deletable(client, parent_login, conn_factory):
     parent_login()
     client.post(
         "/parent/accounts",
-        data={"role": "parent", "login": "papa", "password": "пароль-папы"},
+        data={"role": "parent", "login": "papa", "password": "пароль-папы",
+              "current_password": "секрет-родителя"},
     )
     with conn_factory() as conn:
         papa = conn.execute("SELECT id FROM account WHERE login = 'papa'").fetchone()["id"]

@@ -16,12 +16,18 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from http.client import HTTPException
+from itertools import islice
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from app.deletion import DeletionChanged, confirmation_stamp, record_identity
+from app.db import checkpoint_deleted_data
+from app.deletion import (
+    DeletionChanged, confirmation_stamp, publish_file_lease as publish_original,
+    record_identity, register_file_lease,
+)
 from app.errors import Invalid
 from app.llm import KEY_ENV, GatewayConfigurationError, LLMUnavailable, ask, gateway_base_url
+from app.validation import _CONTROL
 
 log = logging.getLogger("teacher.vision")
 
@@ -45,12 +51,15 @@ DOCUMENT_SUFFIXES = {".pdf", ".txt", ".md", ".csv"}
 # Столько текста берётся из документа: условие задачи — это абзац, а не
 # методичка на сорок страниц, и весь файл в контекст модели класть незачем.
 DOCUMENT_TEXT_MAX = 4000
+DOCUMENT_PDF_MAX_PAGES = 25
+_EXTRACTED_TEXT_TRANSLATION = str.maketrans({
+    **dict.fromkeys(_CONTROL - {"\n", "\t"}, None),
+    "\r": "\n",
+    "\f": "\n",
+    "\v": "\n",
+})
 # Куда что кладётся — и во временном каталоге рядом с базой, и на шаре.
 _FOLDERS = {"image": "photos", "audio": "voice", "document": "docs"}
-# Запрос ограничен бюджетом значительно меньше часа. Если его процесс исчез,
-# ночная уборка подберёт зарегистрированный путь после этого срока.
-_STAGING_LEASE = timedelta(hours=1)
-
 READ_TASK = (
     "На фотографии — школьное задание. Перепиши текст задачи дословно, как он"
     " написан. Не решай её, не объясняй и ничего не добавляй от себя."
@@ -128,29 +137,13 @@ def store_upload(
     target_dir.mkdir(parents=True, exist_ok=True)
     target = target_dir / f"{uuid.uuid4().hex}{suffix}"
     if conn is not None and moment is not None:
-        _register_original(conn, target, moment)
+        register_file_lease(conn, target, moment)
     try:
         target.write_bytes(data)
     except OSError:
         drop_original(target, conn=conn, moment=moment)
         raise
     return target
-
-
-def _register_original(conn: sqlite3.Connection, path: Path, moment: datetime) -> None:
-    with conn:
-        conn.execute(
-            "INSERT INTO pending_file_delete (path, created_at, available_at) VALUES (?, ?, ?)",
-            (str(path), moment.isoformat(), (moment + _STAGING_LEASE).isoformat()),
-        )
-
-
-def publish_original(conn: sqlite3.Connection, path: str | Path) -> None:
-    """Снять временную регистрацию в транзакции, которая прикрепляет файл."""
-    conn.execute(
-        "DELETE FROM pending_file_delete WHERE path = ? AND available_at IS NOT NULL",
-        (str(path),),
-    )
 
 
 def keep_original(
@@ -184,7 +177,7 @@ def keep_original(
 
     target_dir = files_root / _FOLDERS[kind]
     target = target_dir / staged.name
-    _register_original(conn, target, moment)
+    register_file_lease(conn, target, moment)
 
     def move() -> str:
         target_dir.mkdir(parents=True, exist_ok=True)
@@ -231,7 +224,7 @@ def read_task_from_photo(
             " напечатать задачу текстом."
         ) from error
 
-    text = reply.text.strip()
+    text = _extracted_text(reply.text)
     if len(text) < 5:
         raise Invalid("На фотографии не видно текста задачи. Попробуйте снять ближе.")
     return text
@@ -304,7 +297,7 @@ def transcribe(path: Path, *, timeout: float | None = None) -> str:
         log.warning("служба диктовки ответила не текстом (%s)", type(payload).__name__)
         raise Invalid(unreadable)
 
-    text = (payload.get("text") or "").strip()
+    text = _extracted_text(payload.get("text") or "")
     if not text:
         raise Invalid("В записи не слышно речи. Попробуйте продиктовать ещё раз.")
     return text
@@ -335,6 +328,10 @@ def kind_of(filename: str) -> str:
     )
 
 
+def _extracted_text(text: str) -> str:
+    return text.replace("\r\n", "\n").translate(_EXTRACTED_TEXT_TRANSLATION).strip()
+
+
 def read_document(path: Path) -> str:
     """Текст из PDF или текстового файла. Без модели: она тут не нужна.
 
@@ -343,28 +340,35 @@ def read_document(path: Path) -> str:
     отвергается, а не превращается в пустое вложение.
     """
     if path.suffix.lower() == ".pdf":
-        from app.textbooks.pdf import read_pages
+        from app.textbooks.pdf import NotAPdf, open_pdf
 
         try:
-            text = "\n".join(read_pages(path)).strip()
-        except Exception as error:
-            # Присланный файл может быть чем угодно, включая обрезанный на
-            # половине PDF: разборщик роняет своё исключение, а ребёнку это
-            # выглядело бы пятисоткой вместо «файл не читается».
-            log.warning("не разобрался файл %s (%s)", path.suffix, type(error).__name__)
+            pieces = []
+            remaining = DOCUMENT_TEXT_MAX
+            with open_pdf(path) as reader:
+                for page in islice(reader.pages, DOCUMENT_PDF_MAX_PAGES):
+                    piece = _extracted_text(page.extract_text() or "")
+                    if not piece:
+                        continue
+                    remaining -= bool(pieces)
+                    pieces.append(piece[:remaining])
+                    remaining -= len(pieces[-1])
+                    if remaining <= 1:
+                        break
+            text = "\n".join(pieces)
+        except NotAPdf as error:
             raise Invalid(
-                f"Файл «{path.name}» не читается — попробуйте другой или"
-                " сфотографируйте нужную страницу."
-            ) from None
+                f"Файл «{path.name}» не читается: {error}. Сфотографируйте нужную страницу."
+            ) from error
         if len(text) < 20:
             raise Invalid(
-                f"В файле «{path.name}» нет текста — похоже, это скан."
+                f"В начале файла «{path.name}» нет текста — возможно, это скан."
                 " Сфотографируйте нужную страницу, её я прочитаю."
             )
     else:
         # Кодировка присланного файла неизвестна: «сломанные» байты заменяются,
         # а не роняют разбор целиком.
-        text = path.read_text(encoding="utf-8", errors="replace").strip()
+        text = _extracted_text(path.read_text(encoding="utf-8", errors="replace"))
         if not text:
             raise Invalid(f"Файл «{path.name}» пустой.")
     return text[:DOCUMENT_TEXT_MAX]
@@ -456,13 +460,14 @@ def media_count(conn: sqlite3.Connection, child_id: int) -> int:
     ).fetchone()[0]
 
 
-def purge_media(conn: sqlite3.Connection, today: date, moment: datetime) -> int:
+def purge_media(
+    conn: sqlite3.Connection, today: date, moment: datetime, *, erase: bool = True
+) -> int:
     """Удалить снимки старше срока. Возвращает число удалённых файлов.
 
     Удаляется файл, а строка задачи остаётся: разбор без снимка осмыслен, а
-    без задачи — нет. `secure_delete` перезаписывает страницы в базе, но не в
-    журнале, поэтому после массового удаления вызывается checkpoint и `VACUUM`
-    (см. чек-лист в docs/data-lifecycle.md).
+    без задачи — нет. Ночная команда обрабатывает очередь и сжимает БД после
+    того, как все задания добавлены.
 
     Ссылки обнуляются и файлы ставятся в очередь ОДНОЙ транзакцией — той же
     надёжностью, что и `delete_record`. Прежде это были две записи подряд:
@@ -508,9 +513,9 @@ def purge_media(conn: sqlite3.Connection, today: date, moment: datetime) -> int:
         _remember_to_erase(conn, [row["path"] for row in rows + kept], moment)
 
     erased = rows + kept
-    if erased:
+    if erased and erase:
         erase_pending(conn, moment)
-        compact(conn)
+        checkpoint_deleted_data(conn)
     return len(erased)
 
 
@@ -521,10 +526,11 @@ def compact(conn: sqlite3.Connection) -> None:
     удалённые строки живут в журнале до checkpoint. Без этих двух шагов
     обещание «удаление действительно удаляет» верно только на словах.
     """
-    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    # VACUUM не идёт внутри транзакции — соединение должно быть в autocommit.
-    conn.commit()
-    conn.execute("VACUUM")
+    try:
+        # VACUUM сам пишет в WAL. Финальный checkpoint должен идти после него.
+        conn.execute("VACUUM")
+    finally:
+        checkpoint_deleted_data(conn)
 
 
 def _child_media_paths(conn: sqlite3.Connection, child_id: int) -> list[sqlite3.Row]:
@@ -576,7 +582,7 @@ def forget_child_media(
 
     if rows:
         erase_pending(conn, moment)
-        compact(conn)
+        checkpoint_deleted_data(conn)
     return len(rows)
 
 

@@ -19,6 +19,7 @@ Apache обрывает запрос по `timeout=300`. Родитель зап
 import argparse
 import base64
 import logging
+import math
 import sqlite3
 import subprocess
 import sys
@@ -27,7 +28,9 @@ from pathlib import Path
 
 from app.deletion import record_identity
 from app.errors import Conflict, Invalid, NotFound
-from app.llm import LLMUnavailable, ask
+from app.clock import now, today as local_today
+from app.llm import DAILY_LIMIT_USD, PRICES, LLMStop, LLMUnavailable, ask, budget_status, spent_today
+from app.textbooks.pdf import verify_pdf
 from app.textbooks.store import (
     _mark_failed,
     _mark_failed_in_transaction,
@@ -42,6 +45,11 @@ log = logging.getLogger("teacher.textbooks.ocr")
 RENDER_WIDTH = 1600
 RENDER_DPI = 150
 BLANK_PAGE = "[[ПУСТАЯ_СТРАНИЦА]]"
+MAX_CONSECUTIVE_FAILURES = 5
+CHAT_RESERVE_USD = 0.30
+PAGE_OUTPUT_TOKENS = 1200
+# Резерв до вызова для страницы с длинной стороной не более 1600 пикселей.
+PAGE_INPUT_TOKEN_ESTIMATE = 8192
 READ_PAGE = (
     "Перепиши весь текст с этой страницы учебника дословно, сохраняя номера"
     " параграфов и заданий. Формулы записывай словами или как есть. Только"
@@ -89,8 +97,10 @@ def read_page(conn, image: Path) -> str | None:
             [{"role": "user", "content": READ_PAGE}],
             images=[encoded],
             temperature=0.1,
-            max_tokens=1200,
+            max_tokens=PAGE_OUTPUT_TOKENS,
         )
+    except LLMStop:
+        raise
     except LLMUnavailable:
         # Одна не прочитанная страница не должна ронять весь учебник: текст
         # соседних глав всё равно полезен.
@@ -101,9 +111,7 @@ def read_page(conn, image: Path) -> str | None:
 
 def total_pages(pdf: Path) -> int:
     """Число страниц в файле. Отдельной функцией — её подменяют тесты."""
-    from pypdf import PdfReader
-
-    return len(PdfReader(str(pdf)).pages)
+    return verify_pdf(pdf)
 
 
 def _store_page(
@@ -141,15 +149,17 @@ def _read_pages(conn, textbook_id: int) -> dict[int, str]:
 
 
 def recognise(
-    conn, textbook_id: int, *, first: int | None = None, last: int | None = None
+    conn, textbook_id: int, *, first: int | None = None, last: int | None = None,
+    max_usd: float | None = None,
 ) -> int:
     """Распознать книгу и разложить по главам. Возвращает число глав.
 
     `first=None` — пропускать все прочитанные страницы, включая пустые листы.
     Явный `--from-page` перечитывает запрошенный диапазон.
     """
-    from app.clock import now
     from app.textbooks.pdf import split_into_chapters
+    if max_usd is not None and (not math.isfinite(max_usd) or max_usd < 0):
+        raise Invalid("Лимит --max-usd должен быть конечным неотрицательным числом.")
     identity = record_identity(conn, "textbook", textbook_id)
     book = conn.execute(
         "SELECT title, file_path FROM textbook WHERE id = ?", (textbook_id,)
@@ -166,6 +176,8 @@ def recognise(
     # причины. Перевод тот же, что в `verify_pdf`.
     try:
         total = total_pages(pdf)
+    except Invalid:
+        raise
     except Exception as error:
         raise Invalid(
             f"Файл учебника не читается ({type(error).__name__}) — приложите его заново."
@@ -190,6 +202,12 @@ def recognise(
         else [number for number in range(1, last + 1) if number not in known]
     )
     print(f"«{book['title']}»: страниц {total}, в очереди {len(numbers)}")
+    read_now = failures = 0
+    stop: str | None = None
+    stop_reason: str | None = None
+    start_usage = conn.execute("SELECT COALESCE(MAX(id), 0) FROM llm_usage").fetchone()[0]
+    price_in, price_out = PRICES["vision"]
+    next_page_estimate = (PAGE_INPUT_TOKEN_ESTIMATE * price_in + PAGE_OUTPUT_TOKENS * price_out) / 1_000_000
 
     # Распознавание идёт сорок минут, и оборвать его может что угодно — сеть,
     # ctrl-c, перезагрузка. Прежде статус так и оставался `pending` навсегда, и
@@ -204,16 +222,39 @@ def recognise(
             workdir = Path(tmp)
             for number in numbers:
                 require_file_version(conn, textbook_id, version, identity)
+                day = local_today()
+                if budget := budget_status(conn, day):
+                    stop, stop_reason = "budget", budget
+                    break
+                if spent_today(conn, day.isoformat()) + next_page_estimate > DAILY_LIMIT_USD - CHAT_RESERVE_USD:
+                    stop, stop_reason = "budget", "дневной остаток оставлен для подсказок"
+                    break
+                if max_usd is not None:
+                    spent = conn.execute(
+                        "SELECT COALESCE(SUM(cost_estimate), 0) FROM llm_usage"
+                        " WHERE id > ? AND model = 'vision'", (start_usage,),
+                    ).fetchone()[0]
+                    if spent + next_page_estimate > max_usd:
+                        stop, stop_reason = "budget", "достигнут лимит --max-usd"
+                        break
                 image = render_page(pdf, number, workdir)
                 require_file_version(conn, textbook_id, version, identity)
-                text = read_page(conn, image)
-                image.unlink(missing_ok=True)
+                try:
+                    text = read_page(conn, image)
+                except LLMStop as error:
+                    stop, stop_reason = "model", str(error)
+                    break
+                finally:
+                    image.unlink(missing_ok=True)
                 if text is None:
-                    # Модель не ответила: строки нет вовсе, и страница попадёт
-                    # в следующий прогон. Пустая строка — другое: «страница
-                    # прочитана, текста на ней нет».
+                    failures += 1
+                    if failures >= MAX_CONSECUTIVE_FAILURES:
+                        stop, stop_reason = "model", "модель не прочитала несколько страниц подряд"
+                        break
                     continue
+                failures = 0
                 _store_page(conn, textbook_id, number, text, now().isoformat(), version, identity)
+                read_now += 1
                 if number % 10 == 0 or number == last:
                     print(f"  страница {number}/{last}", flush=True)
         # Собираем главы из последних сохранённых страниц. Для того же файла
@@ -223,17 +264,19 @@ def recognise(
             require_file_version(conn, textbook_id, version, identity)
             known = _read_pages(conn, textbook_id)
             read = len(known)
+            if numbers and not read_now and stop is None:
+                stop, stop_reason = "model", "ни одна страница из очереди не прочитана"
             if read:
                 pages = [known.get(number, "") for number in range(1, total + 1)]
                 pieces = split_into_chapters(pages, require_text_layer=False)
                 _store_pieces(conn, textbook_id, pieces, complete=read == total)
                 conn.execute(
-                    "UPDATE textbook SET parse_status = ?, parse_error = NULL, pages_read = ?"
+                    "UPDATE textbook SET parse_status = ?, parse_error = ?, pages_read = ?"
                     " WHERE id = ?",
-                    ("done" if read == total else "partial", read, textbook_id),
+                    ("done" if read == total and stop is None else "partial", stop, read, textbook_id),
                 )
             else:
-                _mark_failed_in_transaction(conn, textbook_id, "model")
+                _mark_failed_in_transaction(conn, textbook_id, stop or "model")
     except (Conflict, NotFound):
         raise
     except BaseException:
@@ -245,12 +288,14 @@ def recognise(
             log.exception("не удалось сохранить сбой распознавания книги %d", textbook_id)
         raise
 
-    if not read:
+    if numbers and not read_now:
         raise Invalid(
             "Ни одной страницы распознать не удалось — проверьте, отвечает ли"
-            " роль vision шлюза, и повторите."
+            f" роль vision шлюза, и повторите. Причина: {stop_reason or 'ответ отсутствует'}."
         )
 
+    if stop_reason:
+        print(f"Распознавание остановлено: {stop_reason}.")
     print(f"страниц прочитано: {read} из {total}")
     return len(pieces)
 
@@ -267,12 +312,14 @@ def _main() -> None:
     # Без `--from-page` распознавание пропускает готовые страницы.
     parser.add_argument("--from-page", type=int, default=None, metavar="N")
     parser.add_argument("--to-page", type=int, default=None, metavar="N")
+    parser.add_argument("--max-usd", type=float, default=None, metavar="USD",
+                        help="лимит оценки стоимости прогона с резервом на очередную страницу")
     args = parser.parse_args()
 
     conn = connect(get_settings().db_path)
     try:
         chapters = recognise(
-            conn, args.textbook, first=args.from_page, last=args.to_page
+            conn, args.textbook, first=args.from_page, last=args.to_page, max_usd=args.max_usd,
         )
     except (Conflict, Invalid, NotFound) as error:
         raise SystemExit(str(error)) from None

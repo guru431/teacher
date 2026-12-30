@@ -700,3 +700,12 @@ def test_moving_a_lesson_within_its_own_day_is_still_allowed(school):
 
     numbers = [lesson.lesson_no for lesson in day_schedule(conn, child, MONDAY)]
     assert numbers == [3]
+
+
+def test_moving_a_lesson_cannot_overlap_another_occurrence_of_its_slot(school):
+    conn, child = school["conn"], school["child_id"]
+    slot = add_slot(conn, school["period_id"], 1, 1, school["math"])
+    move_lesson(conn, child, slot, MONDAY, new_date=NEXT_MONDAY, new_lesson_no=2)
+
+    with pytest.raises(Conflict, match="урок 2 уже занят"):
+        move_lesson(conn, child, slot, NEXT_MONDAY, new_lesson_no=2)

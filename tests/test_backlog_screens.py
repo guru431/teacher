@@ -12,6 +12,55 @@ from app.tutor.store import add_task, ensure_topic, finish, record_mastery, star
 NOW = datetime(2026, 9, 6, 12, tzinfo=UTC)
 
 
+def test_parent_cannot_start_a_child_study_action(client, conn_factory, parent_login):
+    parent_login()
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Математика", 2026)
+        homework = add_homework(conn, 1, subject, "2026-09-08", "Задание", NOW)
+        topic = ensure_topic(conn, subject, None)
+    for path, data in [
+        ("/child/1/ask", {"text": "Решить пример"}),
+        (f"/homework/{homework}/discuss", {"child_id": 1}),
+        ("/child/1/quiz", {"subject_id": subject}),
+        (f"/child/1/repeat/{topic}", {}),
+    ]:
+        assert client.post(path, data=data).status_code == 400
+    assert 'data-recorder' not in client.get("/child/1/ask").text
+    homework_page = client.get("/child/1/homework").text
+    assert f'action="/homework/{homework}/discuss"' not in homework_page
+    assert 'action="/child/1/quiz"' not in homework_page
+    with conn_factory() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM task").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM quiz").fetchone()[0] == 0
+
+
+def test_session_dictation_returns_a_draft_and_discards_the_recording(
+    client, conn_factory, parent_login, child_login, monkeypatch,
+):
+    parent_login()
+    with conn_factory() as conn:
+        task = add_task(conn, 1, "Задача", NOW)
+        session = start_session(conn, 1, task, NOW)
+    calls = []
+
+    def transcribe(path, *, timeout):
+        assert path.is_file() and timeout == 60
+        calls.append(path)
+        return "Сначала складываю"
+
+    monkeypatch.setattr("app.web.routes_tutor.transcribe", transcribe)
+    path = f"/session/{session}/dictate"
+    audio = {"file": ("note.wav", b"sample", "audio/wav")}
+    assert client.post(path, files=audio).status_code == 400
+    assert not calls
+    child_login()
+    assert client.post(path, files=audio).json() == {"text": "Сначала складываю"}
+    assert len(calls) == 1 and not calls[0].exists()
+    with conn_factory() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM message").fetchone()[0] == 0
+        assert conn.execute("SELECT ok FROM feature_state WHERE name = 'voice'").fetchone()[0] == 1
+
+
 @pytest.mark.parametrize("practice_answer", ["15", ""])
 def test_parent_has_no_answer_fields_in_quiz_or_practice(
     client, conn_factory, parent_login, child_login, practice_answer
@@ -147,6 +196,9 @@ def test_edition_review_rebinds_preparation_without_rewriting_history(
         with conn:
             _store_pieces(conn, book, [Piece("2", "Сложение дробей", "Старый текст", 3, 5)])
         old_chapter = conn.execute("SELECT id FROM chapter WHERE textbook_id = ?", (book,)).fetchone()[0]
+        old_topic = ensure_topic(conn, subject, old_chapter)
+        with conn:
+            record_mastery(conn, 1, old_topic, correct=True, today=NOW.date())
         mark = add_mark(conn, 1, "2026-09-10", "test", text="Дроби", moment=NOW)
         save_preparation(conn, 1, mark, subject, [old_chapter], NOW)
         review_chapter(conn, 1, mark, old_chapter, NOW)
@@ -160,6 +212,7 @@ def test_edition_review_rebinds_preparation_without_rewriting_history(
         monkeypatch.setattr("app.textbooks.pdf.read_pages", lambda path: ["страница"] * 9)
         monkeypatch.setattr("app.textbooks.pdf.split_into_chapters", lambda pages: [
             Piece("4", "Сложение дробей", "Новый текст", 7, 9),
+            Piece("5", "Вычитание дробей", "Другой текст", 9, 9),
         ])
         parse_file(conn, book, NOW, source=pdf, expected_path=latest)
 
@@ -173,16 +226,34 @@ def test_edition_review_rebinds_preparation_without_rewriting_history(
         assert "§ 2 · Сложение дробей · листы 3–5" in screen
         assert "§ 4 · Сложение дробей · листы 7–9" in screen
         assert "Контрольная 2026-09-10 · Дроби · повторено" in screen
+        assert "Предложенное соответствие" in screen
+        wrong_chapter = next(chapter["id"] for chapter in review["added"])
+        answer = client.post(
+            url + "/map",
+            data={"snapshot_id": match["old"]["id"], "chapter_id": wrong_chapter, "stamp": review["stamp"]},
+            follow_redirects=False,
+        )
+        assert answer.status_code == 303
+        review = compare_outlines(conn, row)
         answer = client.post(
             url + "/map",
             data={"snapshot_id": match["old"]["id"], "chapter_id": new_chapter, "stamp": review["stamp"]},
             follow_redirects=False,
         )
         assert answer.status_code == 303
+        _, [retained] = preparation(conn, 1, mark)
+        assert retained["id"] == old_chapter
+        stamp = compare_outlines(conn, row)["stamp"]
+        answer = client.post(
+            f"/parent/textbooks/{book}/confirm-outline", data={"stamp": stamp}, follow_redirects=False,
+        )
+        assert answer.status_code == 303
         _, [moved] = preparation(conn, 1, mark)
         assert moved["id"] == new_chapter and moved["reviewed_at"] == NOW.isoformat()
+        assert moved["level"] == "shaky"
         assert conn.execute("SELECT chapter_id FROM task WHERE id = ?", (task,)).fetchone()[0] == old_chapter
         assert conn.execute("SELECT outline_retired FROM chapter WHERE id = ?", (old_chapter,)).fetchone()[0] == 1
+        assert conn.execute("SELECT outline_retired FROM chapter WHERE id = ?", (wrong_chapter,)).fetchone()[0] == 0
 
 
 def test_empty_chosen_year_is_explained_without_hiding_old_homework(client, conn_factory, parent_login):

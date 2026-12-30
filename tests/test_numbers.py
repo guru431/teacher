@@ -261,3 +261,26 @@ def test_worded_numbers_keep_variable_names_including_negative_values():
     assert same_answer("x=три, y=два", "x=два, y=три") is False
     assert same_answer("x=минус три, y=минус два", "x=минус два, y=минус три") is False
     assert same_answer("x=две трети", "x=2/3") is True
+
+
+@pytest.mark.parametrize(("given", "expected"), [
+    ("три пятых", "3/5"), ("три четвёртых", "3/4"), ("одна десятая", "0,1"),
+    ("два десятка", "20"), ("три сотни", "300"),
+    ("2 3/5", "13/5"), ("-1 1/2", "-1,5"), ("1\u00a0500", "1500"),
+    ("х = 5", "x = 5"), ("у = 3, х = 2", "x = 2, y = 3"),
+    ("5, x = 5", "x = 5, y = 5"), ("5, 5 см", "5 см, 5 м"),
+    ("береза", "берёза"), ("15см", "15 см"), ("60км/ч", "60 км/ч"),
+    ("15 руб., 20 коп.", "15 руб, 20 коп"), ("x1 = 2", "х1 = 2"),
+    ("x1 = 2", "2"), ("1 500/600", "11/6"),
+    (r"$\frac{3}{4}$", "3/4"), (r"$50\%$", "0,5"), ("–5", "-5"),
+])
+def test_school_notation_remains_checkable(given, expected):
+    assert same_answer(given, expected) is True
+
+
+@pytest.mark.parametrize(("given", "expected"), [
+    ("три пятых", "3"), ("три четвёртых", "3"), ("одна десятая", "1"),
+    ("два десятка", "2"), ("три сотни", "3"),
+])
+def test_fraction_and_scale_words_are_part_of_the_value(given, expected):
+    assert same_answer(given, expected) is False

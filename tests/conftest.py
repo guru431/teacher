@@ -55,7 +55,21 @@ def gateway_key() -> str | None:
 def confirmation_form(response) -> dict[str, str]:
     match = re.search(r'name="stamp" value="([^"]+)"', response.text)
     assert match, "форма подтверждения не содержит метку"
-    return {"stamp": match[1]}
+    fields = {"stamp": match[1]}
+    if 'name="current_password"' in response.text:
+        fields["current_password"] = "секрет-родителя"
+    return fields
+
+
+def api_routes(routes):
+    from fastapi.routing import APIRoute
+
+    for route in routes:
+        if isinstance(route, APIRoute):
+            yield route
+        elif hasattr(route, "original_router"):
+            # FastAPI включает дочерние роутеры лениво.
+            yield from api_routes(route.original_router.routes)
 
 
 @pytest.fixture(scope="session")

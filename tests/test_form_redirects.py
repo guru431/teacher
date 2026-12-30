@@ -56,8 +56,10 @@ def test_parent_forms_return_to_parent_page(client, parent_login):
             {"name": "Младший", "grade": "1", "login": "mladshiy", "password": "пароль"},
         ),
         ("/parent/teachers", {"full_name": "Иванова Мария Петровна"}),
-        ("/parent/accounts", {"login": "babushka", "password": "пароль-бабушки", "role": "parent"}),
-        ("/parent/accounts/password", {"account_id": "1", "password": "новый пароль"}),
+        ("/parent/accounts", {"login": "babushka", "password": "пароль-бабушки", "role": "parent",
+                              "current_password": "секрет-родителя"}),
+        ("/parent/accounts/password", {"account_id": "1", "password": "новый пароль",
+                                       "current_password": "секрет-родителя"}),
     ]:
         response = client.post(path, data=data, follow_redirects=False)
 
@@ -103,7 +105,8 @@ def test_forms_about_one_pupil_return_to_that_pupils_card(client, parent_login, 
         ("/parent/accounts/login", {"account_id": account_id, "login": "syn2", "child_id": "1"}),
         (
             "/parent/accounts/password",
-            {"account_id": account_id, "password": "новый пароль", "child_id": "1"},
+            {"account_id": account_id, "password": "новый пароль", "child_id": "1",
+             "current_password": "секрет-родителя"},
         ),
         ("/parent/accounts/end-sessions", {"account_id": account_id, "child_id": "1"}),
     ]:

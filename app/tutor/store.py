@@ -15,7 +15,7 @@ from time import monotonic
 
 from app.clock import local_date, now
 from app.errors import Conflict, Invalid, NotFound
-from app.llm import LLMUnavailable, ask
+from app.llm import LLMUnavailable, ask, budget_status
 from app.tutor import dialog, excerpt, guard, numbers
 from app.validation import PLACE_MAX, clean_multiline_text, clean_optional_text
 
@@ -264,7 +264,9 @@ def page_text_for(
         return None
     row = conn.execute(
         "SELECT p.text FROM book_page p JOIN textbook b ON b.id = p.textbook_id"
-        " WHERE p.textbook_id = ? AND p.number = ? + b.page_offset",
+        " WHERE p.textbook_id = ? AND p.number = ? + b.page_offset"
+        " AND b.outline_needs_review = 0"
+        " AND (b.page_offset = 0 OR b.page_offset_for IS NULL OR b.page_offset_for = b.file_path)",
         (book_id, int(found.group(1))),
     ).fetchone()
     return (row["text"] or None) if row else None
@@ -527,7 +529,7 @@ def session_of(conn: sqlite3.Connection, session_id: int, child_id: int) -> sqli
     row = conn.execute(
         "SELECT s.*, t.text AS task_text, t.answer AS task_answer, t.chapter_id,"
         " t.subject_id, t.book_id, t.place, t.instance_key, t.solve_state, t.solve_attempts, t.solve_at, t.solve_retry_after,"
-        " b.title AS book_title, c.grade AS grade"
+        " b.title AS book_title, b.kind AS book_kind, c.grade AS grade"
         " FROM session s JOIN task t ON t.id = s.task_id"
         " LEFT JOIN textbook b ON b.id = t.book_id"
         " JOIN child c ON c.id = s.child_id"
@@ -547,6 +549,33 @@ def history(conn: sqlite3.Connection, session_id: int) -> list[sqlite3.Row]:
     )
 
 
+def _dialog_history(conn: sqlite3.Connection, session_id: int) -> list[tuple[str, str]]:
+    past: list[tuple[str, str]] = []
+    guesses = 0
+    for row in history(conn, session_id):
+        role, content = row["role"], row["content"]
+        if role == "helper" and (
+            row["guard_verdict"] != "clean"
+            or (row["model"] is None and content in {NO_REFERENCE, UNREADABLE, RIGHT, WRONG, ENOUGH_GUESSING})
+        ):
+            continue
+        if role == "system":
+            continue
+        if role == "child":
+            if row["is_unchecked_answer"]:
+                continue
+            if row["is_answer"] or (row["is_answer"] is None and content.startswith("Мой ответ: ")):
+                guesses += 1
+                continue
+        if guesses:
+            past.append(("child", f"Ребёнок пробовал проверить ответ (попыток: {guesses})."))
+            guesses = 0
+        past.append((role, content))
+    if guesses:
+        past.append(("child", f"Ребёнок пробовал проверить ответ (попыток: {guesses})."))
+    return past
+
+
 def _remember(
     conn: sqlite3.Connection,
     session_id: int,
@@ -559,12 +588,16 @@ def _remember(
     model: str | None = None,
     tokens: int = 0,
     is_answer: bool = False,
+    is_unchecked_answer: bool = False,
+    guard_retried: bool = False,
     commit: bool = True,
 ) -> None:
     conn.execute(
         "INSERT INTO message (session_id, role, content, guard_verdict, stage, model,"
-        " tokens, created_at, is_answer) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (session_id, role, content, verdict, stage, model, tokens, moment.isoformat(), is_answer),
+        " tokens, created_at, is_answer, is_unchecked_answer, guard_retried)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (session_id, role, content, verdict, stage, model, tokens, moment.isoformat(),
+         is_answer, is_unchecked_answer, guard_retried),
     )
     if commit:
         conn.commit()
@@ -597,7 +630,7 @@ def hint(
         if session["ended_at"]:
             raise Invalid("Этот разбор уже закончен.")
         stage = dialog.next_stage(session["stage"]) if advance else session["stage"]
-        past = [(row["role"], row["content"]) for row in history(conn, session_id)]
+        past = _dialog_history(conn, session_id)
         if confused:
             conn.execute("UPDATE session SET confusions = confusions + 1 WHERE id = ?", (session_id,))
         if child_note:
@@ -609,7 +642,9 @@ def hint(
     chapter_text = None
     if session["chapter_id"]:
         chapter = conn.execute(
-            "SELECT text FROM chapter WHERE id = ?", (session["chapter_id"],)
+            "SELECT ch.text FROM chapter ch JOIN textbook b ON b.id = ch.textbook_id"
+            " WHERE ch.id = ? AND ch.outline_retired = 0 AND b.outline_needs_review = 0",
+            (session["chapter_id"],),
         ).fetchone()
         # Из главы берётся то, что относится к вопросу, а не всегда её начало.
         # Глава распознанного учебника — десятки тысяч знаков, и правило из её
@@ -628,10 +663,13 @@ def hint(
     if workbook_text is None and session["book_id"]:
         current = conn.execute(
             "SELECT ch.text FROM chapter ch JOIN textbook b ON b.id = ch.textbook_id"
-            " WHERE b.id = ? AND b.kind = 'workbook' AND ch.is_current = 1",
+            " WHERE b.id = ? AND b.kind = 'workbook' AND ch.is_current = 1"
+            " AND b.outline_needs_review = 0 AND ch.outline_retired = 0",
             (session["book_id"],),
         ).fetchone()
         workbook_text = current["text"] if current else None
+    if workbook_text and chapter_text and workbook_text in chapter_text:
+        workbook_text = None
 
     if confused and child_note != CONFUSED_NOTE:
         child_note = f"{CONFUSED_NOTE}\n\n{child_note}" if child_note else CONFUSED_NOTE
@@ -642,9 +680,11 @@ def hint(
         history=past,
         chapter_text=chapter_text,
         workbook_text=workbook_text,
+        book_kind=session["book_kind"],
         child_note=child_note,
     )
 
+    first_reply = None
     try:
         reply = ask(conn, "dialog", request.messages)
     except LLMUnavailable as error:
@@ -654,6 +694,28 @@ def hint(
         # которую он нажал, не показывалась никогда. Лестницу проматывал сбой
         # сети, а не понимание.
         shown, verdict, reply = str(error), "error", None
+    if (
+        reply is not None
+        and guard.leaks_answer(reply.text, session["task_answer"], stage=stage)
+        and not budget_status(conn, local_date(now()))
+    ):
+        # Одна короткая попытка. Черновик с утёкшим ответом в контекст не входит.
+        retry_messages = [
+            {
+                **request.messages[0],
+                "content": request.messages[0]["content"] + (
+                    "\n\nВместо выполнения ступени задай один наводящий вопрос. "
+                    "Не вычисляй, не называй ответ и не используй нумерованный список."
+                ),
+            },
+            *request.messages[1:],
+        ]
+        try:
+            retry = ask(conn, "dialog", retry_messages, timeout=30, max_tokens=120)
+        except LLMUnavailable:
+            pass
+        else:
+            first_reply, reply = reply, retry
 
     # Эталон в контекст не попадал; здесь — второй замок на случай, если модель
     # угадала ответ сама. Ступень передаётся потому, что на ней держится одно
@@ -678,7 +740,9 @@ def hint(
         _remember(
             conn, session_id, "helper", shown, moment, verdict=verdict, stage=stage,
             model=reply.model if reply else None,
-            tokens=reply.tokens_in + reply.tokens_out if reply else 0, commit=False,
+            tokens=sum(item.tokens_in + item.tokens_out for item in (first_reply, reply) if item),
+            guard_retried=first_reply is not None,
+            commit=False,
         )
     return Turn(text=shown, stage=stage, verdict=verdict)
 
@@ -728,6 +792,33 @@ def _close(
     return closed.rowcount == 1
 
 
+def confirm_by_parent(
+    conn: sqlite3.Connection, session_id: int, child_id: int, moment: datetime,
+) -> None:
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        session_of(conn, session_id, child_id)
+        conn.execute(
+            "UPDATE session SET ended_at = ?, outcome = 'solved', outcome_source = 'parent'"
+            " WHERE id = ? AND (ended_at IS NULL OR outcome = 'gave_up')",
+            (moment.isoformat(), session_id),
+        )
+
+
+def override_reference(
+    conn: sqlite3.Connection, session_id: int, child_id: int, answer: str,
+) -> None:
+    answer = clean_multiline_text(answer, field="Эталон", max_length=ANSWER_MAX)
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        session = session_of(conn, session_id, child_id)
+        conn.execute(
+            "UPDATE task SET answer = ?, solve_state = 'done', solve_at = NULL,"
+            " solve_retry_after = NULL, solve_attempts = 0 WHERE id = ?",
+            (answer, session["task_id"]),
+        )
+
+
 NO_REFERENCE = (
     "Эталона у меня для этой задачи нет, так что сверить не с чем. Расскажи,"
     " как ты получил такой ответ, — по ходу решения сразу видно, сходится ли."
@@ -740,7 +831,7 @@ WRONG = (
 )
 ENOUGH_GUESSING = (
     "Мы перебрали уже много вариантов, и сверять я их больше не буду. Расскажи"
-    " своими словами, как ты считал, — напиши это в поле «сказать помощнику»,"
+    " своими словами, как ты считал, в поле «Напиши сюда»,"
     " и разберём место, где сбилось. После твоего рассказа проверка снова откроется."
 )
 
@@ -748,7 +839,7 @@ ENOUGH_GUESSING = (
 def reopen_with_parent(
     conn: sqlite3.Connection, session_id: int, child_id: int, note: str, moment: datetime
 ) -> None:
-    """Взрослый пишет в разбор и открывает его заново.
+    """Взрослый пишет в разбор, сохраняя уже подтверждённое решение.
 
     «Застрял» становится приостановкой, а не концом: ребёнок возвращается к
     тому же разбору со всей историей, а реплика родителя стоит в ней наравне с
@@ -760,8 +851,14 @@ def reopen_with_parent(
     # вкладку, обнаруживался только случайным открытием истории.
     with conn:
         conn.execute("BEGIN IMMEDIATE")
-        session_of(conn, session_id, child_id)
+        session = session_of(conn, session_id, child_id)
         _remember(conn, session_id, "parent", content, moment, commit=False)
+        if session["outcome"] == "solved" and session["outcome_source"] in {"checked", "parent"}:
+            conn.execute(
+                "UPDATE session SET parent_reply_at = ?, parent_reply_seen_at = NULL WHERE id = ?",
+                (moment.isoformat(), session_id),
+            )
+            return
         conn.execute(
             "UPDATE session SET ended_at = NULL, outcome = NULL, outcome_source = NULL,"
             " parent_reply_at = ?, parent_reply_seen_at = NULL WHERE id = ?",
@@ -836,7 +933,7 @@ def check_answer(
         correct = None
         if attempts >= ANSWER_ATTEMPTS_MAX:
             feedback = ENOUGH_GUESSING
-        elif not expected:
+        elif not can_check(expected):
             feedback = NO_REFERENCE
         else:
             correct = numbers.same_answer(given, expected)
@@ -850,7 +947,10 @@ def check_answer(
 
         _remember(
             conn, session_id, "child", f"Мой ответ: {given}", moment,
-            stage=stage, is_answer=True, commit=False,
+            stage=stage,
+            is_answer=correct is not None or attempts >= ANSWER_ATTEMPTS_MAX,
+            is_unchecked_answer=feedback in {NO_REFERENCE, UNREADABLE},
+            commit=False,
         )
         _remember(conn, session_id, "helper", feedback, moment, stage=stage, commit=False)
         if correct is not None:
@@ -878,7 +978,7 @@ def _guesses_since_explaining(conn: sqlite3.Connection, session_id: int) -> int:
     guesses = 0
     told: set[str] = set()
     for row in conn.execute(
-        "SELECT role, content, is_answer FROM message WHERE session_id = ?"
+        "SELECT role, content, is_answer, is_unchecked_answer FROM message WHERE session_id = ?"
         " AND role IN ('child', 'parent') ORDER BY id",
         (session_id,),
     ):
@@ -888,7 +988,7 @@ def _guesses_since_explaining(conn: sqlite3.Connection, session_id: int) -> int:
             row["is_answer"] is None and row["content"].startswith("Мой ответ: ")
         ):
             guesses += 1
-        else:
+        elif not row["is_unchecked_answer"]:
             said = " ".join(row["content"].casefold().split())
             if said != CONFUSED_NOTE.casefold() and said not in told and _explains(said):
                 guesses = 0
@@ -1071,8 +1171,7 @@ def _parse_items(
 ) -> list[dict]:
     """Достать JSON-массив заданий из ответа модели. Битые записи отбрасываются.
 
-    Модель охотно добавляет «Вот задания:» и обрамляет ответ ```json — поэтому
-    берётся кусок от первой «[» до последней «]», а не весь текст целиком.
+    Модель охотно добавляет преамбулу и сноски. Ищем сам массив объектов.
 
     Формально корректный JSON ещё не значит подходящий: проверялся только
     truthy `statement`, после чего его резали как строку и звали `int()` на
@@ -1082,14 +1181,15 @@ def _parse_items(
     модели, а выглядело как пятисотка сервиса, поэтому типы проверяются здесь,
     до единой записи в базу.
     """
-    start, end = text.find("["), text.rfind("]")
-    if start < 0 or end < start:
-        return []
-    try:
-        items = json.loads(text[start : end + 1])
-    except (json.JSONDecodeError, ValueError):
-        return []
-    if not isinstance(items, list):
+    decoder = json.JSONDecoder()
+    for start in re.finditer(r"\[", text):
+        try:
+            items, _ = decoder.raw_decode(text, start.start())
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(items, list) and any(isinstance(item, dict) for item in items):
+            break
+    else:
         return []
 
     clean: list[dict] = []
@@ -1195,47 +1295,32 @@ def task_for_practice_item(
     открытый диалог относится к ИСХОДНОЙ задаче. Перепечатывать условие значило
     терять связь с практикой и добавлять ошибки ввода.
 
-    Эталон брать у модели не надо: ответ этого задания уже известен — модель
-    сама его и придумала вместе с условием.
-
-    Ссылка записывается условно, только на пустое место, — как у вопроса теста
-    (`task_for_quiz_item`). Два одновременных нажатия оба видели пустую ссылку
-    и оба заводили задачу, а второй `UPDATE` затирал первый. Опоздавший запрос
-    свою задачу убирает и открывает ту, что успела первой.
+    Задача и ссылка на неё появляются атомарно, как у вопроса теста.
     """
-    item = conn.execute(
-        "SELECT p.*, t.child_id, t.subject_id, t.chapter_id"
-        " FROM practice_item p JOIN task t ON t.id = p.task_id WHERE p.id = ?",
-        (item_id,),
-    ).fetchone()
-    if item is None or item["child_id"] != child_id:
-        raise NotFound("Такого задания нет.")
-    if item["discussion_task_id"] is not None:
-        return int(item["discussion_task_id"])
-
-    task_id = add_task(
-        conn,
-        child_id,
-        item["statement"],
-        moment,
-        subject_id=item["subject_id"],
-        chapter_id=item["chapter_id"],
-        answer=item["answer"] if can_check(item["answer"]) else None,
-    )
     with conn:
-        linked = conn.execute(
-            "UPDATE practice_item SET discussion_task_id = ?"
-            " WHERE id = ? AND discussion_task_id IS NULL",
+        conn.execute("BEGIN IMMEDIATE")
+        item = conn.execute(
+            "SELECT p.*, t.child_id, t.subject_id, t.chapter_id"
+            " FROM practice_item p JOIN task t ON t.id = p.task_id WHERE p.id = ?",
+            (item_id,),
+        ).fetchone()
+        if item is None or item["child_id"] != child_id:
+            raise NotFound("Такого задания нет.")
+        checkable = can_check(item["answer"])
+        if item["correct"] == 1 or (checkable and item["attempts"] < PRACTICE_ATTEMPTS_MAX):
+            raise Invalid("Разбор доступен после неудачных попыток проверить это задание.")
+        if item["discussion_task_id"] is not None:
+            return int(item["discussion_task_id"])
+        task_id = add_task(
+            conn, child_id, item["statement"], moment,
+            subject_id=item["subject_id"], chapter_id=item["chapter_id"],
+            answer=item["answer"] if checkable else None, commit=False,
+        )
+        conn.execute(
+            "UPDATE practice_item SET discussion_task_id = ? WHERE id = ?",
             (task_id, item_id),
         )
-        if linked.rowcount == 1:
-            return task_id
-        conn.execute("DELETE FROM task WHERE id = ?", (task_id,))
-    return int(
-        conn.execute(
-            "SELECT discussion_task_id FROM practice_item WHERE id = ?", (item_id,)
-        ).fetchone()["discussion_task_id"]
-    )
+    return task_id
 
 
 def ensure_topic(
@@ -1338,9 +1423,11 @@ def record_mastery(
     else:
         before, right, total = row["streak_before"], row["day_right"], row["day_total"]
 
+    max_streak = len(INTERVALS) - 1
+    before = min(before, max_streak)
     right += int(bool(correct))
     total += 1
-    streak = before + 1 if right / total >= MASTERY_PASS_SHARE else max(before - 1, 0)
+    streak = min(before + 1, max_streak) if right / total >= MASTERY_PASS_SHARE else max(before - 1, 0)
     level = "known" if streak >= 3 else ("shaky" if streak else "unknown")
     due = today + timedelta(days=INTERVALS[min(streak, len(INTERVALS) - 1)])
 
@@ -1380,11 +1467,12 @@ def due_topics(conn: sqlite3.Connection, child_id: int, today: date) -> list[sql
             "SELECT m.*, t.name AS topic_name, t.chapter_id AS chapter_id,"
             " t.subject_id AS subject_id, s.name AS subject_name,"
             " CASE WHEN t.chapter_id IS NULL AND t.general = 0 THEN 'missing'"
-            " WHEN ch.outline_retired OR b.outline_needs_review THEN 'outline' END AS repeat_blocked"
+            " WHEN b.outline_needs_review THEN 'outline' END AS repeat_blocked"
             " FROM mastery m JOIN topic t ON t.id = m.topic_id"
             " JOIN subject s ON s.id = t.subject_id"
             " LEFT JOIN chapter ch ON ch.id = t.chapter_id LEFT JOIN textbook b ON b.id = ch.textbook_id"
             " WHERE m.child_id = ? AND (m.due_date IS NULL OR m.due_date <= ?)"
+            " AND (ch.id IS NULL OR ch.outline_retired = 0 OR b.outline_needs_review = 1)"
             " ORDER BY m.level = 'known', m.due_date LIMIT 5",
             (child_id, today.isoformat()),
         )
@@ -1425,8 +1513,8 @@ def recent_sessions(
     query = (
         "SELECT s.*, t.text AS task_text,"
         " (SELECT COUNT(*) FROM message m WHERE m.session_id = s.id) AS turns,"
-        " (SELECT COUNT(*) FROM message m WHERE m.session_id = s.id"
-        "  AND m.guard_verdict = 'redacted') AS redacted"
+        " (SELECT COALESCE(SUM((m.guard_verdict = 'redacted') + m.guard_retried), 0)"
+        "  FROM message m WHERE m.session_id = s.id) AS redacted"
         " FROM session s JOIN task t ON t.id = s.task_id"
         " WHERE s.child_id = ?"
     )

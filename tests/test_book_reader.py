@@ -187,8 +187,43 @@ def test_book_screen_lists_chapters_through_the_chapter_screen(
     assert page.status_code == 200
     assert "Дроби" in page.text
     assert f"/child/1/chapter/{chapter_id}" in page.text
+    assert 'data-pdf-page="14" hidden' in page.text
     # Прямой ссылки в файл из оглавления больше нет: она обходила запоминание.
     assert f"/file#page=14" not in page.text
+
+
+def test_parent_can_maintain_chapters_and_compare_pdf_numbering(
+    client, parent_login, book_with_file, conn_factory,
+):
+    from app.textbooks.store import add_chapter, list_chapters, set_page_offset
+
+    book = book_with_file
+    with conn_factory() as conn:
+        first = add_chapter(conn, book, "Дроби", page_from=14)
+        next_chapter = add_chapter(conn, book, "Второй фрагмент", page_from=15)
+        set_page_offset(conn, book, 2)
+
+    parent_login()
+    url = f"/parent/textbooks/{book}/chapters"
+    settings = client.get("/parent/child/1").text
+    assert f"/child/1/book/{book}/file#page=14" in settings
+    assert "печатная с. 12 → лист 14" in settings
+    assert f'href="{url}"' in settings
+    page = client.get(url)
+    assert page.status_code == 200 and "Объединить с предыдущей" in page.text
+    response = client.post(
+        "/parent/chapters/edit",
+        data={"chapter_id": first, "title": "Обыкновенные дроби", "return_to_chapters": "true"},
+        follow_redirects=False,
+    )
+    assert response.headers["location"] == f"{url}#chapter-{first}"
+    assert client.post(
+        f"{url}/{next_chapter}/merge", data={"previous_id": first}, follow_redirects=False,
+    ).status_code == 303
+    with conn_factory() as conn:
+        [chapter] = list_chapters(conn, book)
+        assert chapter["title"] == "Обыкновенные дроби"
+        assert (chapter["page_from"], chapter["page_to"]) == (14, 15)
 
 
 def test_reading_through_the_table_of_contents_is_remembered(

@@ -2,7 +2,7 @@ import json
 import re
 import sqlite3
 import tempfile
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
@@ -75,6 +75,7 @@ from app.textbooks.store import (
     add_chapter,
     companion_state,
     compare_outlines,
+    confirm_companion,
     confirm_outline,
     add_textbook,
     attach_file,
@@ -84,6 +85,7 @@ from app.textbooks.store import (
     list_chapters,
     list_textbooks,
     map_outline_chapter,
+    merge_chapter,
     offset_needs_recheck,
     parse_file,
     set_current_chapter,
@@ -102,7 +104,7 @@ from app.vision.store import (
     set_retention,
     stored_media,
 )
-from app.web.auth import issue_session, require_parent
+from app.web.auth import confirm_parent_password, issue_session, require_parent
 from app.web.deps import MIGRATIONS, get_conn, template_globals
 
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
@@ -189,6 +191,7 @@ def parent_screen(request: Request, conn: sqlite3.Connection = Depends(get_conn)
             # нажимал кнопку, видел «позови взрослого», а взрослый был на
             # работе и не узнавал об этом никогда.
             "stuck": waiting_for_an_adult(conn),
+            "teachers": list(conn.execute("SELECT id, full_name, short_name FROM teacher ORDER BY full_name, id")),
             "parents": list(
                 conn.execute(
                     "SELECT id, login, created_at FROM account WHERE role = 'parent'"
@@ -402,9 +405,7 @@ def create_subject(
 ) -> RedirectResponse:
     """Учитель может прийти именем: заводить его отдельной формой ради одной
     строки — лишний шаг, а справочник всё равно нужен для замен в расписании."""
-    if teacher_id is None and teacher_name and teacher_name.strip():
-        teacher_id = add_teacher(conn, teacher_name)
-    fresh = add_subject(conn, child_id, name, year, teacher_id)
+    fresh = add_subject(conn, child_id, name, year, teacher_id, teacher_name=teacher_name)
     return _back_to_pupil(child_id, fresh)
 
 
@@ -496,9 +497,18 @@ def edit_chapter(
     title: str = Form(...),
     number: str | None = Form(None),
     child_id: int | None = Form(None),
+    return_to_chapters: bool = Form(False),
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
     update_chapter(conn, chapter_id, title, number)
+    if return_to_chapters:
+        chapter = conn.execute("SELECT textbook_id FROM chapter WHERE id = ?", (chapter_id,)).fetchone()
+        if chapter is None:
+            raise NotFound("Такой главы нет.")
+        return RedirectResponse(
+            f"{get_settings().base_path}/parent/textbooks/{chapter['textbook_id']}/chapters#chapter-{chapter_id}",
+            status_code=303,
+        )
     return _back_to_pupil(child_id, _subject_of(conn, chapter=chapter_id))
 
 
@@ -563,10 +573,14 @@ def delete_entity(
     kind: str,
     record_id: int,
     stamp: str = Form(""),
+    current_password: str = Form(""),
+    account: dict = Depends(require_parent),
     conn: sqlite3.Connection = Depends(get_conn),
 ):
     # Запрет на удаление последнего родительского входа держит сам store, в одной
     # транзакции с удалением; экран подтверждения только предупреждает заранее.
+    if kind in {"child", "account"}:
+        confirm_parent_password(request, account, current_password)
     try:
         delete_record(conn, kind, record_id, now(), stamp=stamp)
     except DeletionChanged as error:
@@ -578,10 +592,13 @@ def delete_entity(
 
 @router.post("/accounts")
 def create_login(
+    request: Request,
     login: str = Form(...),
     password: str = Form(...),
     role: str = Form("child"),
     child_id: int | None = Form(None),
+    current_password: str = Form(""),
+    account: dict = Depends(require_parent),
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
     """Входы заводит родитель — и детские, и второй родительский.
@@ -597,6 +614,8 @@ def create_login(
     """
     if role == "child" and child_id is None:
         raise Invalid("Выберите ученика — детский вход всегда чей-то.")
+    if role == "parent":
+        confirm_parent_password(request, account, current_password)
     create_account(
         conn,
         login,
@@ -634,8 +653,10 @@ def end_account_sessions(
 
 @router.post("/accounts/password")
 def change_account_password(
+    request: Request,
     account_id: int = Form(...),
     password: str = Form(...),
+    current_password: str = Form(""),
     child_id: int | None = Form(None),
     account: dict = Depends(require_parent),
     conn: sqlite3.Connection = Depends(get_conn),
@@ -648,6 +669,7 @@ def change_account_password(
     экрана настроек, а на планшете в режиме приложения ещё и без очевидного
     пути к ней.
     """
+    confirm_parent_password(request, account, current_password)
     set_password(conn, account_id, password)
     response = _back_to_child(child_id)
     if account_id == account["id"]:
@@ -667,6 +689,8 @@ def change_child_view(
     reduce_motion: bool = Form(False),
     theme: str = Form("light"),
     density: str = Form("comfortable"),
+    motivation_mode: str | None = Form(None),
+    tts_enabled: bool = Form(False),
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
     set_child_view(
@@ -678,6 +702,8 @@ def change_child_view(
         reduce_motion=reduce_motion,
         theme=theme,
         density=density,
+        motivation_mode=motivation_mode,
+        tts_enabled=tts_enabled,
     )
     return _back_to_pupil(child_id)
 
@@ -744,6 +770,40 @@ def confirm_book_outline(
         conn.execute("BEGIN IMMEDIATE")
         book = _book_for_outline(conn, textbook_id)
         confirm_outline(conn, book, stamp)
+    return _back_to_pupil(book["child_id"], book["subject_id"])
+
+
+@router.get("/textbooks/{textbook_id}/chapters")
+def maintain_chapters(
+    request: Request, textbook_id: int, conn: sqlite3.Connection = Depends(get_conn),
+):
+    book = _book_for_outline(conn, textbook_id)
+    return templates.TemplateResponse(
+        request, "parent_book_chapters.html",
+        {"book": book, "chapters": list_chapters(conn, textbook_id),
+         "authenticated": True, "is_parent": True, "active_page": "parent", **template_globals()},
+    )
+
+
+@router.post("/textbooks/{textbook_id}/chapters/{chapter_id}/merge")
+def merge_book_chapter(
+    textbook_id: int, chapter_id: int, previous_id: int = Form(...),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    merge_chapter(conn, textbook_id, chapter_id, previous_id)
+    return RedirectResponse(
+        f"{get_settings().base_path}/parent/textbooks/{textbook_id}/chapters", status_code=303,
+    )
+
+
+@router.post("/textbooks/{textbook_id}/confirm-companion")
+def reconfirm_companion(
+    textbook_id: int, stamp: str = Form(...), conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    book = _book_for_outline(conn, textbook_id)
+    if book["companion_of"] is None:
+        raise NotFound("Для этой книги нет связанного учебника.")
+    confirm_companion(conn, textbook_id, book["companion_of"], book["companion_source"], expected=stamp)
     return _back_to_pupil(book["child_id"], book["subject_id"])
 
 
@@ -828,8 +888,9 @@ def progress_screen(
     # `model IS NOT NULL` — это и есть «реплика пришла от модели»: у шаблонных
     # ответов и у сообщений об отказе транспорта модели нет.
     guard_stats = conn.execute(
-        "SELECT SUM(m.model IS NOT NULL) AS generated,"
-        " SUM(m.guard_verdict = 'redacted') AS redacted,"
+        "SELECT SUM((m.model IS NOT NULL) + m.guard_retried) AS generated,"
+        " SUM((m.guard_verdict = 'redacted') + m.guard_retried) AS redacted,"
+        " SUM(m.guard_retried) AS retried,"
         " SUM(m.guard_verdict = 'error') AS errors"
         " FROM message m JOIN session s ON s.id = m.session_id"
         " WHERE s.child_id = ? AND m.role = 'helper'",
@@ -1175,7 +1236,7 @@ def find_book_file(
                 continue
             return _back_to_pupil(child_id)
         seen.append({"row": candidate, "files": list(look.file_urls)})
-    seen += [{"row": candidate, "files": []} for candidate in candidates[LOOK_AT_CANDIDATES:]]
+    seen += [{"row": candidate, "uninspected": True} for candidate in candidates[LOOK_AT_CANDIDATES:]]
     why = None
     if candidates:
         if not book["isbn"]:
@@ -1183,7 +1244,7 @@ def find_book_file(
         elif any(item.get("attach_failed") for item in seen):
             why = "ISBN совпал, но файл не удалось приложить автоматически."
         else:
-            why = ("Ни у одного найденного не совпал ISBN — издание может быть"
+            why = ("На проверенных страницах ISBN не совпал — издание может быть"
                    " другим, с другой нумерацией задач.")
 
     return templates.TemplateResponse(
@@ -1311,7 +1372,7 @@ def find_companion_for(
             seen.append({"row": candidate, "files": [], "failed": True})
             continue
         seen.append({"row": candidate, "files": list(look.file_urls)})
-    seen += [{"row": candidate, "files": []} for candidate in candidates[LOOK_AT_CANDIDATES:]]
+    seen += [{"row": candidate, "uninspected": True} for candidate in candidates[LOOK_AT_CANDIDATES:]]
 
     return templates.TemplateResponse(
         request,
@@ -1425,6 +1486,7 @@ def schedule_screen(
     школы и вбивает три десятка уроков подряд.
     """
     today = local_today()
+    today_iso = today.isoformat()
     children = []
     for child in list_children(conn):
         periods = []
@@ -1436,19 +1498,19 @@ def schedule_screen(
                     "current": period["date_from"] <= today.isoformat() <= period["date_to"],
                 }
             )
+        past_overrides = []
+        upcoming_overrides = []
+        for change in list_overrides(conn, child["id"], date.min, date.max):
+            latest = max(change["date"], change["new_date"] or change["date"])
+            (past_overrides if latest < today_iso else upcoming_overrides).append(change)
         children.append(
             {
                 "row": child,
                 "periods": periods,
                 "subjects": list_subjects(conn, child["id"]),
                 "marks": list_marks(conn, child["id"]),
-                # Изменения показываются от сегодняшнего дня и на год вперёд:
-                # прошлогодние отмены родителю не нужны, а список рос бы вечно.
-                # Год отсчитывается в сутках, а не `replace(year=…)`: 29 февраля
-                # такой подменой падает с ValueError.
-                "overrides": list_overrides(
-                    conn, child["id"], today, today + timedelta(days=365)
-                ),
+                "overrides": upcoming_overrides,
+                "past_overrides": past_overrides,
             }
         )
     return templates.TemplateResponse(

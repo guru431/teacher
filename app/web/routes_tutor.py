@@ -18,6 +18,7 @@ from fastapi.templating import Jinja2Templates
 
 from app.clock import now, today as local_today
 from app.config import get_settings
+from app.db import checkpoint_deleted_data
 from app.deletion import _remember_to_erase, erase_pending
 from app.errors import Conflict, Invalid
 from app.features import note
@@ -56,6 +57,7 @@ from app.vision.store import (
     transcribe,
 )
 from app.tutor.store import (
+    NOTE_TO_HELPER_MAX,
     PRACTICE_ATTEMPTS_MAX,
     PRACTICE_TARGET,
     TASK_TEXT_MAX,
@@ -66,6 +68,7 @@ from app.tutor.store import (
     chapter_for_context,
     check_answer,
     claim_new_session,
+    confirm_by_parent,
     confirm_draft,
     count_drafts,
     count_sessions,
@@ -76,6 +79,7 @@ from app.tutor.store import (
     make_practice,
     mark_parent_reply_seen,
     own_chapter,
+    override_reference,
     reference_retry_ready,
     recent_sessions,
     release_new_session,
@@ -86,7 +90,7 @@ from app.tutor.store import (
     task_for_practice_item,
     topic_of,
 )
-from app.validation import clip_text
+from app.validation import clean_multiline_text, clip_text
 from app.web.auth import current_account, require_parent
 from app.web.deps import get_conn, template_globals
 
@@ -119,6 +123,8 @@ MAX_ATTACHMENTS_BYTES = 40 * 1024 * 1024
 # ребёнок отправляет файлы ещё раз, а работа модели над прочитанными
 # повторяется. Это цена простоты, и называть её «ничего не теряется» неверно.
 MAX_ATTACHMENTS_SECONDS = 240
+DICTATION_MAX_BYTES = 8 * 1024 * 1024
+DICTATION_SECONDS = 60
 
 
 def _child_or_404(conn: sqlite3.Connection, account: dict, child_id: int) -> sqlite3.Row:
@@ -326,6 +332,7 @@ def create_task(
     Синхронную ручку FastAPI сам уводит в пул потоков.
     """
     _child_or_404(conn, account, child_id)
+    _not_for_the_parent(account)
     # Предмет и книга проверяются ПЕРВЫМИ — до чтения файлов и до единого
     # вызова модели. Подставленный в форму `subject_id` второго ребёнка
     # проходил насквозь: внешний ключ подтверждает существование записи, а не
@@ -472,7 +479,7 @@ def _begin(
         try:
             solve(conn, task_id, moment)
             hint(conn, session_id, child_id, moment)
-        except Exception:
+        except BaseException:
             release_new_session(conn, session_id)
             raise
     return _back_to_session(session_id)
@@ -541,6 +548,7 @@ def drop_draft(
             raise Conflict("Черновик уже изменился. Открой список черновиков заново.")
         _erase_draft(conn, task_id, instance_key, moment)
     erase_pending(conn, moment)
+    checkpoint_deleted_data(conn)
     return RedirectResponse(
         f"{get_settings().base_path}/child/{task['child_id']}/ask", status_code=303
     )
@@ -688,6 +696,25 @@ def _read_upload(
     return _Piece(kind, name, text, saved), len(data)
 
 
+@router.post("/session/{session_id}/dictate")
+def dictate(
+    session_id: int,
+    file: UploadFile = File(...),
+    account: dict = Depends(current_account),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> dict[str, str]:
+    child_id = _session_owner(conn, session_id, account)
+    _not_for_the_parent(account)
+    if session_of(conn, session_id, child_id)["ended_at"]:
+        raise Invalid("Этот разбор уже закончен.")
+    if kind_of(file.filename or "") != "audio":
+        raise Invalid("Для диктовки нужна запись голоса.")
+    piece, _ = _read_upload(conn, file, DICTATION_MAX_BYTES, DICTATION_SECONDS, now())
+    return {"text": clean_multiline_text(
+        piece.text[:NOTE_TO_HELPER_MAX], field="Диктовка", max_length=NOTE_TO_HELPER_MAX
+    )}
+
+
 @router.post("/session/{session_id}/reference")
 def retry_reference(session_id: int, account: dict = Depends(current_account),
                     conn: sqlite3.Connection = Depends(get_conn)) -> RedirectResponse:
@@ -786,6 +813,8 @@ def session_screen(
             "practice_item": practice_item,
             "practice_status": practice_status,
             "can_check": can_check,
+            "dictation_max_bytes": DICTATION_MAX_BYTES,
+            "dictation_seconds": DICTATION_SECONDS,
             "reference_retry_ready": reference_retry_ready(session, now()),
             "view_classes": view_classes(child),
             "authenticated": True,
@@ -948,6 +977,27 @@ def parent_reply(
     return _back_to_session(session_id)
 
 
+@router.post("/session/{session_id}/confirm-parent")
+def parent_confirm_session(
+    session_id: int,
+    account: dict = Depends(require_parent),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    confirm_by_parent(conn, session_id, _session_owner(conn, session_id, account), now())
+    return _back_to_session(session_id)
+
+
+@router.post("/session/{session_id}/reference-override")
+def parent_override_reference(
+    session_id: int,
+    answer: str = Form(...),
+    account: dict = Depends(require_parent),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> RedirectResponse:
+    override_reference(conn, session_id, _session_owner(conn, session_id, account), answer)
+    return _back_to_session(session_id)
+
+
 @router.post("/session/{session_id}/practice")
 def build_practice(
     session_id: int,
@@ -983,7 +1033,7 @@ def homework_screen(
             "homework": list_homework(conn, child_id),
             "subjects": subjects,
             # Тест составляется по ОДНОЙ главе: при нескольких отмеченных
-            # родитель выбирает, по какой именно. Прежде названия склеивались в
+            # ученик выбирает, по какой именно. Прежде названия склеивались в
             # строку, а результаты всех вопросов приписывались первой главе.
             "chapters_of": chapters_of,
             "today": local_today().isoformat(),
@@ -1049,6 +1099,7 @@ def discuss_homework(
     единственную связь домашки с разбором.
     """
     _child_or_404(conn, account, child_id)
+    _not_for_the_parent(account)
     moment = now()
     task_id = task_for_homework(conn, homework_id, child_id, moment)
     return _begin(conn, child_id, task_id, moment)
@@ -1081,6 +1132,7 @@ def create_quiz(
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RedirectResponse:
     _child_or_404(conn, account, child_id)
+    _not_for_the_parent(account)
     quiz_id = make_quiz(
         conn, child_id, subject_id, now(), chapter_id=chapter_id, preparation_mark_id=preparation_mark_id,
     )
@@ -1104,6 +1156,7 @@ def repeat_topic(
     срок» интерфейсом не замыкался.
     """
     _child_or_404(conn, account, child_id)
+    _not_for_the_parent(account)
     topic = topic_of(conn, child_id, topic_id)
     if topic["chapter_id"] is None and not topic["general"]:
         raise Invalid("Главы этой темы уже нет. Сначала восстановите материал темы.")
@@ -1242,21 +1295,10 @@ def discuss_one(
 ) -> RedirectResponse:
     """Разобрать именно это похожее задание, а не исходную задачу.
 
-    Эталон уже известен — модель придумала его вместе с условием, — поэтому
-    `solve` здесь не нужен, и проверка ответа работает с первой реплики.
     Повторное нажатие открывает тот же разбор, а не заводит второй.
     """
     child_id = _session_owner(conn, session_id, account)
     _not_for_the_parent(account)
     moment = now()
     task_id = task_for_practice_item(conn, item_id, child_id, moment)
-    started = start_session(conn, child_id, task_id, moment)
-    # Право наполнить разбор захватывается так же, как у обычной задачи: пустая
-    # история одинаково правдива у обоих одновременных запросов.
-    if claim_new_session(conn, started, moment):
-        try:
-            hint(conn, started, child_id, moment)
-        except Exception:
-            release_new_session(conn, started)
-            raise
-    return _back_to_session(started)
+    return _begin(conn, child_id, task_id, moment)

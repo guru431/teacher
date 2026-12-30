@@ -616,7 +616,7 @@ def test_someone_elses_chapter_is_absent_not_forbidden(client, child_login, conn
     assert client.get(f"/child/1/chapter/{theirs}").status_code == 404
 
 
-def test_last_years_subjects_leave_the_working_lists(client, parent_login, conn_factory):
+def test_last_years_subjects_leave_the_working_lists(client, parent_login, child_login, conn_factory):
     """Переход заводил новые предметы, а `list_subjects` выбирал все годы.
 
     В каждой форме стояли две «Математики» без года в подписи — выбрать нужную
@@ -630,17 +630,18 @@ def test_last_years_subjects_leave_the_working_lists(client, parent_login, conn_
         # Год переключён явно — так же, как это делает переход на новый год.
         set_active_year(conn, 1, 2027)
 
-    parent_login()
+    child_login()
     page = client.get("/child/1/ask").text
     assert page.count(">Математика · 2027<") == 1
     assert ">Математика · 2026<" not in page
     # В настройках видны обе — там и история, и удаление прошлогодней записи.
+    parent_login()
     setup = client.get("/parent/child/1").text
     assert "прошлый год" in setup
 
 
 def test_a_future_subject_does_not_switch_the_working_year(
-    client, parent_login, conn_factory
+    client, parent_login, child_login, conn_factory
 ):
     """Предмет будущего года не должен подменять действующую программу.
 
@@ -655,11 +656,13 @@ def test_a_future_subject_does_not_switch_the_working_year(
         add_subject(conn, 1, "Русский язык", 2026)
         add_subject(conn, 1, "Биология", 2027)
 
-    parent_login()
+    child_login()
     ask = client.get("/child/1/ask").text
     assert ">Математика · 2026<" in ask and ">Русский язык · 2026<" in ask
     assert ">Биология · 2027<" not in ask, "будущий предмет не вытесняет действующие"
+    parent_login()
     assert "будущий год" in client.get("/parent/child/1").text
+    child_login()
 
     # А явный переход — переключает, и тогда в списках остаётся новый год.
     with conn_factory() as conn:

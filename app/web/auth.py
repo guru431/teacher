@@ -1,9 +1,12 @@
 import hashlib
+import ipaddress
 import logging
 import sqlite3
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable
+from contextlib import ExitStack
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response
@@ -11,7 +14,7 @@ from fastapi.responses import RedirectResponse
 from fastapi.templating import Jinja2Templates
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 
-from app.accounts import authenticate
+from app.accounts import authenticate, verify_password
 from app.clock import epoch
 from app.config import get_settings
 from app.validation import LOGIN_MAX, PASSWORD_MAX, normalise_login
@@ -32,8 +35,8 @@ MAX_FAILS = 5
 # дозаправкой сохраняет тормоз для перебора, но семья ждёт минуту, а не сеанс.
 LOGIN_REFILL_SECONDS = 60
 # Ведро на адрес. Ёмкость больше, чем на логин: за домашним адресом сидит вся
-# семья, и её попытки складываются. Стоит первым — исчерпав своё ведро, чужой
-# адрес перестаёт тратить жетоны общего, и вход семьи остаётся возможен.
+# семья, и её попытки складываются. При исчерпании адресного ведра общее
+# сохраняет жетоны для других адресов.
 ADDRESS_CAPACITY = 20
 ADDRESS_REFILL_SECONDS = 30
 # Общий потолок на все логины сразу: счёт по логину не мешал перебирать с
@@ -75,19 +78,31 @@ class Throttle:
         self.max_keys = max_keys
         self._monotonic = monotonic
         self._lock = threading.Lock()
-        self._buckets: dict[str, tuple[float, float]] = {}
+        self._buckets: OrderedDict[str, tuple[float, float]] = OrderedDict()
+
+    @staticmethod
+    def take_together(*keys: tuple["Throttle", str]) -> bool:
+        # Все вызывающие обходят вёдра в одном порядке. Проверяем остатки
+        # под теми же блокировками, что держат последующее списание.
+        with ExitStack() as locks:
+            updates = []
+            for bucket, key in keys:
+                locks.enter_context(bucket._lock)
+                now = bucket._monotonic()
+                tokens, updated = bucket._buckets.get(key, (float(bucket.capacity), now))
+                tokens = min(bucket.capacity, tokens + (now - updated) / bucket.refill_seconds)
+                if tokens < 1:
+                    return False
+                updates.append((bucket, key, tokens - 1, now))
+            for bucket, key, tokens, now in updates:
+                bucket._buckets[key] = (tokens, now)
+                bucket._buckets.move_to_end(key)
+                if len(bucket._buckets) > bucket.max_keys:
+                    bucket._buckets.popitem(last=False)
+            return True
 
     def take(self, key: str) -> bool:
-        with self._lock:
-            now = self._monotonic()
-            tokens, updated = self._buckets.get(key, (float(self.capacity), now))
-            tokens = min(self.capacity, tokens + (now - updated) / self.refill_seconds)
-            if tokens < 1:
-                self._buckets[key] = (tokens, now)
-                return False
-            self._buckets[key] = (tokens - 1, now)
-            self._forget_recovered(now)
-            return True
+        return self.take_together((self, key))
 
     def reset(self, key: str) -> None:
         with self._lock:
@@ -96,18 +111,6 @@ class Throttle:
     def clear(self) -> None:
         with self._lock:
             self._buckets.clear()
-
-    def _forget_recovered(self, now: float) -> None:
-        """Полностью дозаправленное ведро неотличимо от отсутствующего."""
-        if len(self._buckets) <= self.max_keys:
-            return
-        self._buckets = {
-            key: state
-            for key, state in self._buckets.items()
-            if min(self.capacity, state[0] + (now - state[1]) / self.refill_seconds)
-            < self.capacity
-        }
-
 
 _LOGIN_THROTTLE = Throttle(MAX_FAILS, LOGIN_REFILL_SECONDS)
 _ADDRESS_THROTTLE = Throttle(ADDRESS_CAPACITY, ADDRESS_REFILL_SECONDS)
@@ -144,11 +147,51 @@ def client_address(request: Request) -> str | None:
     ведро «неизвестный» на всю семью — это ровно тот тормоз, от которого адресное
     ведро и должно избавлять.
     """
-    forwarded = request.headers.get("x-forwarded-for")
+    forwarded = request.headers.getlist("x-forwarded-for")
     if forwarded:
-        return forwarded.rsplit(",", 1)[-1].strip() or None
-    client = request.client
-    return client.host if client is not None else None
+        address = forwarded[-1].rsplit(",", 1)[-1].strip() or None
+    else:
+        address = request.client.host if request.client is not None else None
+    if address is not None and ":" in address:
+        try:
+            ipv6 = ipaddress.IPv6Address(address)
+        except ValueError:
+            return address
+        if ipv6.ipv4_mapped is not None:
+            return str(ipv6.ipv4_mapped)
+        return str(ipaddress.IPv6Network((int(ipv6), 64), strict=False))
+    return address
+
+
+def _limited_password_check(request: Request, key: str, check: Callable):
+    address = client_address(request)
+    keys = [(_GLOBAL_THROTTLE, "all"), (_LOGIN_THROTTLE, key)]
+    if address is not None:
+        keys.append((_ADDRESS_THROTTLE, address))
+    message = "Слишком много попыток. Подождите минуту."
+    if not Throttle.take_together(*keys):
+        log.warning("password check throttled: 429")
+        raise HTTPException(status_code=429, detail=message)
+    if not _CHECK_SLOTS.acquire(timeout=CHECK_WAIT_SECONDS):
+        log.warning("password check throttled: 429 (очередь проверок переполнена)")
+        raise HTTPException(status_code=429, detail=message)
+    try:
+        result = check()
+    finally:
+        _CHECK_SLOTS.release()
+    if result:
+        _LOGIN_THROTTLE.reset(key)
+    return result
+
+
+def confirm_parent_password(request: Request, account: dict, password: str) -> None:
+    if not password or len(password) > PASSWORD_MAX:
+        raise HTTPException(status_code=400, detail="Введите текущий пароль родителя.")
+    if not _limited_password_check(
+        request, normalise_login(account["login"]),
+        lambda: verify_password(password, account["password_hash"]),
+    ):
+        raise HTTPException(status_code=403, detail="Текущий пароль родителя неверен.")
 
 
 def _serializer() -> URLSafeTimedSerializer:
@@ -279,27 +322,7 @@ def login(
     # для счётчика и две записи для базы, и пять ошибок под одним написанием
     # выключали вход другому.
     key = normalise_login(login)
-    address = client_address(request)
-    # Порядок важен. Адресное ведро первым: исчерпав его, бот перестаёт тратить
-    # жетоны общего ведра, и семья по-прежнему входит. Раньше фоновый перебор с
-    # двух запросов в секунду держал общее ведро на нуле, и 429 получали все.
-    if (
-        (address is not None and not _ADDRESS_THROTTLE.take(address))
-        or not _LOGIN_THROTTLE.take(key)
-        or not _GLOBAL_THROTTLE.take("all")
-    ):
-        log.warning("login throttled: 429 (ключ длиной %d знаков)", len(key))
-        raise HTTPException(status_code=429, detail="Слишком много попыток. Подождите минуту.")
-
-    # Семафор, а не только счётчик: жетоны ограничивают частоту, но не
-    # одновременность, а дорого именно одновременное хэширование.
-    if not _CHECK_SLOTS.acquire(timeout=CHECK_WAIT_SECONDS):
-        log.warning("login throttled: 429 (очередь проверок переполнена)")
-        raise HTTPException(status_code=429, detail="Слишком много попыток. Подождите минуту.")
-    try:
-        account = authenticate(conn, login, password)
-    finally:
-        _CHECK_SLOTS.release()
+    account = _limited_password_check(request, key, lambda: authenticate(conn, login, password))
 
     if account is None:
         # Та же форма с сообщением, а не отдельная страница 403: иначе
@@ -309,7 +332,6 @@ def login(
             request, error="Неверный логин или пароль.", login=login, status_code=403
         )
 
-    _LOGIN_THROTTLE.reset(key)
     # Ребёнка на его карточку уводит уже корневой экран — здесь развилки нет.
     return issue_session(
         RedirectResponse(get_settings().base_path + "/", status_code=303), account

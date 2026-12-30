@@ -52,6 +52,9 @@
           {% if chapter['number'] %}<span class="chapter-no">{{ chapter['number'] }}</span>{% endif %}
           <a href="{{ base }}/child/{{ child['id'] }}/chapter/{{ chapter['id'] }}">{{ chapter['title'] }}</a>
           {% if printed %}<small>с. {{ printed }}</small>{% endif %}
+          {% if book['file_path'] and chapter['page_from'] %}
+          <button type="button" class="button button-soft button-tiny" data-pdf-page="{{ chapter['page_from'] }}" hidden>В PDF</button>
+          {% endif %}
         </li>
         {% endfor %}
       </ul>

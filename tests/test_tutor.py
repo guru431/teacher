@@ -13,6 +13,7 @@ from app.tutor.store import (
     answer_practice,
     check_answer,
     due_topics,
+    finish,
     hint,
     history,
     make_practice,
@@ -248,6 +249,88 @@ def test_reply_with_the_answer_is_replaced(lesson, monkeypatch):
     assert stored["guard_verdict"] == "redacted", "вердикт виден родителю"
 
 
+def test_a_guard_retry_uses_the_same_context_without_its_rejected_draft(lesson, monkeypatch):
+    calls = []
+
+    def fake_ask(conn, role, messages, **kwargs):
+        assert not conn.in_transaction
+        calls.append(messages)
+        text = "Ответ: **15**" if len(calls) == 1 else "Как записать условие короче?"
+        return Reply(text, "m", 1, 2, 0)
+
+    monkeypatch.setattr("app.tutor.store.ask", fake_ask)
+    turn = hint(lesson["conn"], lesson["session"], 1, NOW)
+
+    assert len(calls) == 2 and "Ответ: **15**" not in str(calls[1])
+    assert turn.verdict == "clean"
+    saved = history(lesson["conn"], lesson["session"])[-1]
+    assert (saved["guard_retried"], saved["tokens"], saved["content"]) == (1, 6, turn.text)
+
+
+def test_parent_actions_apply_to_stuck_session_without_revealing_reference(
+    lesson, client, parent_login, child_login,
+):
+    conn, session = lesson["conn"], lesson["session"]
+    finish(conn, session, 1, "gave_up", NOW)
+    child_login()
+    access = client.post(f"/session/{session}/reference-override", data={"answer": "13"})
+    assert access.status_code == 403
+    parent_login()
+    override = client.post(
+        f"/session/{session}/reference-override", data={"answer": "13"}, follow_redirects=False,
+    )
+    assert override.status_code == 303
+    assert client.post(f"/session/{session}/confirm-parent", follow_redirects=False).status_code == 303
+    row = conn.execute("SELECT outcome, outcome_source FROM session WHERE id = ?", (session,)).fetchone()
+    assert (row["outcome"], row["outcome_source"]) == ("solved", "parent")
+    assert conn.execute("SELECT answer FROM task WHERE id = ?", (lesson["task"],)).fetchone()[0] == "13"
+    child_login()
+    html = client.get(f"/session/{session}").text
+    assert "Решено вместе со взрослым" in html
+    assert "reference-override" not in html and 'value="13"' not in html
+
+
+@pytest.mark.parametrize("reference", [None, "1 час 30 минут", "15"])
+def test_unusable_checks_do_not_spend_attempts(lesson, reference):
+    conn, session = lesson["conn"], lesson["session"]
+    conn.execute("UPDATE task SET answer = ? WHERE id = ?", (reference, lesson["task"]))
+    conn.commit()
+    for _ in range(6):
+        assert check_answer(conn, session, 1, "не знаю", NOW) is None
+    conn.execute("UPDATE task SET answer = '15' WHERE id = ?", (lesson["task"],))
+    conn.commit()
+    assert check_answer(conn, session, 1, "15", NOW) is True
+
+
+@pytest.mark.parametrize(("reply", "answer", "stage", "leaks"), [
+    ("Ответ: 15", None, 3, True),
+    ("Ответ: **15**", None, 1, True),
+    ("Ответ = 15", None, 1, True),
+    ("Ответ: $15$", None, 1, True),
+    ("Ответ: **4**", "5", 1, True),
+    ("В это слово нужно вставить букву а.", "а", 1, True),
+    ("Ответ: а, б", "а, б", 1, True),
+    ("У тебя выйдет 15 с остатком.", "15 см", 1, True),
+    ("Значит х = 5.", "x = 5", 1, True),
+    ("ответ = 5", "x = 5", 1, True),
+    (r"Получим $\frac{3}{4}$.", "3/4", 1, True),
+    (r"Это будет $50\%$.", "50%", 1, True),
+    ("В задаче выходит 1\u00a0500!", "1500", 1, True),
+    ("У тебя выйдет 1 1/2.", "1.5", 1, True),
+    ("Выйдет –5.", "-5", 1, True),
+    ("Это слово — береза.", "берёза", 1, True),
+    ("Подумай, сколько яблок осталось?", "15 яблок", 1, False),
+    ("Как перевести часы в минуты?", "8 часов", 1, False),
+    ("Выбери шаг:\n1) сложить\n2) вычесть\n3) умножить", "2", 4, False),
+    ("Выбери шаг:\n1) сложить\n2) посчитать 2 яблока", "2", 4, True),
+    ("Слово является подлежащим", "подлежащее", 1, True),
+    ("Назвали глаголом", "глагол", 1, True),
+    ("Это в Древнем Египте", "Древний Египет", 1, True),
+])
+def test_guard_separates_school_notation_from_hint_structure(reply, answer, stage, leaks):
+    assert guard.leaks_answer(reply, answer, stage=stage) is leaks
+
+
 def test_model_failure_is_not_a_crash(lesson, monkeypatch):
     """Ollama лежит — разбор остаётся на экране, ребёнок видит человеческий текст."""
     def broken(*args, **kwargs):
@@ -400,6 +483,26 @@ def test_a_streak_grows_once_a_day_not_once_an_answer(client, conn_factory, acco
 
     assert row["streak"] == 1
     assert row["due_date"] == (TODAY + timedelta(days=3)).isoformat()
+
+
+def test_long_streak_does_not_hide_a_failed_review(client, conn_factory, accounts):
+    from app.profile.store import add_subject
+
+    with conn_factory() as conn:
+        subject = add_subject(conn, 1, "Математика", 2026)
+        topic = conn.execute(
+            "INSERT INTO topic (subject_id, name) VALUES (?, 'Дроби') RETURNING id", (subject,),
+        ).fetchone()[0]
+        conn.commit()
+        for days_ago in range(6, 0, -1):
+            update_mastery(conn, 1, topic, correct=True, today=TODAY - timedelta(days=days_ago))
+        assert conn.execute("SELECT streak FROM mastery").fetchone()[0] == 4
+        # У старых данных серия могла быть больше верхней ступени.
+        conn.execute("UPDATE mastery SET streak = 10")
+        conn.commit()
+        update_mastery(conn, 1, topic, correct=False, today=TODAY)
+        row = conn.execute("SELECT streak, due_date FROM mastery").fetchone()
+    assert (row["streak"], row["due_date"]) == (3, (TODAY + timedelta(days=16)).isoformat())
 
 
 def test_due_topics_are_the_ones_to_repeat_today(client, conn_factory, accounts):
@@ -810,6 +913,10 @@ def test_a_practice_item_can_be_discussed_on_its_own(lesson, spy):
     ).fetchone()[0]
     conn.commit()
 
+    with pytest.raises(Invalid):
+        task_for_practice_item(conn, item, 1, NOW)
+    for wrong in ("1", "2", "3"):
+        assert answer_practice(conn, item, 1, wrong, TODAY) is False
     task_id = task_for_practice_item(conn, item, 1, NOW)
     again = task_for_practice_item(conn, item, 1, NOW)
 
@@ -819,37 +926,34 @@ def test_a_practice_item_can_be_discussed_on_its_own(lesson, spy):
     assert (row["text"], row["answer"]) == ("Найди 3/4 от 40", "30")
 
 
-def test_two_requests_to_discuss_one_item_open_one_task(lesson, conn_factory, monkeypatch):
+def test_two_requests_to_discuss_one_item_open_one_task(lesson, conn_factory):
     """Два одновременных «разобрать это задание» заводили две задачи.
 
     Оба видели пустую ссылку, и второй `UPDATE` затирал первый: одна из задач
     оставалась без связи с заданием и не была видна нигде.
     """
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
     from app.tutor import store
 
     conn = lesson["conn"]
     item = conn.execute(
-        "INSERT INTO practice_item (task_id, statement, answer, difficulty, created_at)"
-        " VALUES (?, 'Найди 3/4 от 40', '30', 1, ?) RETURNING id",
+        "INSERT INTO practice_item (task_id, statement, answer, difficulty, created_at, attempts, correct)"
+        " VALUES (?, 'Найди 3/4 от 40', '30', 1, ?, 3, 0) RETURNING id",
         (lesson["task"], NOW.isoformat()),
     ).fetchone()[0]
     conn.commit()
-    real_add_task = store.add_task
-    neighbour = []
+    ready = Barrier(2, timeout=1)
 
-    def add_task_after_the_neighbour(*args, **kwargs):
-        if not neighbour:
-            # Сосед успевает целиком, пока первый запрос между проверкой и записью.
-            neighbour.append(None)
-            with conn_factory() as other:
-                neighbour[0] = store.task_for_practice_item(other, item, 1, NOW)
-        return real_add_task(*args, **kwargs)
+    def discuss(_):
+        with conn_factory() as other:
+            ready.wait()
+            return store.task_for_practice_item(other, item, 1, NOW)
 
-    monkeypatch.setattr(store, "add_task", add_task_after_the_neighbour)
-
-    task_id = store.task_for_practice_item(conn, item, 1, NOW)
-
-    assert task_id == neighbour[0], "опоздавший открывает задачу того, кто успел"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.map(discuss, range(2))
+    assert first == second, "опоздавший открывает задачу того, кто успел"
     assert conn.execute(
         "SELECT COUNT(*) FROM task WHERE text = 'Найди 3/4 от 40'"
     ).fetchone()[0] == 1
@@ -1089,6 +1193,23 @@ def test_a_finished_session_is_not_rewritten_by_a_repeat(lesson):
     assert row["outcome"] == "solved"
     assert row["outcome_source"] == "checked"
     assert row["ended_at"] == NOW.isoformat()
+
+
+def test_parent_comment_preserves_a_checked_result(lesson):
+    from app.tutor.motivation import standing
+    from app.tutor.store import finish, reopen_with_parent
+
+    conn, session = lesson["conn"], lesson["session"]
+    finish(conn, session, 1, "solved", NOW, source="checked")
+    before = standing(conn, 1, TODAY)
+    reopen_with_parent(conn, session, 1, "Хорошо получилось", NOW)
+    assert standing(conn, 1, TODAY) == before
+    assert conn.execute(
+        "SELECT outcome, outcome_source FROM session WHERE id = ?", (session,),
+    ).fetchone()[:] == ("solved", "checked")
+    assert conn.execute(
+        "SELECT role FROM message WHERE session_id = ? ORDER BY id DESC LIMIT 1", (session,),
+    ).fetchone()[0] == "parent"
 
 
 def test_a_reopened_session_can_be_finished_again(lesson):
@@ -1388,6 +1509,8 @@ def test_a_solve_confirmed_by_the_adult_is_not_the_childs_self_report(
     подтверждённое взрослым, и отсутствующий источник: за родительскую отметку
     начислялись очки самоотчёта, а экран подписывал её самоотчётом ребёнка.
     """
+    from datetime import timedelta
+
     from app.tutor.motivation import POINTS_PER_SELF_REPORT, POINTS_PER_SOLVED, standing
     from app.tutor.store import add_task, finish, start_session
 
@@ -1398,6 +1521,11 @@ def test_a_solve_confirmed_by_the_adult_is_not_the_childs_self_report(
             finish(conn, session_id, 1, "solved", NOW, source=source)
 
         result = standing(conn, 1, TODAY)
+        next_week = NOW + timedelta(days=7)
+        future = add_task(conn, 1, "Задача на следующей неделе", next_week, answer="15")
+        future_session = start_session(conn, 1, future, next_week)
+        finish(conn, future_session, 1, "solved", next_week, source="checked")
+        assert standing(conn, 1, TODAY).family_done == 2
 
     assert (result.solved, result.self_reported) == (1, 1)
     assert result.points == POINTS_PER_SOLVED + POINTS_PER_SELF_REPORT
